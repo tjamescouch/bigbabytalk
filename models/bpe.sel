@@ -1,0 +1,45 @@
+-- models/bpe.sel: Byte-Pair Encoded Big Baby (subword Ladder A variant).
+--
+-- Same causal transformer backbone `net` as `models/char.sel`, operating over
+-- byte-level BPE subword tokens (V in 256..65535, uint16 shards) learned
+-- strictly on the training split. Each window of L tokens spans ~3.2-4.2x
+-- more story context per attention FLOP while cutting the character tax.
+--
+-- Passing `Clen[V]` (the exact character length of each token) converts token
+-- cross-entropy directly into exact character-normalized nats/char (`loss` and
+-- `tail_loss`) inside Selection Calculus for apples-to-apples comparisons.
+
+Dtr = windows(Str, L)
+Dte = data(Xte, Yte)
+
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)
+
+embed(v, d)  ? Em[v, d] = \x. Em[x]
+posenc(n, d) ? P[n, d]  = \xs. xs + P
+
+attn(dm, dk, nh) ? Wq[nh, dk, dm], Wk[nh, dk, dm], Wv[nh, dk, dm], Wo[nh, dm, dk] = \xs. y
+  where q[h, i] = Wq[h] norm(xs[i]),
+        k[h, j] = Wk[h] norm(xs[j]),
+        v[h, j] = Wv[h] norm(xs[j]),
+        y[i] = xs[i] + +[h: 0..nh-1] Wo[h] E[j ~ %[j; sqrt(dk)] (M[i, j] - q[h, i] . k[h, j])] v[h, j]
+
+ffn(dm, dh) ? W1[dh, dm], b1[dh], W2[dm, dh], b2[dm] = map(\x. x + W2 relu(W1 norm(x) + b1) + b2)
+out(dm, v)  ? Wo[v, dm] = map(\x. Wo norm(x))
+
+block(dm, dk, nh, dh) = attn(dm, dk, nh) >> ffn(dm, dh)
+net = embed(V, DM) >> posenc(L, DM) >> (block(DM, DK, NH, DH) ** NL) >> out(DM, V)
+
+fit = @ E[(x, y) ~ Dtr] +[i] xent(net(x)[i], y[i]) / L
+fit via adam(0.001, 1000) batch 64 warmup 100 decay cosine measure 1024
+
+-- Raw subword token cross-entropy (nats/token)
+tok_loss      = E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i]) / L
+tok_tail_loss = E[(x, y) ~ Dte] +[i: L2..L-1] xent(net(x)[i], y[i]) / (L - L2)
+
+-- Character-normalized cross-entropy (nats/char): exact upper bound on
+-- character NLL so `bpe.sel` and `char.sel` share one universal yardstick
+full_chars = E[(x, y) ~ Dte] +[i] Clen[y[i]]
+tail_chars = E[(x, y) ~ Dte] +[i: L2..L-1] Clen[y[i]]
+loss       = (E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i])) / full_chars
+tail_loss  = (E[(x, y) ~ Dte] +[i: L2..L-1] xent(net(x)[i], y[i])) / tail_chars

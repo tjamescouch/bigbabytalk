@@ -1,14 +1,12 @@
-"""Independent pure-NumPy float64 reference for bigbabytalk (no SEL, no JAX).
+"""Independent pure-NumPy float64 reference for the `models/` family (no SEL, no JAX).
 
-Provides four things:
+Provides:
   1. Parameter initialization matching sel's Module.init scale (1 / sqrt(fan_in)).
-  2. Exact forward pass, full-window `loss`, and strided `tail_loss` written
-     directly from `src/big.sel`'s mathematical formulas.
-  3. Exact analytical vectorized backpropagation (`loss_and_grad`) so even
-     JAX-free environments can run finite-difference gradient checks and train
-     the `tiny` smoke rung end-to-end.
-  4. Streaming / 64-bit count-based n-gram baselines (orders 1..4) with
-     add-alpha smoothing, chunked so >2^31-character corpora stay bounded in RAM.
+  2. Exact forward pass, token-level `loss` / `tail_loss`, and exact
+     character-normalized `char_loss` / `char_tail_loss` matching both
+     `models/char.sel` (Clen = 1) and `models/bpe.sel` (Clen = token char lengths).
+  3. Exact analytical vectorized backpropagation (`loss_and_grad`).
+  4. Streaming / 64-bit count-based character n-gram baselines (orders 1..4).
 """
 from __future__ import annotations
 
@@ -19,7 +17,7 @@ from .rungs import RungSpec, param_shapes
 
 
 def init_params_numpy(spec: RungSpec, vocab_size: int, seed: int = 0) -> dict[str, np.ndarray]:
-    """Initialize all module parameters of `src/big.sel` in float64."""
+    """Initialize all module parameters of `models/char.sel` or `models/bpe.sel` in float64."""
     rng = np.random.default_rng(seed)
     shapes = param_shapes(
         V=vocab_size, L=spec.L, DM=spec.DM, DK=spec.DK,
@@ -101,7 +99,7 @@ def forward(params: dict[str, np.ndarray], x: np.ndarray) -> np.ndarray:
 
 
 def loss(params: dict[str, np.ndarray], X: np.ndarray, Y: np.ndarray, start_pos: int = 0, batch_chunk: int = 64) -> float:
-    """Mean next-character cross-entropy (nats) over positions start_pos..L-1."""
+    """Mean next-token cross-entropy (nats/token; equals nats/char when tokens are chars)."""
     X = np.asarray(X, dtype=np.int64)
     Y = np.asarray(Y, dtype=np.int64)
     n = len(X)
@@ -118,10 +116,43 @@ def loss(params: dict[str, np.ndarray], X: np.ndarray, Y: np.ndarray, start_pos:
 
 
 def tail_loss(params: dict[str, np.ndarray], X: np.ndarray, Y: np.ndarray, L2: int | None = None) -> float:
-    """Strided-tail cross-entropy matching `tail_loss` in `src/big.sel`."""
+    """Strided-tail next-token cross-entropy (nats/token)."""
     L = X.shape[1]
     start = (L // 2) if L2 is None else int(L2)
     return loss(params, X, Y, start_pos=start)
+
+
+def char_loss(
+    params: dict[str, np.ndarray],
+    X: np.ndarray,
+    Y: np.ndarray,
+    token_char_lengths: np.ndarray | None = None,
+    start_pos: int = 0,
+    batch_chunk: int = 64,
+) -> float:
+    """Exact character-normalized cross-entropy (nats/char) matching `loss` in
+    `models/char.sel` (Clen = 1) and `models/bpe.sel` (`(E +[i] xent) / (E +[i] Clen[y[i]])`)."""
+    tok_l = loss(params, X, Y, start_pos=start_pos, batch_chunk=batch_chunk)
+    if token_char_lengths is None:
+        return tok_l
+    clen = np.asarray(token_char_lengths, dtype=np.float64)
+    ys = np.asarray(Y[:, start_pos:], dtype=np.int64)
+    mean_chars_per_tok = float(clen[ys].mean())
+    return tok_l / max(1e-12, mean_chars_per_tok)
+
+
+def char_tail_loss(
+    params: dict[str, np.ndarray],
+    X: np.ndarray,
+    Y: np.ndarray,
+    token_char_lengths: np.ndarray | None = None,
+    L2: int | None = None,
+) -> float:
+    """Exact character-normalized strided-tail loss (nats/char) matching `tail_loss`
+    in `models/char.sel` and `models/bpe.sel`."""
+    L = X.shape[1]
+    start = (L // 2) if L2 is None else int(L2)
+    return char_loss(params, X, Y, token_char_lengths=token_char_lengths, start_pos=start)
 
 
 def loss_and_grad(
@@ -130,7 +161,7 @@ def loss_and_grad(
     Y: np.ndarray,
     start_pos: int = 0,
 ) -> tuple[float, dict[str, np.ndarray]]:
-    """Exact float64 value and gradient of mean cross-entropy on batch (X, Y)."""
+    """Exact float64 value and gradient of mean token cross-entropy on batch (X, Y)."""
     X = np.asarray(X, dtype=np.int64)
     Y = np.asarray(Y, dtype=np.int64)
     B, L = X.shape
@@ -231,21 +262,17 @@ def loss_and_grad(
 def sample(
     params: dict[str, np.ndarray],
     prompt_ids: np.ndarray,
-    n_chars: int,
+    n_tokens: int,
     rng: np.random.Generator,
     temperature: float = 0.8,
 ) -> np.ndarray:
-    """Autoregressively sample `n_chars` token ids following `prompt_ids`."""
+    """Autoregressively sample `n_tokens` token ids following `prompt_ids`."""
     L = params["posenc0.P"].shape[0]
     pad_id = int(prompt_ids[0]) if len(prompt_ids) else 0
     ids = list(int(x) for x in prompt_ids)
     if len(ids) < L:
-        # Left-pad short prompts and read from the active right edge
-        window0 = [pad_id] * (L - len(ids)) + ids
-        pos = len(ids) - 1
-        # When prompt is shorter than L, shift left once full or read at pos
         cur = list(ids)
-        for _ in range(n_chars):
+        for _ in range(n_tokens):
             if len(cur) < L:
                 win = np.asarray(cur + [pad_id] * (L - len(cur)), dtype=np.int64)
                 logits = forward_batch(params, win)[len(cur) - 1]
@@ -260,7 +287,7 @@ def sample(
             cur.append(nxt)
         return np.asarray(cur[len(ids):], dtype=np.int32)
 
-    for _ in range(n_chars):
+    for _ in range(n_tokens):
         logits = forward_batch(params, np.asarray(ids[-L:], dtype=np.int64))[-1]
         if temperature <= 0.0:
             nxt = int(np.argmax(logits))
@@ -271,6 +298,42 @@ def sample(
     return np.asarray(ids[len(prompt_ids):], dtype=np.int32)
 
 
+def sample_until_chars(
+    params: dict[str, np.ndarray],
+    prompt_ids: np.ndarray,
+    target_chars: int,
+    decode_fn,
+    rng: np.random.Generator,
+    temperature: float = 0.8,
+) -> str:
+    """Autoregressively sample tokens (char or BPE) until at least `target_chars`
+    decoded characters have been generated, returning the trimmed continuation."""
+    L = params["posenc0.P"].shape[0]
+    pad_id = int(prompt_ids[0]) if len(prompt_ids) else 0
+    cur = list(int(x) for x in prompt_ids)
+    gen: list[int] = []
+    acc_chars = 0
+    max_steps = max(target_chars + 16, 1)
+    for _ in range(max_steps):
+        if len(cur) < L:
+            win = np.asarray(cur + [pad_id] * (L - len(cur)), dtype=np.int64)
+            logits = forward_batch(params, win)[len(cur) - 1]
+        else:
+            win = np.asarray(cur[-L:], dtype=np.int64)
+            logits = forward_batch(params, win)[-1]
+        if temperature <= 0.0:
+            nxt = int(np.argmax(logits))
+        else:
+            p = softmax(logits / temperature)
+            nxt = int(rng.choice(len(p), p=p))
+        cur.append(nxt)
+        gen.append(nxt)
+        acc_chars += len(decode_fn([nxt]))
+        if acc_chars >= target_chars:
+            break
+    return decode_fn(gen)[:target_chars]
+
+
 def ngram_loss(
     train_ids: np.ndarray,
     test_ids: np.ndarray,
@@ -279,13 +342,7 @@ def ngram_loss(
     alpha: float = 0.1,
     chunk_size: int = 8_000_000,
 ) -> float:
-    """Held-out cross-entropy (nats/char) of an order-n count model (n >= 1)
-    with add-alpha smoothing.
-
-    Order 1 = unigram (`mumble`), order 2 = bigram (`parrot`), orders 3 & 4 =
-    classical trigram and 4-gram yardsticks from docs/PLAN.md. Counts in chunks
-    so >2^31 uint8 memmaps never allocate full int64 copies in memory.
-    """
+    """Held-out cross-entropy (nats/char) of an order-n count model (n >= 1)."""
     if order < 1:
         raise ValueError("order must be >= 1 (1=unigram, 2=bigram, 3=trigram, 4=4-gram)")
     if order == 1:

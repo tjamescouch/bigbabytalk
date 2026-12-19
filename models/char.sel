@@ -1,9 +1,8 @@
--- bigbabytalk: one causal transformer across every rung of Ladder A.
+-- models/char.sel: Character-level Big Baby (Ladder A raw-character baseline).
 --
--- The model fits on one page at every size from 100k to 160M weights.
--- Architecture dimensions (V, L, L2, DM, DK, NH, DH, NL) and token arrays
--- (Str, Xte, Yte) enter as data; devices, precision, checkpoints and step
--- budgets live outside in the sidecar / runner so `net` never mentions hardware.
+-- Reads normalized characters directly (V <= 255, uint8 shards) with zero
+-- vocabulary segmentation assumptions; relearns spelling and story structure
+-- from scratch across every rung from 111k (`tiny`) to 160M (`A4`).
 --
 -- math: \hat\theta = \arg\min_\theta \mathbb{E}_{(x,y)\sim D_{\mathrm{tr}}}\frac{1}{L}\sum_{i=0}^{L-1}\mathrm{xent}(\mathrm{net}_\theta(x)_i, y_i)
 
@@ -31,9 +30,9 @@ net = embed(V, DM) >> posenc(L, DM) >> (block(DM, DK, NH, DH) ** NL) >> out(DM, 
 fit = @ E[(x, y) ~ Dtr] +[i] xent(net(x)[i], y[i]) / L
 fit via adam(0.001, 1000) batch 64 warmup 100 decay cosine measure 1024
 
--- Full-window loss (matches sel's stories.sel for Rung A0 parity)
+-- Full-window loss in nats/char (matches sel's stories.sel for Rung A0 parity)
 loss = E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i]) / L
 
--- Strided-tail loss: scores only i in L2..L-1 so every target character has
--- at least L/2 characters of context (apples-to-apples across Rung A1's L sweep)
+-- Strided-tail loss in nats/char: scores only i in L2..L-1 so every target
+-- character has >= L/2 characters of conditioning context across Rung A1's sweep
 tail_loss = E[(x, y) ~ Dte] +[i: L2..L-1] xent(net(x)[i], y[i]) / (L - L2)

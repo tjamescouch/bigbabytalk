@@ -1,8 +1,8 @@
--- taught: the silicon bridge back to babytalk's 34k-weight `talk` chip.
+-- models/taught.sel: Distilled Silicon Baby (bridge back to babytalk's 34k chip).
 --
 -- Exact same architecture as babytalk/src/models/talk.sel (L=16, dm=64,
 -- dk=32, dh=128, one causal head, post-norm output), trained by matching
--- the bigbabytalk teacher's soft next-character distribution Pt alongside
+-- a bigbabytalk teacher's soft next-character distribution Ptr alongside
 -- the true next character y. Drop the solved weights into synth/export.py
 -- and talk_lm.v babbles a better story with zero RTL changes.
 

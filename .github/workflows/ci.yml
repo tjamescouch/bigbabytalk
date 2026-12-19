@@ -15,24 +15,28 @@ jobs:
           pip install "jax[cpu]" numpy matplotlib pyyaml
           pip install git+https://github.com/tjamescouch/sel
           pip install -e .
-      - name: unit and differential tests
+      - name: unit and differential tests (char, bpe, taught)
         run: python -m unittest discover -s tests -v
-      - name: three-way parity (sel == jax == numpy) and no-hidden-tax benchmark
+      - name: three-way parity (sel == jax == numpy) for models/char.sel and models/bpe.sel
         run: |
-          python -m bigbabytalk bench --rung tiny --steps 4 | tee bench.json
-          python - << 'EOF'
-          import json
-          b = json.load(open("bench.json"))
+          for m in char bpe; do
+            python -m bigbabytalk bench --model "$m" --rung tiny --steps 4 | tee "bench_${m}.json"
+            python - "$m" << 'EOF'
+          import json, sys
+          m = sys.argv[1]
+          b = json.load(open(f"bench_{m}.json"))
           assert b["sel_vs_numpy_diff"] < 1e-4, b
           assert b["jax_vs_numpy_diff"] < 1e-4, b
           assert b["sel_tail_vs_numpy_diff"] < 1e-4, b
           assert b["jax_tail_vs_numpy_diff"] < 1e-4, b
-          print("3-way SEL == JAX == NumPy parity OK:", b)
+          print(f"3-way SEL == JAX == NumPy parity OK ({m}):", b)
           EOF
-      - name: simulated Ladder A end-to-end smoke run
+          done
+      - name: simulated Ladder A end-to-end smoke run across both char and bpe babies
         env:
           MPLBACKEND: Agg
         run: |
-          python -m bigbabytalk simulate-ladder --out /tmp/bbt_sim --backend jax
+          python -m bigbabytalk simulate-ladder --model both --out /tmp/bbt_sim --backend jax
           test -s /tmp/bbt_sim/sim_progress.png
           test -s /tmp/bbt_sim/sim_ceiling.png
+          test -s /tmp/bbt_sim/sim_family.png

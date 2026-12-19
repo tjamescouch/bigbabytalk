@@ -1,8 +1,9 @@
 """Ladder A rung specifications, parameter/FLOP accounting, pre-committed loss
-predictions, and automated gate checks (docs/PLAN.md).
+predictions, and automated gate checks across the `models/` family (`char` & `bpe`).
 
-Every rung runs the exact same 1-page `src/big.sel` model; only integer data
-constants (L, L2, DM, DK, NH, DH, NL) and training budgets vary.
+Every rung runs the exact same 1-page Selection Calculus transformer backbone
+(`models/char.sel` or `models/bpe.sel`); only integer data constants
+(V, L, L2, DM, DK, NH, DH, NL) and training budgets vary.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import math
 class RungSpec:
     name: str
     stage: str              # "smoke" | "A0" | "A1" | "A2" | "A3" | "A4"
-    L: int                  # context window in characters
+    L: int                  # context window in tokens (chars for `char`, subwords for `bpe`)
     DM: int                 # residual stream width
     DK: int                 # per-head query/key/value dimension
     NH: int                 # attention heads
@@ -25,10 +26,10 @@ class RungSpec:
     grad_clip: float        # global L2 gradient clip norm
     batch: int              # windows per optimizer step
     passes: float           # passes over corpus (or fraction for A0/smoke)
-    target_chars: int       # total training characters budgeted (batch * L * steps)
+    target_chars: int       # total training characters budgeted
     warmup_steps: int
     dtype: str              # "f64" | "f32" | "bf16"
-    predicted_nats: float   # pre-committed expected held-out loss BEFORE running
+    predicted_nats: float   # pre-committed expected held-out loss (nats/char)
     gate_rule: str          # human-readable gate criterion from PLAN.md
 
     @property
@@ -37,8 +38,13 @@ class RungSpec:
 
     @property
     def steps(self) -> int:
+        return self.steps_for(chars_per_token=1.0)
+
+    def steps_for(self, chars_per_token: float = 1.0) -> int:
+        """Optimizer steps needed to read `target_chars` at `chars_per_token` compression."""
+        target_tokens = float(self.target_chars) / max(1e-6, float(chars_per_token))
         tokens_per_step = max(self.batch * self.L, 1)
-        return max(1, int(round(self.target_chars / tokens_per_step)))
+        return max(1, int(round(target_tokens / tokens_per_step)))
 
     def param_count(self, vocab_size: int = 96) -> int:
         return count_params(
@@ -58,17 +64,23 @@ class RungSpec:
             "NL": int(self.NL),
         }
 
-    def to_dict(self, vocab_size: int = 96) -> dict:
+    def to_dict(self, vocab_size: int = 96, chars_per_token: float = 1.0) -> dict:
         d = asdict(self)
         d["L2"] = self.L2
-        d["steps"] = self.steps
-        d["params"] = self.param_count(vocab_size)
-        d.update(estimate_cost(self.param_count(vocab_size), self.target_chars))
+        st = self.steps_for(chars_per_token)
+        n_p = self.param_count(vocab_size)
+        tokens_read = int(round(float(self.target_chars) / max(1e-6, float(chars_per_token))))
+        d["steps"] = st
+        d["params"] = n_p
+        d["chars_per_token"] = float(chars_per_token)
+        d["effective_char_context"] = int(round(self.L * chars_per_token))
+        d["target_tokens"] = tokens_read
+        d.update(estimate_cost(n_p, tokens_read))
         return d
 
 
 def count_params(*, V: int, L: int, DM: int, DK: int, NH: int, DH: int, NL: int) -> int:
-    """Exact parameter count of `src/big.sel`:
+    """Exact parameter count of `models/char.sel` and `models/bpe.sel`:
       embed(V, DM):           V * DM
       posenc(L, DM):          L * DM
       NL x attn(DM, DK, NH):  NL * 4 * (NH * DK * DM)     [Wq, Wk, Wv, Wo]
@@ -102,13 +114,13 @@ def param_shapes(*, V: int, L: int, DM: int, DK: int, NH: int, DH: int, NL: int)
     return shapes
 
 
-def estimate_cost(n_params: int, chars_read: int, h100_usd_per_hr: float = 3.0) -> dict[str, float]:
+def estimate_cost(n_params: int, tokens_read: int, h100_usd_per_hr: float = 3.0) -> dict[str, float]:
     """Compute and wall-clock estimates matching docs/PLAN.md conventions:
-      - Operations = 6 * weights * characters read
+      - Operations = 6 * weights * symbols (tokens or characters) read
       - H100 sustained = 4.0e14 FLOP/s (40% MFU in bf16)
       - M3 Ultra sustained = 5.5e11 FLOP/s (measured in sel today)
     """
-    flops = 6.0 * float(n_params) * float(chars_read)
+    flops = 6.0 * float(n_params) * float(tokens_read)
     h100_hours = flops / (4.0e14 * 3600.0)
     mac_hours = flops / (5.5e11 * 3600.0)
     return {
@@ -125,7 +137,7 @@ TINYSTORIES_TRAIN_CHARS = 2_200_000_000   # ~2.2 GB full TinyStories train split
 
 # Pre-registered Ladder A specifications (predictions committed ahead of runs).
 LADDER_A: dict[str, RungSpec] = {
-    # Fast CI & local smoke rung (~108k weights): trains from scratch in seconds
+    # Fast CI & local smoke rung (~111k weights for char V=65, ~168k for bpe V=512)
     "tiny": RungSpec(
         name="tiny", stage="smoke",
         L=64, DM=64, DK=16, NH=4, DH=256, NL=2,

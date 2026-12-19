@@ -1,21 +1,14 @@
-"""Execution engine for bigbabytalk (`jax`, `sel`, and `numpy` backends).
+"""Execution engine for the `models/` family (`char.sel` and `bpe.sel`) across
+`jax`, `sel`, and `numpy` backends.
 
 Design contract (docs/PLAN.md):
-  1. `src/big.sel` is the single mathematical definition of the model and its
-     module parameter names (`embed0.Em`, `posenc0.P`, `attn{b}.*`, `ffn{b}.*`,
-     `out0.Wo`). Hardware, bfloat16 casts, checkpointing, and multi-GPU data
-     parallelism live strictly here, never inside `net`.
-  2. Three interchangeable backends operate on the exact same parameter dict:
-     - `jax`: JIT-compiled mixed-precision (`bf16`/`f32`/`f64`) training with
-       f32 master weights, f32 LayerNorm & softmax reductions, decoupled AdamW
-       (weight decay on 2D+ matrices only), global L2 grad-norm clipping,
-       multi-device data parallelism (`jax.pmap` when >1 device), >2^31 uint8
-       memmap streaming, and exact `(params, m, v, step)` checkpoint resume.
-     - `sel`: Direct execution of `src/big.sel` through `sel.Program`, plus a
-       step-time and logit-parity benchmark (`bench_no_hidden_tax`).
-     - `numpy`: Pure float64 analytical backprop (`reference.loss_and_grad`)
-       with identical AdamW, global grad clip, cosine schedule, and checkpoint
-       resume so smoke runs and crash-recovery tests work without JAX.
+  1. `models/char.sel` and `models/bpe.sel` are the mathematical definitions of
+     each model variant and its module parameter names (`embed0.Em`, `posenc0.P`,
+     `attn{b}.*`, `ffn{b}.*`, `out0.Wo`). Hardware, bfloat16 casts, checkpointing,
+     and multi-GPU data parallelism live strictly here, never inside `net`.
+  2. Held-out `held_loss` and `tail_loss` are ALWAYS reported in `nats/char`
+     (exact `Clen[y]` normalization for `bpe`, `Clen = 1` for `char`), while
+     `held_tok_loss` and `tail_tok_loss` also report raw `nats/token`.
 """
 from __future__ import annotations
 
@@ -28,11 +21,9 @@ import numpy as np
 
 from .checkpoint import latest_checkpoint_path, load_checkpoint, save_checkpoint
 from .corpus import ShardedCorpus, make_eval_windows, sample_batch_64
+from .models import get_model
 from . import reference
 from .rungs import RungSpec
-
-PACKAGE_ROOT = Path(__file__).resolve().parent.parent
-BIG_SEL_PATH = PACKAGE_ROOT / "src" / "big.sel"
 
 
 def cosine_lr(peak_lr: float, step: int, warmup_steps: int, total_steps: int, min_lr_ratio: float = 0.1) -> float:
@@ -68,8 +59,10 @@ def select_backend(requested: str = "auto") -> str:
 @dataclass
 class TrainResult:
     rung: str
+    model: str
     backend: str
     step: int
+    tokens_seen: int
     chars_seen: int
     params: dict[str, np.ndarray]
     history: list[dict]
@@ -175,7 +168,6 @@ def _build_jax_stepper(spec: RungSpec):
         return -jnp.mean(picked)
 
     vg = jax.value_and_grad(lambda p, X, Y: batch_loss(p, X, Y, 0))
-    decay_mask = None
 
     def make_step(mask_dict, multi_device: bool = False):
         def single_grad(params, X, Y):
@@ -239,6 +231,7 @@ def train_rung(
     spec: RungSpec,
     corpus: ShardedCorpus,
     *,
+    model: str | None = None,
     ckpt_dir: Path | None = None,
     max_steps: int | None = None,
     schedule_steps: int | None = None,
@@ -250,19 +243,27 @@ def train_rung(
     resume: bool = True,
     verbose: bool = True,
 ) -> TrainResult:
-    """Train or resume a Ladder A rung from `step` up to `max_steps` (or `spec.steps`).
+    """Train or resume a Ladder A rung (`char` or `bpe`) up to `max_steps`."""
+    model_name = (model or corpus.tokenizer).strip().lower()
+    variant = get_model(model_name)
+    if variant.tokenizer != corpus.tokenizer:
+        raise ValueError(
+            f"Model {variant.name!r} expects {variant.tokenizer!r} shards, "
+            f"but corpus has tokenizer={corpus.tokenizer!r}"
+        )
 
-    `schedule_steps` sets the cosine-decay horizon (defaults to `spec.steps`),
-    kept independent of `max_steps` so stopping early and resuming later
-    produces bit-for-bit identical iterates to an uninterrupted run.
-    """
     chosen = select_backend(backend)
-    stop_step = int(max_steps) if max_steps is not None else spec.steps
-    horizon_steps = int(schedule_steps) if schedule_steps is not None else max(spec.steps, stop_step)
+    default_steps = spec.steps_for(corpus.chars_per_token)
+    stop_step = int(max_steps) if max_steps is not None else default_steps
+    horizon_steps = int(schedule_steps) if schedule_steps is not None else max(default_steps, stop_step)
 
     train_mm = corpus.open_train()
     hold_mm = corpus.open_hold()
     Xte, Yte = make_eval_windows(hold_mm, spec.L, max_windows=eval_windows, stride=spec.L2)
+    clen = corpus.clen_vector
+    full_c_per_tok = float(clen[Yte].mean())
+    tail_c_per_tok = float(clen[Yte[:, spec.L2:]].mean())
+    cpt = corpus.chars_per_token
 
     start_step = 0
     history: list[dict] = []
@@ -278,10 +279,10 @@ def train_rung(
         history = st.history
         sha = st.weights_sha256
         if verbose:
-            print(f"[resume] loaded step {start_step}/{stop_step} from {ckpt_dir} (sha256={sha[:12]}...)")
+            print(f"[resume:{model_name}] loaded step {start_step}/{stop_step} from {ckpt_dir} (sha256={sha[:12]}...)")
     else:
         if chosen == "sel":
-            params = init_params_via_sel(spec, corpus.vocab_size, seed=seed)
+            params = init_params_via_sel(spec, corpus.vocab_size, seed=seed, model=model_name, clen=clen)
         else:
             params = reference.init_params_numpy(spec, corpus.vocab_size, seed=seed)
         opt_m = {k: np.zeros_like(v) for k, v in params.items()}
@@ -290,6 +291,7 @@ def train_rung(
     if chosen == "sel":
         return _train_via_sel_program(
             spec, corpus, train_mm, Xte, Yte, params,
+            model_name=model_name,
             start_step=start_step, total_steps=stop_step,
             ckpt_dir=ckpt_dir, seed=seed, history=history, verbose=verbose,
         )
@@ -327,7 +329,7 @@ def train_rung(
                 s_in = jnp.full((n_dev,), float(step), dtype=master_dtype)
                 lr_in = jnp.full((n_dev,), float(lr_t), dtype=master_dtype)
                 j_params, j_m, j_v, loss_v, gnorm_v = step_fn(j_params, j_m, j_v, Xb_in, Yb_in, s_in, lr_in)
-                tr_loss = float(loss_v[0])
+                tr_tok_loss = float(loss_v[0])
                 gnorm = float(gnorm_v[0])
             else:
                 j_params, j_m, j_v, loss_v, gnorm_v = step_fn(
@@ -335,24 +337,37 @@ def train_rung(
                     jnp.asarray(float(step), dtype=master_dtype),
                     jnp.asarray(float(lr_t), dtype=master_dtype),
                 )
-                tr_loss = float(loss_v)
+                tr_tok_loss = float(loss_v)
                 gnorm = float(gnorm_v)
 
-            chars_seen = step * spec.batch * spec.L
+            tokens_seen = step * spec.batch * spec.L
+            chars_seen = int(round(tokens_seen * cpt))
+            tr_char_loss = tr_tok_loss / max(1e-12, float(clen[Yb].mean()))
             if step == 1 or step % eval_every == 0 or step == stop_step:
                 eval_p = {k: (v[0] if multi else v) for k, v in j_params.items()}
-                full_l = float(eval_full_fn(eval_p, Xte, Yte))
-                tail_l = float(eval_tail_fn(eval_p, Xte, Yte))
+                full_tok = float(eval_full_fn(eval_p, Xte, Yte))
+                tail_tok = float(eval_tail_fn(eval_p, Xte, Yte))
+                full_l = full_tok / max(1e-12, full_c_per_tok)
+                tail_l = tail_tok / max(1e-12, tail_c_per_tok)
                 rec = {
-                    "step": step, "chars_seen": chars_seen, "lr": lr_t,
-                    "train_loss": tr_loss, "held_loss": full_l, "tail_loss": tail_l,
-                    "grad_norm": gnorm, "elapsed_s": time.time() - t0,
+                    "step": step,
+                    "tokens_seen": tokens_seen,
+                    "chars_seen": chars_seen,
+                    "lr": lr_t,
+                    "train_tok_loss": tr_tok_loss,
+                    "train_loss": tr_char_loss,
+                    "held_tok_loss": full_tok,
+                    "tail_tok_loss": tail_tok,
+                    "held_loss": full_l,
+                    "tail_loss": tail_l,
+                    "grad_norm": gnorm,
+                    "elapsed_s": time.time() - t0,
                 }
                 history.append(rec)
                 if verbose:
                     print(
-                        f"[step {step:6d}/{stop_step}] {chars_seen:>12,} chars | "
-                        f"train {tr_loss:.4f} | held {full_l:.4f} | tail {tail_l:.4f} nats"
+                        f"[{model_name} step {step:6d}/{stop_step}] {chars_seen:>12,} chars | "
+                        f"train {tr_char_loss:.4f} | held {full_l:.4f} | tail {tail_l:.4f} nats/char"
                     )
 
             if ckpt_dir is not None and (step % ckpt_every == 0 or step == stop_step):
@@ -362,17 +377,19 @@ def train_rung(
                 ckpt_path, sha = save_checkpoint(
                     ckpt_dir, rung=spec.name, step=step, chars_seen=chars_seen,
                     seed=seed, params=params, opt_m=opt_m, opt_v=opt_v,
-                    history=history, extra={"vocab_size": corpus.vocab_size, "dtype": spec.dtype},
+                    history=history,
+                    extra={"model": model_name, "vocab_size": corpus.vocab_size, "dtype": spec.dtype},
                 )
 
         params = unrep(j_params)
+        tot_toks = stop_step * spec.batch * spec.L
         return TrainResult(
-            rung=spec.name, backend="jax", step=stop_step,
-            chars_seen=stop_step * spec.batch * spec.L,
+            rung=spec.name, model=model_name, backend="jax", step=stop_step,
+            tokens_seen=tot_toks, chars_seen=int(round(tot_toks * cpt)),
             params=params, history=history, checkpoint_path=ckpt_path, weights_sha256=sha,
         )
 
-    # Pure-NumPy analytical training loop (smoke runs, tests, JAX-free verification)
+    # Pure-NumPy analytical training loop
     params = {k: np.array(v, dtype=np.float64, copy=True) for k, v in params.items()}
     opt_m = {k: np.array(v, dtype=np.float64, copy=True) for k, v in opt_m.items()}
     opt_v = {k: np.array(v, dtype=np.float64, copy=True) for k, v in opt_v.items()}
@@ -381,51 +398,77 @@ def train_rung(
         lr_t = cosine_lr(spec.lr, step, spec.warmup_steps, horizon_steps)
         step_seed = (seed * 1_000_003) + step
         Xb, Yb = sample_batch_64(train_mm, spec.L, spec.batch, step_seed)
-        tr_loss, grads = reference.loss_and_grad(params, Xb, Yb, start_pos=0)
+        tr_tok_loss, grads = reference.loss_and_grad(params, Xb, Yb, start_pos=0)
         gnorm = _adamw_step_numpy(
             params, grads, opt_m, opt_v,
             step=step, lr=lr_t, weight_decay=spec.weight_decay, grad_clip=spec.grad_clip,
         )
-        chars_seen = step * spec.batch * spec.L
+        tokens_seen = step * spec.batch * spec.L
+        chars_seen = int(round(tokens_seen * cpt))
+        tr_char_loss = tr_tok_loss / max(1e-12, float(clen[Yb].mean()))
         if step == 1 or step % eval_every == 0 or step == stop_step:
-            full_l = reference.loss(params, Xte, Yte, start_pos=0)
-            tail_l = reference.tail_loss(params, Xte, Yte, L2=spec.L2)
+            full_tok = reference.loss(params, Xte, Yte, start_pos=0)
+            tail_tok = reference.tail_loss(params, Xte, Yte, L2=spec.L2)
+            full_l = full_tok / max(1e-12, full_c_per_tok)
+            tail_l = tail_tok / max(1e-12, tail_c_per_tok)
             rec = {
-                "step": step, "chars_seen": chars_seen, "lr": lr_t,
-                "train_loss": tr_loss, "held_loss": full_l, "tail_loss": tail_l,
-                "grad_norm": gnorm, "elapsed_s": time.time() - t0,
+                "step": step,
+                "tokens_seen": tokens_seen,
+                "chars_seen": chars_seen,
+                "lr": lr_t,
+                "train_tok_loss": tr_tok_loss,
+                "train_loss": tr_char_loss,
+                "held_tok_loss": full_tok,
+                "tail_tok_loss": tail_tok,
+                "held_loss": full_l,
+                "tail_loss": tail_l,
+                "grad_norm": gnorm,
+                "elapsed_s": time.time() - t0,
             }
             history.append(rec)
             if verbose:
                 print(
-                    f"[step {step:6d}/{stop_step}] {chars_seen:>12,} chars | "
-                    f"train {tr_loss:.4f} | held {full_l:.4f} | tail {tail_l:.4f} nats"
+                    f"[{model_name} step {step:6d}/{stop_step}] {chars_seen:>12,} chars | "
+                    f"train {tr_char_loss:.4f} | held {full_l:.4f} | tail {tail_l:.4f} nats/char"
                 )
         if ckpt_dir is not None and (step % ckpt_every == 0 or step == stop_step):
             ckpt_path, sha = save_checkpoint(
                 ckpt_dir, rung=spec.name, step=step, chars_seen=chars_seen,
                 seed=seed, params=params, opt_m=opt_m, opt_v=opt_v,
-                history=history, extra={"vocab_size": corpus.vocab_size, "dtype": "f64"},
+                history=history,
+                extra={"model": model_name, "vocab_size": corpus.vocab_size, "dtype": "f64"},
             )
 
+    tot_toks = stop_step * spec.batch * spec.L
     return TrainResult(
-        rung=spec.name, backend="numpy", step=stop_step,
-        chars_seen=stop_step * spec.batch * spec.L,
+        rung=spec.name, model=model_name, backend="numpy", step=stop_step,
+        tokens_seen=tot_toks, chars_seen=int(round(tot_toks * cpt)),
         params=params, history=history, checkpoint_path=ckpt_path, weights_sha256=sha,
     )
 
 
 # ---------------------------------------------------------------- Direct SEL Program bridge
 
-def init_params_via_sel(spec: RungSpec, vocab_size: int, seed: int = 0) -> dict[str, np.ndarray]:
-    """Instantiate `src/big.sel` in `sel.Program` and extract its initial parameters."""
+def init_params_via_sel(
+    spec: RungSpec,
+    vocab_size: int,
+    seed: int = 0,
+    *,
+    model: str = "char",
+    clen: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Instantiate `models/{model}.sel` in `sel.Program` and extract initial parameters."""
     import sel
 
+    variant = get_model(model)
     dummy_str = np.zeros(spec.L + 4, dtype=np.int32)
     dummy_x = np.zeros((2, spec.L), dtype=np.int32)
+    data = {**spec.sel_data_dims(vocab_size), "Str": dummy_str, "Xte": dummy_x, "Yte": dummy_x}
+    if variant.name == "bpe":
+        data["Clen"] = np.ones((vocab_size,), dtype=np.float64) if clen is None else np.asarray(clen, dtype=np.float64)
     p = sel.Program(
-        BIG_SEL_PATH.read_text(encoding="utf-8"),
-        data={**spec.sel_data_dims(vocab_size), "Str": dummy_str, "Xte": dummy_x, "Yte": dummy_x},
+        variant.sel_path.read_text(encoding="utf-8"),
+        data=data,
         seed=seed,
         config={"dtype": "f32"} if spec.dtype != "f64" else None,
     )
@@ -441,6 +484,7 @@ def _train_via_sel_program(
     Yte: np.ndarray,
     params: dict[str, np.ndarray],
     *,
+    model_name: str,
     start_step: int,
     total_steps: int,
     ckpt_dir: Path | None,
@@ -450,16 +494,25 @@ def _train_via_sel_program(
 ) -> TrainResult:
     import sel
 
+    variant = get_model(model_name)
     rem_steps = max(0, total_steps - start_step)
-    stream_arg = train_mm if int(train_mm.shape[0]) >= (1 << 31) else np.asarray(train_mm, dtype=np.int32)
+    stream_arg = (
+        train_mm
+        if (int(train_mm.shape[0]) >= (1 << 31) and train_mm.dtype == np.uint8)
+        else np.asarray(train_mm, dtype=np.int32)
+    )
+    data = {
+        **spec.sel_data_dims(corpus.vocab_size),
+        "Str": stream_arg,
+        "Xte": Xte,
+        "Yte": Yte,
+    }
+    if variant.name == "bpe":
+        data["Clen"] = corpus.clen_vector
+
     p = sel.Program(
-        BIG_SEL_PATH.read_text(encoding="utf-8"),
-        data={
-            **spec.sel_data_dims(corpus.vocab_size),
-            "Str": stream_arg,
-            "Xte": Xte,
-            "Yte": Yte,
-        },
+        variant.sel_path.read_text(encoding="utf-8"),
+        data=data,
         seed=seed + start_step,
         config={"dtype": "f32", "chunk": 128} if spec.dtype != "f64" else {"chunk": 128},
     )
@@ -479,46 +532,71 @@ def _train_via_sel_program(
 
     held_l = float(np.asarray(p.eval("loss")))
     tail_l = float(np.asarray(p.eval("tail_loss")))
-    chars_seen = total_steps * spec.batch * spec.L
-    history.append({
-        "step": total_steps, "chars_seen": chars_seen, "lr": spec.lr,
-        "train_loss": tr_obj, "held_loss": held_l, "tail_loss": tail_l,
+    tokens_seen = total_steps * spec.batch * spec.L
+    chars_seen = int(round(tokens_seen * corpus.chars_per_token))
+    rec = {
+        "step": total_steps, "tokens_seen": tokens_seen, "chars_seen": chars_seen,
+        "lr": spec.lr, "train_tok_loss": tr_obj,
+        "train_loss": tr_obj / max(1e-12, corpus.chars_per_token),
+        "held_loss": held_l, "tail_loss": tail_l,
         "elapsed_s": time.time() - t0,
-    })
+    }
+    if variant.name == "bpe":
+        rec["held_tok_loss"] = float(np.asarray(p.eval("tok_loss")))
+        rec["tail_tok_loss"] = float(np.asarray(p.eval("tok_tail_loss")))
+    history.append(rec)
+
     ckpt_path, sha = (None, None)
     if ckpt_dir is not None:
         ckpt_path, sha = save_checkpoint(
             ckpt_dir, rung=spec.name, step=total_steps, chars_seen=chars_seen,
             seed=seed, params=params, history=history,
-            extra={"vocab_size": corpus.vocab_size, "backend": "sel"},
+            extra={"model": model_name, "vocab_size": corpus.vocab_size, "backend": "sel"},
         )
     if verbose:
-        print(f"[sel] {spec.name} finished {total_steps} steps: held={held_l:.4f}, tail={tail_l:.4f} nats")
+        print(f"[sel:{model_name}] {spec.name} finished {total_steps} steps: held={held_l:.4f}, tail={tail_l:.4f} nats/char")
     return TrainResult(
-        rung=spec.name, backend="sel", step=total_steps, chars_seen=chars_seen,
+        rung=spec.name, model=model_name, backend="sel", step=total_steps,
+        tokens_seen=tokens_seen, chars_seen=chars_seen,
         params=params, history=history, checkpoint_path=ckpt_path, weights_sha256=sha,
     )
 
 
-def bench_no_hidden_tax(spec: RungSpec, vocab_size: int = 65, steps: int = 10) -> dict:
-    """PLAN.md Rule #2 ('No hidden tax'): verify `src/big.sel` in `sel.Program`
-    matches our JAX & NumPy forward passes and compare step wall-clock times."""
+def bench_no_hidden_tax(
+    spec: RungSpec,
+    vocab_size: int | None = None,
+    steps: int = 10,
+    *,
+    model: str = "char",
+) -> dict:
+    """PLAN.md Rule #2 ('No hidden tax'): verify `models/{model}.sel` in `sel.Program`
+    matches our JAX & NumPy forward passes (in nats/char) and compare step wall-clock times."""
     import sel
 
+    variant = get_model(model)
+    v = int(vocab_size) if vocab_size is not None else variant.default_vocab_tiny
     rng = np.random.default_rng(42)
     n_stream = max(spec.L * 32, 4096)
-    stream = rng.integers(0, vocab_size, size=n_stream, dtype=np.int32)
+    stream = rng.integers(0, v, size=n_stream, dtype=np.int32)
     Xte, Yte = make_eval_windows(stream[-spec.L * 8:], spec.L, max_windows=8, stride=spec.L2)
-    params = reference.init_params_numpy(spec, vocab_size, seed=7)
+    clen = (
+        np.ones((v,), dtype=np.float64)
+        if variant.name == "char"
+        else rng.integers(1, 7, size=(v,)).astype(np.float64)
+    )
+    params = reference.init_params_numpy(spec, v, seed=7)
 
-    # 1. Pure NumPy reference loss
-    ref_full = reference.loss(params, Xte, Yte, start_pos=0)
-    ref_tail = reference.tail_loss(params, Xte, Yte, L2=spec.L2)
+    # 1. Pure NumPy reference loss (exact nats/char)
+    ref_full = reference.char_loss(params, Xte, Yte, token_char_lengths=clen, start_pos=0)
+    ref_tail = reference.char_tail_loss(params, Xte, Yte, token_char_lengths=clen, L2=spec.L2)
 
     # 2. SEL Program evaluation & step timing
+    sel_data = {**spec.sel_data_dims(v), "Str": stream, "Xte": Xte, "Yte": Yte}
+    if variant.name == "bpe":
+        sel_data["Clen"] = clen
     p = sel.Program(
-        BIG_SEL_PATH.read_text(encoding="utf-8"),
-        data={**spec.sel_data_dims(vocab_size), "Str": stream, "Xte": Xte, "Yte": Yte},
+        variant.sel_path.read_text(encoding="utf-8"),
+        data=sel_data,
         config={"dtype": "f32"} if spec.dtype != "f64" else None,
     )
     _ = p.run("fit", via="sgd(0.0, 1) batch 4 measure 4", start=params)
@@ -536,12 +614,11 @@ def bench_no_hidden_tax(spec: RungSpec, vocab_size: int = 65, steps: int = 10) -
     j_params = {k: jnp.asarray(v, dtype=master_dtype) for k, v in params.items()}
     j_m = {k: jnp.zeros_like(v) for k, v in j_params.items()}
     j_v = {k: jnp.zeros_like(v) for k, v in j_params.items()}
-    jax_full = float(eval_full_fn(j_params, Xte, Yte))
-    jax_tail = float(eval_tail_fn(j_params, Xte, Yte))
+    jax_full = float(eval_full_fn(j_params, Xte, Yte)) / float(clen[Yte].mean())
+    jax_tail = float(eval_tail_fn(j_params, Xte, Yte)) / float(clen[Yte[:, spec.L2:]].mean())
 
-    step_fn = make_step({k: should_decay_param(k, v) for k, v in params.items()}, multi_device=False)
+    step_fn = make_step({k: should_decay_param(k, v_arr) for k, v_arr in params.items()}, multi_device=False)
     Xb, Yb = sample_batch_64(stream, spec.L, min(spec.batch, 16), 1)
-    # Warmup JIT compile
     j_params, j_m, j_v, _, _ = step_fn(
         j_params, j_m, j_v, Xb, Yb,
         jnp.asarray(1.0, dtype=master_dtype), jnp.asarray(spec.lr, dtype=master_dtype),
@@ -556,7 +633,9 @@ def bench_no_hidden_tax(spec: RungSpec, vocab_size: int = 65, steps: int = 10) -
     jax_sec_per_step = (time.time() - t_jax0) / steps
 
     return {
+        "model": variant.name,
         "rung": spec.name,
+        "vocab_size": v,
         "ref_full_loss": ref_full,
         "sel_full_loss": sel_full,
         "jax_full_loss": jax_full,
@@ -578,8 +657,7 @@ def export_teacher_soft_targets(
     max_windows: int = 8192,
     temperature: float = 1.0,
 ) -> Path:
-    """Export teacher probability targets (Xtr, Ytr, Ptr) for `src/taught.sel`,
-    distilling a bigbabytalk model back into babytalk's 34k-weight silicon shape."""
+    """Export teacher probability targets (Xtr, Ytr, Ptr) for `models/taught.sel`."""
     teacher_L = teacher_params["posenc0.P"].shape[0]
     if len(tokens) <= teacher_L + 1:
         raise ValueError("Corpus stream shorter than teacher context window")
