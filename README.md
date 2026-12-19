@@ -70,4 +70,37 @@ python -m bigbabytalk prepare --input /path/to/TinyStoriesV2-GPT4-train.txt --ou
 # 5. Train or auto-resume Rung A0 -> A4
 python -m bigbabytalk train --rung A0 --shards artifacts/tinystories --ckpt checkpoints/A0
 python -m bigbabytalk verify --ckpt checkpoints/A0 --shards artifacts/tinystories
+
+# 6. Reproduce the local TinyStories-297 empirical smoke receipt & figures
+python -m bigbabytalk local-receipt --steps 850 --schedule-steps 850 --batch 24 --lr 0.008
 ```
+
+## Verified local empirical receipt (`tiny` rung on TinyStories-297 90/10 split)
+
+Before burning GPU hours on Rungs `A0`–`A4`, `python -m bigbabytalk local-receipt`
+verifies the entire stack end-to-end on the exact 90/10 contiguous character
+split of `babytalk/corpus.txt` (`229,854` training characters, `25,555` held-out
+characters, `V = 65`, zero train/test character overlap, plus automated verification
+that `data/babytalk_297_sha256.txt` filters all `297/297` stories when preparing
+external TinyStories shards) using the float64 analytical NumPy BLAS engine with
+mid-run checkpoint crash/resume (`step 425 -> 850`):
+
+![bigbabytalk tiny empirical receipt](figures/smoke_progress.png)
+
+| Model / yardstick | Parameters | Context `L` | Held-out full (`nats/char`) | Held-out strided tail (`nats/char`) | Bits/char (`tail`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1-gram smoothed counts (`mumble`) | 65 | 1 | 3.0435 | 3.0435 | 4.3908 |
+| 2-gram smoothed counts (`parrot`) | 4,225 | 1 | 2.2824 | 2.2824 | 3.2928 |
+| 3-gram smoothed counts | — | 2 | 1.6645 | 1.6645 | 2.4014 |
+| `babytalk` 1-layer post-norm `talk` | 34,112 | 16 | 1.4970 | — | — |
+| 4-gram smoothed counts | — | 3 | 1.3529 | 1.3529 | 1.9518 |
+| **`bigbabytalk` 2-layer pre-norm `tiny` (`src/big.sel`)** | **111,360** | **64** | **1.3738** | **1.3369** | **1.9288** |
+
+- **Checkpoint SHA-256 receipt (`step 850`, `1,305,600` chars read):**
+  `c009bd7a7a4f5cdba5db3f1783d201e6a0c937f8c9cd32fedf387faa52b19361`
+- **Anti-parrot longest-common-substring audit (4 prompts × 200 generated chars vs. training shard):**
+  longest verbatim run = `41` chars (`< 48` parrot threshold), novel 16-grams = `94.9%`, `any_parrot = false`.
+
+## Pre-registered Ladder A scaling plan ($V = 96$, full 2.2 GB TinyStories)
+
+![Ladder A scaling curve](figures/ladder_a_plan.png)
