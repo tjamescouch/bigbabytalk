@@ -1,0 +1,256 @@
+"""Ladder A rung specifications, parameter/FLOP accounting, pre-committed loss
+predictions, and automated gate checks (docs/PLAN.md).
+
+Every rung runs the exact same 1-page `src/big.sel` model; only integer data
+constants (L, L2, DM, DK, NH, DH, NL) and training budgets vary.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import math
+
+
+@dataclass(frozen=True)
+class RungSpec:
+    name: str
+    stage: str              # "smoke" | "A0" | "A1" | "A2" | "A3" | "A4"
+    L: int                  # context window in characters
+    DM: int                 # residual stream width
+    DK: int                 # per-head query/key/value dimension
+    NH: int                 # attention heads
+    DH: int                 # feed-forward hidden width
+    NL: int                 # transformer blocks
+    lr: float               # peak learning rate
+    weight_decay: float     # decoupled AdamW weight decay (2D+ weights only)
+    grad_clip: float        # global L2 gradient clip norm
+    batch: int              # windows per optimizer step
+    passes: float           # passes over corpus (or fraction for A0/smoke)
+    target_chars: int       # total training characters budgeted (batch * L * steps)
+    warmup_steps: int
+    dtype: str              # "f64" | "f32" | "bf16"
+    predicted_nats: float   # pre-committed expected held-out loss BEFORE running
+    gate_rule: str          # human-readable gate criterion from PLAN.md
+
+    @property
+    def L2(self) -> int:
+        return self.L // 2
+
+    @property
+    def steps(self) -> int:
+        tokens_per_step = max(self.batch * self.L, 1)
+        return max(1, int(round(self.target_chars / tokens_per_step)))
+
+    def param_count(self, vocab_size: int = 96) -> int:
+        return count_params(
+            V=vocab_size, L=self.L, DM=self.DM, DK=self.DK,
+            NH=self.NH, DH=self.DH, NL=self.NL,
+        )
+
+    def sel_data_dims(self, vocab_size: int) -> dict[str, int]:
+        return {
+            "V": int(vocab_size),
+            "L": int(self.L),
+            "L2": int(self.L2),
+            "DM": int(self.DM),
+            "DK": int(self.DK),
+            "NH": int(self.NH),
+            "DH": int(self.DH),
+            "NL": int(self.NL),
+        }
+
+    def to_dict(self, vocab_size: int = 96) -> dict:
+        d = asdict(self)
+        d["L2"] = self.L2
+        d["steps"] = self.steps
+        d["params"] = self.param_count(vocab_size)
+        d.update(estimate_cost(self.param_count(vocab_size), self.target_chars))
+        return d
+
+
+def count_params(*, V: int, L: int, DM: int, DK: int, NH: int, DH: int, NL: int) -> int:
+    """Exact parameter count of `src/big.sel`:
+      embed(V, DM):           V * DM
+      posenc(L, DM):          L * DM
+      NL x attn(DM, DK, NH):  NL * 4 * (NH * DK * DM)     [Wq, Wk, Wv, Wo]
+      NL x ffn(DM, DH):       NL * (2 * DH * DM + DH + DM) [W1, b1, W2, b2]
+      out(DM, V):             V * DM
+    """
+    embed = V * DM
+    posenc = L * DM
+    attn = 4 * NH * DK * DM
+    ffn = 2 * DH * DM + DH + DM
+    head = V * DM
+    return int(embed + posenc + NL * (attn + ffn) + head)
+
+
+def param_shapes(*, V: int, L: int, DM: int, DK: int, NH: int, DH: int, NL: int) -> dict[str, tuple[int, ...]]:
+    """Exact dictionary of dotted SEL module parameter names -> shapes."""
+    shapes: dict[str, tuple[int, ...]] = {
+        "embed0.Em": (V, DM),
+        "posenc0.P": (L, DM),
+    }
+    for b in range(NL):
+        shapes[f"attn{b}.Wq"] = (NH, DK, DM)
+        shapes[f"attn{b}.Wk"] = (NH, DK, DM)
+        shapes[f"attn{b}.Wv"] = (NH, DK, DM)
+        shapes[f"attn{b}.Wo"] = (NH, DM, DK)
+        shapes[f"ffn{b}.W1"] = (DH, DM)
+        shapes[f"ffn{b}.b1"] = (DH,)
+        shapes[f"ffn{b}.W2"] = (DM, DH)
+        shapes[f"ffn{b}.b2"] = (DM,)
+    shapes["out0.Wo"] = (V, DM)
+    return shapes
+
+
+def estimate_cost(n_params: int, chars_read: int, h100_usd_per_hr: float = 3.0) -> dict[str, float]:
+    """Compute and wall-clock estimates matching docs/PLAN.md conventions:
+      - Operations = 6 * weights * characters read
+      - H100 sustained = 4.0e14 FLOP/s (40% MFU in bf16)
+      - M3 Ultra sustained = 5.5e11 FLOP/s (measured in sel today)
+    """
+    flops = 6.0 * float(n_params) * float(chars_read)
+    h100_hours = flops / (4.0e14 * 3600.0)
+    mac_hours = flops / (5.5e11 * 3600.0)
+    return {
+        "flops": flops,
+        "h100_hours": h100_hours,
+        "h100_usd": h100_hours * h100_usd_per_hr,
+        "m3_ultra_hours": mac_hours,
+        "m3_ultra_days": mac_hours / 24.0,
+    }
+
+
+TINYSTORIES_TRAIN_CHARS = 2_200_000_000   # ~2.2 GB full TinyStories train split
+
+
+# Pre-registered Ladder A specifications (predictions committed ahead of runs).
+LADDER_A: dict[str, RungSpec] = {
+    # Fast CI & local smoke rung (~108k weights): trains from scratch in seconds
+    "tiny": RungSpec(
+        name="tiny", stage="smoke",
+        L=64, DM=64, DK=16, NH=4, DH=256, NL=2,
+        lr=3e-3, weight_decay=0.01, grad_clip=1.0,
+        batch=32, passes=1.0, target_chars=409_600, warmup_steps=20,
+        dtype="f32", predicted_nats=1.85,
+        gate_rule="Smoke check: beats 2-gram baseline and matches numpy forward to 1e-5",
+    ),
+    # Rung A0: exact port of sel's stories.sel (1.4M weights, L=128, 17.2M chars)
+    "A0": RungSpec(
+        name="A0", stage="A0",
+        L=128, DM=192, DK=48, NH=4, DH=768, NL=3,
+        lr=1e-3, weight_decay=0.0, grad_clip=1.0,
+        batch=64, passes=0.8, target_chars=17_203_200, warmup_steps=150,
+        dtype="f32", predicted_nats=0.97,
+        gate_rule="Reproduces stories.sel (~0.97 nats/char at 17.2M chars) and beats 4-gram counts",
+    ),
+    # Rung A1: context sweep {128, 256, 512, 1024} at fixed ~1.4M core width/depth
+    "A1_128": RungSpec(
+        name="A1_128", stage="A1",
+        L=128, DM=192, DK=48, NH=4, DH=768, NL=3,
+        lr=1e-3, weight_decay=0.05, grad_clip=1.0,
+        batch=64, passes=0.05, target_chars=110_000_000, warmup_steps=500,
+        dtype="bf16", predicted_nats=0.86,
+        gate_rule="Baseline point of A1 context sweep (strided tail_loss)",
+    ),
+    "A1_256": RungSpec(
+        name="A1_256", stage="A1",
+        L=256, DM=192, DK=48, NH=4, DH=768, NL=3,
+        lr=1e-3, weight_decay=0.05, grad_clip=1.0,
+        batch=64, passes=0.05, target_chars=110_000_000, warmup_steps=500,
+        dtype="bf16", predicted_nats=0.81,
+        gate_rule="Context sweep L=256; compare strided tail_loss against best L",
+    ),
+    "A1_512": RungSpec(
+        name="A1_512", stage="A1",
+        L=512, DM=192, DK=48, NH=4, DH=768, NL=3,
+        lr=1e-3, weight_decay=0.05, grad_clip=1.0,
+        batch=64, passes=0.05, target_chars=110_000_000, warmup_steps=500,
+        dtype="bf16", predicted_nats=0.77,
+        gate_rule="Context sweep L=512; pick shortest L within 0.01 nats of best",
+    ),
+    "A1_1024": RungSpec(
+        name="A1_1024", stage="A1",
+        L=1024, DM=192, DK=48, NH=4, DH=768, NL=3,
+        lr=1e-3, weight_decay=0.05, grad_clip=1.0,
+        batch=32, passes=0.05, target_chars=110_000_000, warmup_steps=500,
+        dtype="bf16", predicted_nats=0.76,
+        gate_rule="Natural ceiling of single TinyStories (~900 chars avg); shortest L within 0.01 wins",
+    ),
+    # Rung A2: size sweep (1.4M, 5M, 20M, 80M weights), each reading 2.2 GB once at L=512
+    "A2_1M4": RungSpec(
+        name="A2_1M4", stage="A2",
+        L=512, DM=192, DK=48, NH=4, DH=768, NL=3,
+        lr=1e-3, weight_decay=0.1, grad_clip=1.0,
+        batch=128, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=1000,
+        dtype="bf16", predicted_nats=0.73,
+        gate_rule="Point 1 of TinyStories empirical scaling curve (1.4M, 1 pass)",
+    ),
+    "A2_5M": RungSpec(
+        name="A2_5M", stage="A2",
+        L=512, DM=256, DK=32, NH=8, DH=1024, NL=6,
+        lr=8e-4, weight_decay=0.1, grad_clip=1.0,
+        batch=128, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=1200,
+        dtype="bf16", predicted_nats=0.64,
+        gate_rule="Beats A2_1M4; smooth power-law descent on held-out tail_loss",
+    ),
+    "A2_20M": RungSpec(
+        name="A2_20M", stage="A2",
+        L=512, DM=448, DK=56, NH=8, DH=1792, NL=8,
+        lr=6e-4, weight_decay=0.1, grad_clip=1.0,
+        batch=128, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=1500,
+        dtype="bf16", predicted_nats=0.56,
+        gate_rule="Beats A2_5M; Chinchilla sweet-spot candidate at ~110 chars/weight",
+    ),
+    "A2_80M": RungSpec(
+        name="A2_80M", stage="A2",
+        L=512, DM=768, DK=64, NH=12, DH=3072, NL=11,
+        lr=4e-4, weight_decay=0.1, grad_clip=1.0,
+        batch=128, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=2000,
+        dtype="bf16", predicted_nats=0.51,
+        gate_rule="Beats A2_20M; anchors 4-point fit L(N) = E_inf + A * N^(-alpha)",
+    ),
+    # Rung A3: recommended size (default 80M; adjustable after A2 fit) read 4 times
+    "A3": RungSpec(
+        name="A3", stage="A3",
+        L=512, DM=768, DK=64, NH=12, DH=3072, NL=11,
+        lr=4e-4, weight_decay=0.1, grad_clip=1.0,
+        batch=128, passes=4.0, target_chars=4 * TINYSTORIES_TRAIN_CHARS, warmup_steps=3000,
+        dtype="bf16", predicted_nats=0.47,
+        gate_rule="4-epoch data-constrained point; measures multi-epoch gain vs A2_80M",
+    ),
+    # Rung A4: 2x recommended size (~161M weights), 4 passes -> proves corpus ceiling
+    "A4": RungSpec(
+        name="A4", stage="A4",
+        L=512, DM=960, DK=64, NH=15, DH=3840, NL=14,
+        lr=3e-4, weight_decay=0.1, grad_clip=1.0,
+        batch=128, passes=4.0, target_chars=4 * TINYSTORIES_TRAIN_CHARS, warmup_steps=4000,
+        dtype="bf16", predicted_nats=0.465,
+        gate_rule="THE CEILING: improves < 0.01 nats over A3 (or overfits) -> corpus exhausted",
+    ),
+}
+
+
+def get_rung(name: str) -> RungSpec:
+    if name in LADDER_A:
+        return LADDER_A[name]
+    upper = name.upper()
+    for k, v in LADDER_A.items():
+        if k.upper() == upper:
+            return v
+    raise KeyError(f"Unknown rung {name!r}; available: {', '.join(LADDER_A)}")
+
+
+def pick_a1_context(losses_by_L: dict[int, float], margin_nats: float = 0.01) -> int:
+    """PLAN.md A1 gate: pick the shortest context L within `margin_nats` of the best."""
+    if not losses_by_L:
+        raise ValueError("losses_by_L cannot be empty")
+    best = min(losses_by_L.values())
+    for length in sorted(losses_by_L):
+        if losses_by_L[length] <= best + margin_nats + 1e-12:
+            return length
+    return min(losses_by_L, key=losses_by_L.get)
+
+
+def nats_to_bpc(nats: float) -> float:
+    """Convert nats/character to bits/character (Shannon's units)."""
+    return float(nats) / math.log(2.0)

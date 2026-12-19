@@ -1,0 +1,608 @@
+"""Execution engine for bigbabytalk (`jax`, `sel`, and `numpy` backends).
+
+Design contract (docs/PLAN.md):
+  1. `src/big.sel` is the single mathematical definition of the model and its
+     module parameter names (`embed0.Em`, `posenc0.P`, `attn{b}.*`, `ffn{b}.*`,
+     `out0.Wo`). Hardware, bfloat16 casts, checkpointing, and multi-GPU data
+     parallelism live strictly here, never inside `net`.
+  2. Three interchangeable backends operate on the exact same parameter dict:
+     - `jax`: JIT-compiled mixed-precision (`bf16`/`f32`/`f64`) training with
+       f32 master weights, f32 LayerNorm & softmax reductions, decoupled AdamW
+       (weight decay on 2D+ matrices only), global L2 grad-norm clipping,
+       multi-device data parallelism (`jax.pmap` when >1 device), >2^31 uint8
+       memmap streaming, and exact `(params, m, v, step)` checkpoint resume.
+     - `sel`: Direct execution of `src/big.sel` through `sel.Program`, plus a
+       step-time and logit-parity benchmark (`bench_no_hidden_tax`).
+     - `numpy`: Pure float64 analytical backprop (`reference.loss_and_grad`)
+       with identical AdamW, global grad clip, cosine schedule, and checkpoint
+       resume so smoke runs and crash-recovery tests work without JAX.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import time
+
+import numpy as np
+
+from .checkpoint import latest_checkpoint_path, load_checkpoint, save_checkpoint
+from .corpus import ShardedCorpus, make_eval_windows, sample_batch_64
+from . import reference
+from .rungs import RungSpec
+
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+BIG_SEL_PATH = PACKAGE_ROOT / "src" / "big.sel"
+
+
+def cosine_lr(peak_lr: float, step: int, warmup_steps: int, total_steps: int, min_lr_ratio: float = 0.1) -> float:
+    """1-indexed linear warmup followed by cosine decay to `min_lr_ratio * peak_lr`."""
+    if step <= 0:
+        return 0.0
+    if warmup_steps > 0 and step <= warmup_steps:
+        return peak_lr * (float(step) / float(warmup_steps))
+    if total_steps <= warmup_steps:
+        return peak_lr
+    progress = min(1.0, max(0.0, float(step - warmup_steps) / float(total_steps - warmup_steps)))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return peak_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+
+
+def should_decay_param(name: str, arr: np.ndarray) -> bool:
+    """Decoupled AdamW decays 2D+ linear/embedding projections, never 1D biases or posenc."""
+    if name == "posenc0.P":
+        return False
+    return np.ndim(arr) >= 2
+
+
+def select_backend(requested: str = "auto") -> str:
+    if requested != "auto":
+        return requested
+    try:
+        import jax  # noqa: F401
+        return "jax"
+    except ImportError:
+        return "numpy"
+
+
+@dataclass
+class TrainResult:
+    rung: str
+    backend: str
+    step: int
+    chars_seen: int
+    params: dict[str, np.ndarray]
+    history: list[dict]
+    checkpoint_path: Path | None
+    weights_sha256: str | None
+
+
+# ---------------------------------------------------------------- NumPy backend
+
+def _adamw_step_numpy(
+    params: dict[str, np.ndarray],
+    grads: dict[str, np.ndarray],
+    opt_m: dict[str, np.ndarray],
+    opt_v: dict[str, np.ndarray],
+    *,
+    step: int,
+    lr: float,
+    weight_decay: float,
+    grad_clip: float,
+    beta1: float = 0.9,
+    beta2: float = 0.999,
+    eps: float = 1e-8,
+) -> float:
+    sq_sum = sum(float(np.sum(g * g)) for g in grads.values())
+    grad_norm = math.sqrt(sq_sum)
+    clip_scale = min(1.0, grad_clip / (grad_norm + 1e-12)) if grad_clip > 0 else 1.0
+
+    bc1 = 1.0 - (beta1 ** step)
+    bc2 = 1.0 - (beta2 ** step)
+    for k, p in params.items():
+        g = grads[k] * clip_scale
+        m = beta1 * opt_m[k] + (1.0 - beta1) * g
+        v = beta2 * opt_v[k] + (1.0 - beta2) * (g * g)
+        opt_m[k] = m
+        opt_v[k] = v
+        mh = m / bc1
+        vh = v / bc2
+        upd = mh / (np.sqrt(vh) + eps)
+        if weight_decay > 0.0 and should_decay_param(k, p):
+            p = p * (1.0 - lr * weight_decay)
+        params[k] = p - lr * upd
+    return grad_norm
+
+
+# ---------------------------------------------------------------- JAX backend
+
+def _build_jax_stepper(spec: RungSpec):
+    import jax
+    import jax.numpy as jnp
+
+    compute_dtype = {
+        "bf16": jnp.bfloat16,
+        "f32": jnp.float32,
+        "f64": jnp.float64,
+    }[spec.dtype]
+    master_dtype = jnp.float64 if spec.dtype == "f64" else jnp.float32
+    L = spec.L
+    future = jnp.triu(jnp.ones((L, L), dtype=bool), 1)[None, None, :, :]
+
+    def ln_f32(x):
+        xf = x.astype(jnp.float32) if compute_dtype == jnp.bfloat16 else x
+        mu = jnp.mean(xf, axis=-1, keepdims=True)
+        var = jnp.var(xf, axis=-1, keepdims=True)
+        out = (xf - mu) / jnp.sqrt(var + 1e-5)
+        return out.astype(compute_dtype)
+
+    def forward_batch_jax(params, X):
+        Em = params["embed0.Em"].astype(compute_dtype)
+        P = params["posenc0.P"].astype(compute_dtype)
+        h = Em[X] + P[None, :, :]
+        for b in range(spec.NL):
+            Wq = params[f"attn{b}.Wq"].astype(compute_dtype)
+            Wk = params[f"attn{b}.Wk"].astype(compute_dtype)
+            Wv = params[f"attn{b}.Wv"].astype(compute_dtype)
+            Wo = params[f"attn{b}.Wo"].astype(compute_dtype)
+            n = ln_f32(h)
+            q = jnp.einsum("hkd,bid->bhik", Wq, n)
+            k = jnp.einsum("hkd,bjd->bhjk", Wk, n)
+            v = jnp.einsum("hkd,bjd->bhjk", Wv, n)
+            scores = jnp.einsum("bhik,bhjk->bhij", q, k).astype(jnp.float32)
+            scores = (scores - 1e9 * future) / math.sqrt(spec.DK)
+            probs = jax.nn.softmax(scores, axis=-1).astype(compute_dtype)
+            att = jnp.einsum("bhij,bhjk->bhik", probs, v)
+            h = h + jnp.einsum("hdk,bhik->bid", Wo, att)
+
+            W1 = params[f"ffn{b}.W1"].astype(compute_dtype)
+            b1 = params[f"ffn{b}.b1"].astype(compute_dtype)
+            W2 = params[f"ffn{b}.W2"].astype(compute_dtype)
+            b2 = params[f"ffn{b}.b2"].astype(compute_dtype)
+            n2 = ln_f32(h)
+            act = jax.nn.relu(jnp.einsum("ud,bid->biu", W1, n2) + b1)
+            h = h + jnp.einsum("du,biu->bid", W2, act) + b2
+
+        nf = ln_f32(h)
+        Wo_out = params["out0.Wo"].astype(compute_dtype)
+        return jnp.einsum("vd,bid->biv", Wo_out, nf).astype(jnp.float32)
+
+    def batch_loss(params, X, Y, start_pos: int = 0):
+        logits = forward_batch_jax(params, X)[:, start_pos:, :]
+        logp = jax.nn.log_softmax(logits, axis=-1)
+        ys = Y[:, start_pos:]
+        picked = jnp.take_along_axis(logp, ys[:, :, None], axis=-1)[..., 0]
+        return -jnp.mean(picked)
+
+    vg = jax.value_and_grad(lambda p, X, Y: batch_loss(p, X, Y, 0))
+    decay_mask = None
+
+    def make_step(mask_dict, multi_device: bool = False):
+        def single_grad(params, X, Y):
+            return vg(params, X, Y)
+
+        def apply_updates(params, grads, opt_m, opt_v, step_f, lr_f):
+            sq = sum(jnp.sum(g.astype(jnp.float32) ** 2) for g in grads.values())
+            gnorm = jnp.sqrt(sq)
+            scale = jnp.where(
+                spec.grad_clip > 0,
+                jnp.minimum(1.0, spec.grad_clip / (gnorm + 1e-12)),
+                1.0,
+            ).astype(master_dtype)
+            bc1 = 1.0 - (0.9 ** step_f)
+            bc2 = 1.0 - (0.999 ** step_f)
+            new_p, new_m, new_v = {}, {}, {}
+            for k in params:
+                g = grads[k].astype(master_dtype) * scale
+                m = 0.9 * opt_m[k] + 0.1 * g
+                v = 0.999 * opt_v[k] + 0.001 * (g * g)
+                new_m[k] = m
+                new_v[k] = v
+                upd = (m / bc1) / (jnp.sqrt(v / bc2) + 1e-8)
+                p = params[k]
+                if spec.weight_decay > 0.0 and mask_dict[k]:
+                    p = p * (1.0 - lr_f * spec.weight_decay)
+                new_p[k] = p - lr_f * upd
+            return new_p, new_m, new_v, gnorm
+
+        if not multi_device:
+            @jax.jit
+            def step_fn(params, opt_m, opt_v, X, Y, step_f, lr_f):
+                loss_v, grads = single_grad(params, X, Y)
+                new_p, new_m, new_v, gnorm = apply_updates(params, grads, opt_m, opt_v, step_f, lr_f)
+                return new_p, new_m, new_v, loss_v, gnorm
+            return step_fn
+
+        def pmap_body(params, opt_m, opt_v, X_shard, Y_shard, step_f, lr_f):
+            loss_v, grads = single_grad(params, X_shard, Y_shard)
+            loss_v = jax.lax.pmean(loss_v, axis_name="dp")
+            grads = jax.lax.pmean(grads, axis_name="dp")
+            new_p, new_m, new_v, gnorm = apply_updates(params, grads, opt_m, opt_v, step_f, lr_f)
+            return new_p, new_m, new_v, loss_v, gnorm
+
+        return jax.pmap(pmap_body, axis_name="dp")
+
+    @jax.jit
+    def eval_full_fn(params, X, Y):
+        return batch_loss(params, X, Y, 0)
+
+    @jax.jit
+    def eval_tail_fn(params, X, Y):
+        return batch_loss(params, X, Y, spec.L2)
+
+    return master_dtype, forward_batch_jax, make_step, eval_full_fn, eval_tail_fn
+
+
+# ---------------------------------------------------------------- Unified trainer
+
+def train_rung(
+    spec: RungSpec,
+    corpus: ShardedCorpus,
+    *,
+    ckpt_dir: Path | None = None,
+    max_steps: int | None = None,
+    schedule_steps: int | None = None,
+    eval_every: int = 100,
+    ckpt_every: int = 250,
+    eval_windows: int = 128,
+    seed: int = 0,
+    backend: str = "auto",
+    resume: bool = True,
+    verbose: bool = True,
+) -> TrainResult:
+    """Train or resume a Ladder A rung from `step` up to `max_steps` (or `spec.steps`).
+
+    `schedule_steps` sets the cosine-decay horizon (defaults to `spec.steps`),
+    kept independent of `max_steps` so stopping early and resuming later
+    produces bit-for-bit identical iterates to an uninterrupted run.
+    """
+    chosen = select_backend(backend)
+    stop_step = int(max_steps) if max_steps is not None else spec.steps
+    horizon_steps = int(schedule_steps) if schedule_steps is not None else max(spec.steps, stop_step)
+
+    train_mm = corpus.open_train()
+    hold_mm = corpus.open_hold()
+    Xte, Yte = make_eval_windows(hold_mm, spec.L, max_windows=eval_windows, stride=spec.L2)
+
+    start_step = 0
+    history: list[dict] = []
+    ckpt_path: Path | None = None
+    sha: str | None = None
+
+    if resume and ckpt_dir is not None and latest_checkpoint_path(ckpt_dir) is not None:
+        st = load_checkpoint(ckpt_dir)
+        params = st.params
+        opt_m = st.opt_m or {k: np.zeros_like(v) for k, v in params.items()}
+        opt_v = st.opt_v or {k: np.zeros_like(v) for k, v in params.items()}
+        start_step = st.step
+        history = st.history
+        sha = st.weights_sha256
+        if verbose:
+            print(f"[resume] loaded step {start_step}/{stop_step} from {ckpt_dir} (sha256={sha[:12]}...)")
+    else:
+        if chosen == "sel":
+            params = init_params_via_sel(spec, corpus.vocab_size, seed=seed)
+        else:
+            params = reference.init_params_numpy(spec, corpus.vocab_size, seed=seed)
+        opt_m = {k: np.zeros_like(v) for k, v in params.items()}
+        opt_v = {k: np.zeros_like(v) for k, v in params.items()}
+
+    if chosen == "sel":
+        return _train_via_sel_program(
+            spec, corpus, train_mm, Xte, Yte, params,
+            start_step=start_step, total_steps=stop_step,
+            ckpt_dir=ckpt_dir, seed=seed, history=history, verbose=verbose,
+        )
+
+    t0 = time.time()
+    if chosen == "jax":
+        import jax
+        import jax.numpy as jnp
+
+        n_dev = jax.local_device_count()
+        multi = (n_dev > 1) and (spec.batch % n_dev == 0)
+        master_dtype, _, make_step, eval_full_fn, eval_tail_fn = _build_jax_stepper(spec)
+        mask_dict = {k: should_decay_param(k, v) for k, v in params.items()}
+        step_fn = make_step(mask_dict, multi_device=multi)
+
+        j_params = {k: jnp.asarray(v, dtype=master_dtype) for k, v in params.items()}
+        j_m = {k: jnp.asarray(v, dtype=master_dtype) for k, v in opt_m.items()}
+        j_v = {k: jnp.asarray(v, dtype=master_dtype) for k, v in opt_v.items()}
+        if multi:
+            j_params = jax.device_put_replicated(j_params, jax.local_devices())
+            j_m = jax.device_put_replicated(j_m, jax.local_devices())
+            j_v = jax.device_put_replicated(j_v, jax.local_devices())
+
+        def unrep(tree):
+            return {k: np.asarray(v[0] if multi else v) for k, v in tree.items()}
+
+        for step in range(start_step + 1, stop_step + 1):
+            lr_t = cosine_lr(spec.lr, step, spec.warmup_steps, horizon_steps)
+            step_seed = (seed * 1_000_003) + step
+            Xb, Yb = sample_batch_64(train_mm, spec.L, spec.batch, step_seed)
+            if multi:
+                per_dev = spec.batch // n_dev
+                Xb_in = Xb.reshape(n_dev, per_dev, spec.L)
+                Yb_in = Yb.reshape(n_dev, per_dev, spec.L)
+                s_in = jnp.full((n_dev,), float(step), dtype=master_dtype)
+                lr_in = jnp.full((n_dev,), float(lr_t), dtype=master_dtype)
+                j_params, j_m, j_v, loss_v, gnorm_v = step_fn(j_params, j_m, j_v, Xb_in, Yb_in, s_in, lr_in)
+                tr_loss = float(loss_v[0])
+                gnorm = float(gnorm_v[0])
+            else:
+                j_params, j_m, j_v, loss_v, gnorm_v = step_fn(
+                    j_params, j_m, j_v, Xb, Yb,
+                    jnp.asarray(float(step), dtype=master_dtype),
+                    jnp.asarray(float(lr_t), dtype=master_dtype),
+                )
+                tr_loss = float(loss_v)
+                gnorm = float(gnorm_v)
+
+            chars_seen = step * spec.batch * spec.L
+            if step == 1 or step % eval_every == 0 or step == stop_step:
+                eval_p = {k: (v[0] if multi else v) for k, v in j_params.items()}
+                full_l = float(eval_full_fn(eval_p, Xte, Yte))
+                tail_l = float(eval_tail_fn(eval_p, Xte, Yte))
+                rec = {
+                    "step": step, "chars_seen": chars_seen, "lr": lr_t,
+                    "train_loss": tr_loss, "held_loss": full_l, "tail_loss": tail_l,
+                    "grad_norm": gnorm, "elapsed_s": time.time() - t0,
+                }
+                history.append(rec)
+                if verbose:
+                    print(
+                        f"[step {step:6d}/{stop_step}] {chars_seen:>12,} chars | "
+                        f"train {tr_loss:.4f} | held {full_l:.4f} | tail {tail_l:.4f} nats"
+                    )
+
+            if ckpt_dir is not None and (step % ckpt_every == 0 or step == stop_step):
+                params = unrep(j_params)
+                opt_m = unrep(j_m)
+                opt_v = unrep(j_v)
+                ckpt_path, sha = save_checkpoint(
+                    ckpt_dir, rung=spec.name, step=step, chars_seen=chars_seen,
+                    seed=seed, params=params, opt_m=opt_m, opt_v=opt_v,
+                    history=history, extra={"vocab_size": corpus.vocab_size, "dtype": spec.dtype},
+                )
+
+        params = unrep(j_params)
+        return TrainResult(
+            rung=spec.name, backend="jax", step=stop_step,
+            chars_seen=stop_step * spec.batch * spec.L,
+            params=params, history=history, checkpoint_path=ckpt_path, weights_sha256=sha,
+        )
+
+    # Pure-NumPy analytical training loop (smoke runs, tests, JAX-free verification)
+    params = {k: np.array(v, dtype=np.float64, copy=True) for k, v in params.items()}
+    opt_m = {k: np.array(v, dtype=np.float64, copy=True) for k, v in opt_m.items()}
+    opt_v = {k: np.array(v, dtype=np.float64, copy=True) for k, v in opt_v.items()}
+
+    for step in range(start_step + 1, stop_step + 1):
+        lr_t = cosine_lr(spec.lr, step, spec.warmup_steps, horizon_steps)
+        step_seed = (seed * 1_000_003) + step
+        Xb, Yb = sample_batch_64(train_mm, spec.L, spec.batch, step_seed)
+        tr_loss, grads = reference.loss_and_grad(params, Xb, Yb, start_pos=0)
+        gnorm = _adamw_step_numpy(
+            params, grads, opt_m, opt_v,
+            step=step, lr=lr_t, weight_decay=spec.weight_decay, grad_clip=spec.grad_clip,
+        )
+        chars_seen = step * spec.batch * spec.L
+        if step == 1 or step % eval_every == 0 or step == stop_step:
+            full_l = reference.loss(params, Xte, Yte, start_pos=0)
+            tail_l = reference.tail_loss(params, Xte, Yte, L2=spec.L2)
+            rec = {
+                "step": step, "chars_seen": chars_seen, "lr": lr_t,
+                "train_loss": tr_loss, "held_loss": full_l, "tail_loss": tail_l,
+                "grad_norm": gnorm, "elapsed_s": time.time() - t0,
+            }
+            history.append(rec)
+            if verbose:
+                print(
+                    f"[step {step:6d}/{stop_step}] {chars_seen:>12,} chars | "
+                    f"train {tr_loss:.4f} | held {full_l:.4f} | tail {tail_l:.4f} nats"
+                )
+        if ckpt_dir is not None and (step % ckpt_every == 0 or step == stop_step):
+            ckpt_path, sha = save_checkpoint(
+                ckpt_dir, rung=spec.name, step=step, chars_seen=chars_seen,
+                seed=seed, params=params, opt_m=opt_m, opt_v=opt_v,
+                history=history, extra={"vocab_size": corpus.vocab_size, "dtype": "f64"},
+            )
+
+    return TrainResult(
+        rung=spec.name, backend="numpy", step=stop_step,
+        chars_seen=stop_step * spec.batch * spec.L,
+        params=params, history=history, checkpoint_path=ckpt_path, weights_sha256=sha,
+    )
+
+
+# ---------------------------------------------------------------- Direct SEL Program bridge
+
+def init_params_via_sel(spec: RungSpec, vocab_size: int, seed: int = 0) -> dict[str, np.ndarray]:
+    """Instantiate `src/big.sel` in `sel.Program` and extract its initial parameters."""
+    import sel
+
+    dummy_str = np.zeros(spec.L + 4, dtype=np.int32)
+    dummy_x = np.zeros((2, spec.L), dtype=np.int32)
+    p = sel.Program(
+        BIG_SEL_PATH.read_text(encoding="utf-8"),
+        data={**spec.sel_data_dims(vocab_size), "Str": dummy_str, "Xte": dummy_x, "Yte": dummy_x},
+        seed=seed,
+        config={"dtype": "f32"} if spec.dtype != "f64" else None,
+    )
+    w = p.run("fit", via="sgd(0.0, 1) batch 2 measure 2")
+    return {k: np.asarray(v) for k, v in w.values.items() if "." in k}
+
+
+def _train_via_sel_program(
+    spec: RungSpec,
+    corpus: ShardedCorpus,
+    train_mm: np.ndarray,
+    Xte: np.ndarray,
+    Yte: np.ndarray,
+    params: dict[str, np.ndarray],
+    *,
+    start_step: int,
+    total_steps: int,
+    ckpt_dir: Path | None,
+    seed: int,
+    history: list[dict],
+    verbose: bool,
+) -> TrainResult:
+    import sel
+
+    if int(train_mm.shape[0]) >= (1 << 31) - 1:
+        raise ValueError(
+            "Direct `sel.Program` WindowSet uses 32-bit indices (< 2^31 chars); "
+            "use `--backend jax` for >2^31 streaming over the full 2.2 GB corpus."
+        )
+    rem_steps = max(0, total_steps - start_step)
+    p = sel.Program(
+        BIG_SEL_PATH.read_text(encoding="utf-8"),
+        data={
+            **spec.sel_data_dims(corpus.vocab_size),
+            "Str": np.asarray(train_mm, dtype=np.int32),
+            "Xte": Xte,
+            "Yte": Yte,
+        },
+        seed=seed + start_step,
+        config={"dtype": "f32", "chunk": 128} if spec.dtype != "f64" else {"chunk": 128},
+    )
+    t0 = time.time()
+    if rem_steps > 0:
+        wu = max(0, spec.warmup_steps - start_step)
+        via = (
+            f"adam({spec.lr}, {rem_steps}) batch {spec.batch} "
+            f"{f'warmup {wu} ' if wu > 0 else ''}decay cosine measure {min(1024, len(Xte))}"
+        )
+        w = p.run("fit", via=via, start=params)
+        params = {k: np.asarray(v) for k, v in w.values.items() if "." in k}
+        tr_obj = float(w.objective)
+    else:
+        _ = p.run("fit", via="sgd(0.0, 1) batch 2 measure 2", start=params)
+        tr_obj = float("nan")
+
+    held_l = float(np.asarray(p.eval("loss")))
+    tail_l = float(np.asarray(p.eval("tail_loss")))
+    chars_seen = total_steps * spec.batch * spec.L
+    history.append({
+        "step": total_steps, "chars_seen": chars_seen, "lr": spec.lr,
+        "train_loss": tr_obj, "held_loss": held_l, "tail_loss": tail_l,
+        "elapsed_s": time.time() - t0,
+    })
+    ckpt_path, sha = (None, None)
+    if ckpt_dir is not None:
+        ckpt_path, sha = save_checkpoint(
+            ckpt_dir, rung=spec.name, step=total_steps, chars_seen=chars_seen,
+            seed=seed, params=params, history=history,
+            extra={"vocab_size": corpus.vocab_size, "backend": "sel"},
+        )
+    if verbose:
+        print(f"[sel] {spec.name} finished {total_steps} steps: held={held_l:.4f}, tail={tail_l:.4f} nats")
+    return TrainResult(
+        rung=spec.name, backend="sel", step=total_steps, chars_seen=chars_seen,
+        params=params, history=history, checkpoint_path=ckpt_path, weights_sha256=sha,
+    )
+
+
+def bench_no_hidden_tax(spec: RungSpec, vocab_size: int = 65, steps: int = 10) -> dict:
+    """PLAN.md Rule #2 ('No hidden tax'): verify `src/big.sel` in `sel.Program`
+    matches our JAX & NumPy forward passes and compare step wall-clock times."""
+    import sel
+
+    rng = np.random.default_rng(42)
+    n_stream = max(spec.L * 32, 4096)
+    stream = rng.integers(0, vocab_size, size=n_stream, dtype=np.int32)
+    Xte, Yte = make_eval_windows(stream[-spec.L * 8:], spec.L, max_windows=8, stride=spec.L2)
+    params = reference.init_params_numpy(spec, vocab_size, seed=7)
+
+    # 1. Pure NumPy reference loss
+    ref_full = reference.loss(params, Xte, Yte, start_pos=0)
+    ref_tail = reference.tail_loss(params, Xte, Yte, L2=spec.L2)
+
+    # 2. SEL Program evaluation & step timing
+    p = sel.Program(
+        BIG_SEL_PATH.read_text(encoding="utf-8"),
+        data={**spec.sel_data_dims(vocab_size), "Str": stream, "Xte": Xte, "Yte": Yte},
+        config={"dtype": "f32"} if spec.dtype != "f64" else None,
+    )
+    _ = p.run("fit", via="sgd(0.0, 1) batch 4 measure 4", start=params)
+    sel_full = float(np.asarray(p.eval("loss")))
+    sel_tail = float(np.asarray(p.eval("tail_loss")))
+
+    t_sel0 = time.time()
+    _ = p.run("fit", via=f"adam({spec.lr}, {steps}) batch {min(spec.batch, 16)} measure 8", start=params)
+    sel_sec_per_step = (time.time() - t_sel0) / steps
+
+    # 3. JAX engine evaluation & step timing
+    import jax.numpy as jnp
+
+    master_dtype, _, make_step, eval_full_fn, eval_tail_fn = _build_jax_stepper(spec)
+    j_params = {k: jnp.asarray(v, dtype=master_dtype) for k, v in params.items()}
+    j_m = {k: jnp.zeros_like(v) for k, v in j_params.items()}
+    j_v = {k: jnp.zeros_like(v) for k, v in j_params.items()}
+    jax_full = float(eval_full_fn(j_params, Xte, Yte))
+    jax_tail = float(eval_tail_fn(j_params, Xte, Yte))
+
+    step_fn = make_step({k: should_decay_param(k, v) for k, v in params.items()}, multi_device=False)
+    Xb, Yb = sample_batch_64(stream, spec.L, min(spec.batch, 16), 1)
+    # Warmup JIT compile
+    j_params, j_m, j_v, _, _ = step_fn(
+        j_params, j_m, j_v, Xb, Yb,
+        jnp.asarray(1.0, dtype=master_dtype), jnp.asarray(spec.lr, dtype=master_dtype),
+    )
+    t_jax0 = time.time()
+    for s in range(1, steps + 1):
+        j_params, j_m, j_v, loss_v, _ = step_fn(
+            j_params, j_m, j_v, Xb, Yb,
+            jnp.asarray(float(s), dtype=master_dtype), jnp.asarray(spec.lr, dtype=master_dtype),
+        )
+    _ = float(loss_v)
+    jax_sec_per_step = (time.time() - t_jax0) / steps
+
+    return {
+        "rung": spec.name,
+        "ref_full_loss": ref_full,
+        "sel_full_loss": sel_full,
+        "jax_full_loss": jax_full,
+        "sel_vs_numpy_diff": abs(sel_full - ref_full),
+        "jax_vs_numpy_diff": abs(jax_full - ref_full),
+        "sel_tail_vs_numpy_diff": abs(sel_tail - ref_tail),
+        "jax_tail_vs_numpy_diff": abs(jax_tail - ref_tail),
+        "sel_sec_per_step": sel_sec_per_step,
+        "jax_sec_per_step": jax_sec_per_step,
+    }
+
+
+def export_teacher_soft_targets(
+    teacher_params: dict[str, np.ndarray],
+    tokens: np.ndarray,
+    out_npz: Path,
+    *,
+    student_L: int = 16,
+    max_windows: int = 8192,
+    temperature: float = 1.0,
+) -> Path:
+    """Export teacher probability targets (Xtr, Ytr, Ptr) for `src/taught.sel`,
+    distilling a bigbabytalk model back into babytalk's 34k-weight silicon shape."""
+    teacher_L = teacher_params["posenc0.P"].shape[0]
+    if len(tokens) <= teacher_L + 1:
+        raise ValueError("Corpus stream shorter than teacher context window")
+    starts = np.linspace(0, len(tokens) - teacher_L - 2, min(max_windows, len(tokens) - teacher_L - 1), dtype=np.int64)
+    X_stu, Y_stu, P_stu = [], [], []
+    for st in starts:
+        x_full = np.asarray(tokens[st:st + teacher_L], dtype=np.int64)
+        y_full = np.asarray(tokens[st + 1:st + teacher_L + 1], dtype=np.int64)
+        logits = reference.forward_batch(teacher_params, x_full)[-student_L:]
+        probs = reference.softmax(logits / temperature).astype(np.float32)
+        X_stu.append(x_full[-student_L:].astype(np.int32))
+        Y_stu.append(y_full[-student_L:].astype(np.int32))
+        P_stu.append(probs)
+    out_npz = Path(out_npz)
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        out_npz,
+        Xtr=np.stack(X_stu),
+        Ytr=np.stack(Y_stu),
+        Ptr=np.stack(P_stu),
+    )
+    return out_npz

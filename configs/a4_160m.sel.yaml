@@ -1,0 +1,6 @@
+# Sidecar solver configuration for Rung A4-160M ceiling check (161M weights, 4 passes)
+fit:
+  via: adam(0.0003, 136000) batch 128 warmup 3000 decay cosine measure 1024
+seed: 0
+chunk: 16
+dtype: f32

@@ -1,0 +1,6 @@
+# Sidecar solver configuration for CI / laptop smoke rung (~108k weights, L=64)
+fit:
+  via: adam(0.003, 200) batch 32 warmup 20 decay cosine measure 256
+seed: 0
+chunk: 64
+dtype: f32

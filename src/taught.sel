@@ -1,0 +1,32 @@
+-- taught: the silicon bridge back to babytalk's 34k-weight `talk` chip.
+--
+-- Exact same architecture as babytalk/src/models/talk.sel (L=16, dm=64,
+-- dk=32, dh=128, one causal head, post-norm output), trained by matching
+-- the bigbabytalk teacher's soft next-character distribution Pt alongside
+-- the true next character y. Drop the solved weights into synth/export.py
+-- and talk_lm.v babbles a better story with zero RTL changes.
+
+L = 16
+Dtr = data(Xtr, Ytr, Ptr)
+Dte = data(Xte, Yte)
+
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)
+
+embed(v, d)  ? Em[v, d] = \x. Em[x]
+posenc(n, d) ? P[n, d]  = \xs. xs + P
+
+attn(dm, dk) ? Wq[dk, dm], Wk[dk, dm], Wv[dm, dm] = \xs. y
+  where y[i] = xs[i] + E[j ~ %[j; sqrt(dk)] (M[i, j] - (Wq xs[i]) . (Wk xs[j]))] (Wv xs[j])
+
+ffn(dm, dh) ? W1[dh, dm], b1[dh], W2[dm, dh], b2[dm] = map(\x. x + W2 relu(W1 x + b1) + b2)
+out(dm, v)  ? Wo[v, dm] = map(\x. Wo norm(x))
+
+net = embed(V, 64) >> posenc(L, 64) >> attn(64, 32) >> ffn(64, 128) >> out(64, V)
+
+soft_xent(logits, p) = lse[c] logits[c] - p . logits
+
+taught = @ E[(x, y, p) ~ Dtr] +[i] (0.5 xent(net(x)[i], y[i]) + 0.5 soft_xent(net(x)[i], p[i])) / L
+taught via adam(0.01, 4000) batch 64 warmup 200 decay cosine
+
+taught_heldout = E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i]) / L

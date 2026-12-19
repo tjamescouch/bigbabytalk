@@ -1,0 +1,6 @@
+# Sidecar solver configuration for Rung A0 (1.4M weights, L=128)
+fit:
+  via: adam(0.001, 2100) batch 64 warmup 150 decay cosine measure 1024
+seed: 0
+chunk: 128
+dtype: f32

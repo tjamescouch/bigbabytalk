@@ -1,0 +1,6 @@
+# Sidecar solver configuration for Rung A2-20M (19.6M weights, 1 pass over TinyStories)
+fit:
+  via: adam(0.0006, 34000) batch 128 warmup 1500 decay cosine measure 1024
+seed: 0
+chunk: 64
+dtype: f32

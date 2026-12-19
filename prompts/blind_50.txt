@@ -1,0 +1,52 @@
+# Frozen 50 blind evaluation prompts for bigbabytalk (PLAN.md Risk #2).
+# One prompt per line. Never train on this file; evaluate blind across rungs.
+Once upon a time, there was a little owl who was afraid of the dark. One night,
+Lily opened the small wooden box under her bed and gasped. Inside it was
+"Please don't touch the red button," said Dad, putting down his wrench. Tom looked at
+One rainy afternoon, Ben and his dog Max found a muddy key by the garden gate.
+There was once a tiny tugboat named Pip who wanted to cross the wide ocean.
+Mia loved to bake bread with her grandma, except when the dough began to
+In the middle of the quiet library, a green frog jumped right onto the librarian's
+Sam had two shiny coins in his pocket: one for an apple, and one for
+"If we share the umbrella, neither of us will get soaked," said Anna, but Leo
+Once upon a time, a friendly snowman wished he could see what summer looked like.
+Every morning at sunrise, the old clockmaker wound every clock except the silver one.
+Lucy tried to tie her yellow shoelaces three times, and on the third try
+Down at the bottom of the fishbowl, Barnaby the snail was planning a very slow
+"Where did all the strawberries go?" asked Mom, looking at Timmy's bright red
+A brave little ant named Kip carried a crumb twice his size up the steep
+When the lights went out during supper, Grandpa lit a tall white candle and said,
+On the highest branch of the apple tree sat a kite that nobody could reach.
+"That isn't a rock," whispered Sara as the gray shell slowly began to move.
+Once upon a time, there was a paintbrush that only liked to paint blue skies.
+Benny the rabbit promised to watch his sister's carrot while she went for water.
+The toy train chugged around the track four times before the bridge suddenly
+"I can't sleep because the moon is too bright," complained the little bear.
+At the village market, Nora traded her cracked teapot for three speckled
+Max built the tallest block tower in the classroom, right up until the classroom cat
+Once upon a time, in a cozy burrow under an oak root, two badgers argued over
+"Hold the flashlight steady," whispered Dad as they peeked behind the washing machine.
+Clara wanted to whistle like the robins in the hedge, so she pursed her lips and
+The little blue tractor worked hard all autumn, pulling heavy carts of orange
+"Wait for me!" called Pip, flapping his short wings after the older geese.
+Inside her yellow raincoat pocket, Rosie discovered a crumpled map of the backyard.
+Once upon a time, a clumsy dragon sneezed and accidentally toasted his own
+Whenever the wind blew from the north, the weathervane rooster spun three times and
+Tommy wanted to wrap Mom's birthday gift by himself, even though the tape kept
+By the edge of the pond, a paper boat floated past three sleepy turtles.
+"Why is your backpack wiggling?" asked the teacher when Leo walked into class.
+Once upon a time, there was a bell on a bicycle that had lost its ring.
+Eva planted five sunflower seeds in a row and watered them every Tuesday.
+The kitten climbed effortlessly up the curtains, then realized she had no idea how to
+"We can build a bridge out of flat stones," suggested Maya, rolling up her sleeves.
+A squirrel named Nutmeg hid forty acorns for winter and immediately forgot where
+When the ice cream truck turned onto Oak Street, Sam only had one mitten on.
+Once upon a time, a shy scarecrow wished the crows would stay and talk to him.
+Oliver mixed blue paint and yellow paint on his paper plate, expecting purple, when
+"Be very quiet," whispered Mom, pointing toward the tall grass beside the barn.
+The wooden rocking horse in the attic hadn't rocked in ten years until
+Ruby found a lost mitten on the snowy swing and decided to look for its owner.
+"I don't like soup without crackers," said Jack, folding his arms at the table.
+Once upon a time, two twin fireflies practiced blinking in code across the meadow.
+As the ferry pulled away from the dock, Emma waved her red scarf until
+The moral of the story wasn't what anyone expected when the fox returned the

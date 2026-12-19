@@ -1,0 +1,39 @@
+-- bigbabytalk: one causal transformer across every rung of Ladder A.
+--
+-- The model fits on one page at every size from 100k to 160M weights.
+-- Architecture dimensions (V, L, L2, DM, DK, NH, DH, NL) and token arrays
+-- (Str, Xte, Yte) enter as data; devices, precision, checkpoints and step
+-- budgets live outside in the sidecar / runner so `net` never mentions hardware.
+--
+-- math: \hat\theta = \arg\min_\theta \mathbb{E}_{(x,y)\sim D_{\mathrm{tr}}}\frac{1}{L}\sum_{i=0}^{L-1}\mathrm{xent}(\mathrm{net}_\theta(x)_i, y_i)
+
+Dtr = windows(Str, L)
+Dte = data(Xte, Yte)
+
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)
+
+embed(v, d)  ? Em[v, d] = \x. Em[x]
+posenc(n, d) ? P[n, d]  = \xs. xs + P
+
+attn(dm, dk, nh) ? Wq[nh, dk, dm], Wk[nh, dk, dm], Wv[nh, dk, dm], Wo[nh, dm, dk] = \xs. y
+  where q[h, i] = Wq[h] norm(xs[i]),
+        k[h, j] = Wk[h] norm(xs[j]),
+        v[h, j] = Wv[h] norm(xs[j]),
+        y[i] = xs[i] + +[h: 0..nh-1] Wo[h] E[j ~ %[j; sqrt(dk)] (M[i, j] - q[h, i] . k[h, j])] v[h, j]
+
+ffn(dm, dh) ? W1[dh, dm], b1[dh], W2[dm, dh], b2[dm] = map(\x. x + W2 relu(W1 norm(x) + b1) + b2)
+out(dm, v)  ? Wo[v, dm] = map(\x. Wo norm(x))
+
+block(dm, dk, nh, dh) = attn(dm, dk, nh) >> ffn(dm, dh)
+net = embed(V, DM) >> posenc(L, DM) >> (block(DM, DK, NH, DH) ** NL) >> out(DM, V)
+
+fit = @ E[(x, y) ~ Dtr] +[i] xent(net(x)[i], y[i]) / L
+fit via adam(0.001, 1000) batch 64 warmup 100 decay cosine measure 1024
+
+-- Full-window loss (matches sel's stories.sel for Rung A0 parity)
+loss = E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i]) / L
+
+-- Strided-tail loss: scores only i in L2..L-1 so every target character has
+-- at least L/2 characters of context (apples-to-apples across Rung A1's L sweep)
+tail_loss = E[(x, y) ~ Dte] +[i: L2..L-1] xent(net(x)[i], y[i]) / (L - L2)
