@@ -450,17 +450,13 @@ def _train_via_sel_program(
 ) -> TrainResult:
     import sel
 
-    if int(train_mm.shape[0]) >= (1 << 31) - 1:
-        raise ValueError(
-            "Direct `sel.Program` WindowSet uses 32-bit indices (< 2^31 chars); "
-            "use `--backend jax` for >2^31 streaming over the full 2.2 GB corpus."
-        )
     rem_steps = max(0, total_steps - start_step)
+    stream_arg = train_mm if int(train_mm.shape[0]) >= (1 << 31) else np.asarray(train_mm, dtype=np.int32)
     p = sel.Program(
         BIG_SEL_PATH.read_text(encoding="utf-8"),
         data={
             **spec.sel_data_dims(corpus.vocab_size),
-            "Str": np.asarray(train_mm, dtype=np.int32),
+            "Str": stream_arg,
             "Xte": Xte,
             "Yte": Yte,
         },

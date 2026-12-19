@@ -26,7 +26,8 @@ FOLD = {
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HASH_FILE = PACKAGE_ROOT / "data" / "babytalk_297_sha256.txt"
-PARENT_BABYTALK_CORPUS = PACKAGE_ROOT.parent / "corpus.txt"
+_SIBLING_BABYTALK = PACKAGE_ROOT.parent / "babytalk" / "corpus.txt"
+PARENT_BABYTALK_CORPUS = _SIBLING_BABYTALK if _SIBLING_BABYTALK.exists() else (PACKAGE_ROOT.parent / "corpus.txt")
 
 
 def normalize_text(raw: str) -> str:

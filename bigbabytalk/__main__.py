@@ -276,6 +276,160 @@ def cmd_simulate_ladder(args) -> int:
     return 0
 
 
+def cmd_local_receipt(args) -> int:
+    """Train and verify a real multi-layer pre-norm `src/big.sel` (`tiny` rung)
+    receipt on the local TinyStories-297 90/10 character split (zero overlap with
+    the 25,555-char held-out tail), capturing progressive samples across
+    checkpoints, n-gram yardsticks, anti-parrot LCS audit, and figures."""
+    from dataclasses import replace
+    from .corpus import filter_excluded_stories, load_excluded_hashes
+
+    src_corpus = Path(args.corpus)
+    if not src_corpus.exists():
+        raise FileNotFoundError(f"Corpus not found: {src_corpus}")
+
+    # 1. Verify default leak filter drops 100% of frozen babytalk stories
+    frozen = load_excluded_hashes()
+    _, kept_leak_test, dropped_leak_test = filter_excluded_stories(
+        src_corpus.read_text(encoding="utf-8"), frozen
+    )
+    assert kept_leak_test == 0 and dropped_leak_test == 297, (
+        f"Expected 297/297 frozen babytalk stories filtered, got dropped={dropped_leak_test}, kept={kept_leak_test}"
+    )
+
+    # 2. Prepare exact 90/10 contiguous character split matching babytalk (229,855 / 25,555)
+    shards_dir = Path(args.shards)
+    if (shards_dir / "corpus.meta.json").exists():
+        shards = load_sharded_corpus(shards_dir)
+    else:
+        shards = prepare_sharded_corpus(
+            src_corpus, shards_dir, hold_chars=25555, excluded_hashes=set()
+        )
+
+    spec = replace(
+        get_rung("tiny"),
+        lr=float(args.lr),
+        batch=int(args.batch),
+        grad_clip=3.0,
+        weight_decay=0.01,
+        warmup_steps=30,
+        target_chars=64 * int(args.batch) * int(args.schedule_steps),
+    )
+
+    ckpt_dir = Path(args.ckpt)
+    fig_dir = Path(args.figures)
+    fig_dir.mkdir(parents=True, exist_ok=True)
+
+    target_steps = int(args.steps)
+    sched_steps = max(int(args.schedule_steps), target_steps)
+    prompt = "Once upon a time, there was a little "
+    p_ids = shards.encode(prompt, fallback=" ")
+
+    # Train in 3 milestones (or resume cleanly) so we capture genuine evolving samples
+    milestones = sorted({
+        m for m in (max(1, sched_steps // 10), max(2, sched_steps // 2), target_steps)
+        if m <= target_steps
+    })
+    samples_path = shards_dir / "progressive_samples.json"
+    saved_samples: dict[str, str] = {}
+    if samples_path.exists():
+        saved_samples = json.loads(samples_path.read_text(encoding="utf-8"))
+
+    res = None
+    for m_step in milestones:
+        res = train_rung(
+            spec,
+            shards,
+            ckpt_dir=ckpt_dir,
+            max_steps=m_step,
+            schedule_steps=sched_steps,
+            eval_every=max(25, sched_steps // 16),
+            ckpt_every=max(50, sched_steps // 8),
+            eval_windows=96,
+            seed=0,
+            backend=args.backend,
+            resume=True,
+            verbose=True,
+        )
+        ck_key = str(res.chars_seen)
+        if ck_key not in saved_samples and res.step == m_step:
+            s_ids = reference.sample(res.params, p_ids, 170, np.random.default_rng(7), temperature=0.75)
+            saved_samples[ck_key] = prompt + shards.decode(s_ids)
+            samples_path.write_text(json.dumps(saved_samples, indent=2) + "\n", encoding="utf-8")
+
+    assert res is not None
+    tr_mm = shards.open_train()
+    ho_mm = shards.open_hold()
+    Xte_all, Yte_all = make_eval_windows(ho_mm, spec.L, max_windows=None, stride=spec.L2)
+    exact_full = reference.loss(res.params, Xte_all, Yte_all, start_pos=0)
+    exact_tail = reference.tail_loss(res.params, Xte_all, Yte_all, L2=spec.L2)
+    marks = {o: reference.ngram_loss(tr_mm, ho_mm, o, shards.vocab_size) for o in (1, 2, 3, 4)}
+
+    # Audit 4 diverse generated continuations against the 229,855-char training shard
+    audit_prompts = [
+        "Once upon a time, there was a little ",
+        "Lily and Tom went to the park to ",
+        "One sunny morning, Mom said, \"",
+        "The little dog found a shiny ",
+    ]
+    gen_stories = []
+    for idx_p, pr in enumerate(audit_prompts):
+        pids = shards.encode(pr, fallback=" ")
+        gids = reference.sample(res.params, pids, 200, np.random.default_rng(100 + idx_p), temperature=0.75)
+        gen_stories.append(pr + shards.decode(gids))
+    audits = audit_samples(gen_stories, lambda s: shards.encode(s, fallback=" "), shards.decode, tr_mm)
+
+    ordered_samples = sorted((int(k), v) for k, v in saved_samples.items())[-3:]
+    prog_png = draw_training_progress(
+        res.history,
+        marks,
+        ordered_samples,
+        fig_dir / "smoke_progress.png",
+        title=(
+            f"bigbabytalk tiny ({spec.param_count(shards.vocab_size):,} params, NL={spec.NL}, L={spec.L}): "
+            f"real TinyStories-297 90/10 receipt"
+        ),
+    )
+
+    a2_specs = [LADDER_A["A2_1M4"], LADDER_A["A2_5M"], LADDER_A["A2_20M"], LADDER_A["A2_80M"]]
+    a2_sizes = [s.param_count(96) for s in a2_specs]
+    a2_preds = [s.predicted_nats for s in a2_specs]
+    _, plan_fit = judge_a2(a2_sizes, a2_preds)
+    plan_png = draw_ceiling_curve(
+        a2_sizes,
+        a2_preds,
+        plan_fit,
+        fig_dir / "ladder_a_plan.png",
+        a3_point=(LADDER_A["A3"].param_count(96), LADDER_A["A3"].predicted_nats),
+        a4_point=(LADDER_A["A4"].param_count(96), LADDER_A["A4"].predicted_nats),
+    )
+
+    receipt = {
+        "rung": spec.name,
+        "params": spec.param_count(shards.vocab_size),
+        "vocab_size": shards.vocab_size,
+        "train_chars": shards.train_chars,
+        "hold_chars": shards.hold_chars,
+        "leak_filter_verified_dropped": dropped_leak_test,
+        "steps": res.step,
+        "chars_seen": res.chars_seen,
+        "weights_sha256": res.weights_sha256,
+        "held_full_nats": exact_full,
+        "held_full_bpc": nats_to_bpc(exact_full),
+        "held_tail_nats": exact_tail,
+        "held_tail_bpc": nats_to_bpc(exact_tail),
+        "ngram_nats": {str(k): v for k, v in marks.items()},
+        "max_longest_shared_run": max(a.longest_shared_run for a in audits),
+        "mean_novel_16gram_fraction": float(np.mean([a.novel_16gram_fraction for a in audits])),
+        "any_parrot": any(a.is_parrot for a in audits),
+        "sample": gen_stories[0],
+        "figures": [str(prog_png), str(plan_png)],
+    }
+    (shards_dir / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(receipt, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="bigbabytalk", description="Ladder A runner & verification harness")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -334,6 +488,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--out", default=str(PACKAGE_ROOT / "artifacts" / "sim"))
     p_sim.add_argument("--backend", default="auto", choices=["auto", "jax", "numpy"])
     p_sim.set_defaults(func=cmd_simulate_ladder)
+
+    p_rec = sub.add_parser("local-receipt", help="Train and verify the local TinyStories-297 empirical smoke receipt and figures")
+    p_rec.add_argument("--corpus", default=str(PARENT_BABYTALK_CORPUS))
+    p_rec.add_argument("--shards", default=str(PACKAGE_ROOT / "artifacts" / "local_ts297"))
+    p_rec.add_argument("--ckpt", default=str(PACKAGE_ROOT / "checkpoints" / "tiny_local"))
+    p_rec.add_argument("--figures", default=str(PACKAGE_ROOT / "figures"))
+    p_rec.add_argument("--steps", type=int, default=500)
+    p_rec.add_argument("--schedule-steps", type=int, default=500)
+    p_rec.add_argument("--batch", type=int, default=16)
+    p_rec.add_argument("--lr", type=float, default=6e-3)
+    p_rec.add_argument("--backend", default="auto", choices=["auto", "jax", "numpy"])
+    p_rec.set_defaults(func=cmd_local_receipt)
 
     return ap
 
