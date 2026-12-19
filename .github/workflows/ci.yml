@@ -1,0 +1,38 @@
+name: ci
+on: [push, pull_request]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: install toolchain
+        run: |
+          pip install "jax[cpu]" numpy matplotlib pyyaml
+          pip install git+https://github.com/tjamescouch/sel
+          pip install -e .
+      - name: unit and differential tests
+        run: python -m unittest discover -s tests -v
+      - name: three-way parity (sel == jax == numpy) and no-hidden-tax benchmark
+        run: |
+          python -m bigbabytalk bench --rung tiny --steps 4 | tee bench.json
+          python - << 'EOF'
+          import json
+          b = json.load(open("bench.json"))
+          assert b["sel_vs_numpy_diff"] < 1e-4, b
+          assert b["jax_vs_numpy_diff"] < 1e-4, b
+          assert b["sel_tail_vs_numpy_diff"] < 1e-4, b
+          assert b["jax_tail_vs_numpy_diff"] < 1e-4, b
+          print("3-way SEL == JAX == NumPy parity OK:", b)
+          EOF
+      - name: simulated Ladder A end-to-end smoke run
+        env:
+          MPLBACKEND: Agg
+        run: |
+          python -m bigbabytalk simulate-ladder --out /tmp/bbt_sim --backend jax
+          test -s /tmp/bbt_sim/sim_progress.png
+          test -s /tmp/bbt_sim/sim_ceiling.png
