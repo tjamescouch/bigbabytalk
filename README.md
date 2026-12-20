@@ -135,7 +135,7 @@ python -m bigbabytalk models
 python -m bigbabytalk plan --model all
 
 # 2. Run the offline unit + differential test suite (char, bpe, taught)
-python -m unittest discover -s tests -v
+pytest -q                              # or: python -m unittest discover -s tests -v
 
 # 3. Run the end-to-end miniature Ladder A simulation across both char and bpe babies
 python -m bigbabytalk simulate-ladder --model both --out artifacts/sim
