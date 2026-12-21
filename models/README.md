@@ -16,12 +16,12 @@ the family is judged on the **same held-out character cross-entropy yardstick**
 A subword model optimizes next-token cross-entropy (`nats/token`), which scales
 with average token length $c = \mathbb{E}[\mathrm{clen}(y)]$. Because canonical
 BPE segmentation $\tau(s) = (t_1, \dots, t_M)$ is an injective map into all
-token sequences whose concatenation equals $s$ ($|s| = \sum_{m=1}^{M} \mathrm{clen}[t_m]$),
+token sequences whose concatenation equals $s$ ($\lvert s \rvert = \sum_{m=1}^{M} \mathrm{clen}[t_m]$),
 summing token cross-entropies and dividing by exact character length gives a
 rigorous upper bound on per-character negative log-likelihood:
 
 ```math
--\frac{1}{|s|}\log P_\theta(s) \;\le\; -\frac{1}{|s|}\sum_{m=1}^{M}\log p_\theta(t_m \mid t_{<m})
+-\frac{1}{\lvert s \rvert}\log P_\theta(s) \;\le\; -\frac{1}{\lvert s \rvert}\sum_{m=1}^{M}\log p_\theta(t_m \mid t_{\lt m})
 \quad\Longrightarrow\quad
 \ell_{\mathrm{tail}}^{\mathrm{char}}(\theta) \;=\;
 \frac{\mathbb{E}_{(x,\,y)\sim D_{\mathrm{te}}}\sum_{i=L_2}^{L-1}\mathrm{xent}\big(\mathrm{net}_\theta(x)_i,\; y_i\big)}
