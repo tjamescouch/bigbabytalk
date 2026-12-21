@@ -6,7 +6,8 @@ Usage examples:
     python -m bigbabytalk plan --model all
     python -m bigbabytalk prepare --model bpe --vocab-size 4096 --input /path/to/TinyStories.txt --out artifacts/ts_bpe
     python -m bigbabytalk train --model bpe --rung A0 --shards artifacts/ts_bpe --ckpt checkpoints/A0_bpe
-    python -m bigbabytalk verify --ckpt checkpoints/A0_bpe --shards artifacts/ts_bpe
+    python -m bigbabytalk compile-metal --model bpe --rung tiny --shards artifacts/local_ts297_bpe --ckpt checkpoints/tiny_local_bpe --out artifacts/metal/bpe_tiny.metal
+    python -m bigbabytalk verify --ckpt checkpoints/A0_bpe --shards artifacts/ts_bpe --sel2metal
     python -m bigbabytalk bench --model bpe --rung tiny
     python -m bigbabytalk simulate-ladder --model both --out artifacts/sim
     python -m bigbabytalk family-receipt --steps 850 --schedule-steps 850 --batch 24 --bpe-vocab 512
@@ -35,6 +36,7 @@ from .corpus import (
 )
 from .engine import bench_no_hidden_tax, train_rung
 from .memorization import audit_samples
+from .metal import DEFAULT_COMPILE_TARGET, compile_to_metal, eval_on_sel2metal
 from .models import MODEL_FAMILY, TRAINABLE_MODELS, get_model
 from .plots import draw_ceiling_curve, draw_family_comparison, draw_training_progress
 from . import reference
@@ -159,6 +161,23 @@ def cmd_verify(args) -> int:
     print(f"  NumPy independent full loss: {full_l:.6f} nats/char ({nats_to_bpc(full_l):.4f} bpc)")
     print(f"  NumPy independent tail loss: {tail_l:.6f} nats/char ({nats_to_bpc(tail_l):.4f} bpc)")
 
+    if getattr(args, "sel2metal", False):
+        s2m = eval_on_sel2metal(
+            model=corpus.tokenizer,
+            params=st.params,
+            Xte=Xte,
+            Yte=Yte,
+            vocab_size=corpus.vocab_size,
+            clen=clen,
+            sel2metal_backend=args.sel2metal_backend,
+            binary=args.sel2metal_bin,
+        )
+        print(
+            f"  sel2metal ({args.sel2metal_backend}) full={s2m['loss']:.6f} "
+            f"(|diff|={abs(s2m['loss'] - full_l):.2e}), "
+            f"tail={s2m['tail_loss']:.6f} (|diff|={abs(s2m['tail_loss'] - tail_l):.2e}) nats/char"
+        )
+
     tr_chars = corpus.open_train_chars()
     ho_chars = corpus.open_hold_chars()
     for order in (1, 2, 3, 4):
@@ -249,6 +268,45 @@ def cmd_bench(args) -> int:
     spec = get_rung(args.rung)
     res = bench_no_hidden_tax(spec, vocab_size=args.vocab_size, steps=args.steps, model=args.model)
     print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_compile_metal(args) -> int:
+    variant = get_model(args.model)
+    tgt = args.target or DEFAULT_COMPILE_TARGET[variant.name]
+    rung_label = "talk_34k" if variant.name == "taught" else args.rung
+    out_path = (
+        Path(args.out)
+        if args.out
+        else (PACKAGE_ROOT / "artifacts" / "metal" / f"{variant.name}_{rung_label}_{tgt}_{args.precision}.metal")
+    )
+    corpus = load_sharded_corpus(Path(args.shards)) if args.shards else None
+    art = compile_to_metal(
+        model=variant.name,
+        rung=args.rung,
+        target=tgt,
+        precision=args.precision,
+        out_metal=out_path,
+        corpus=corpus,
+        ckpt_dir=Path(args.ckpt) if args.ckpt else None,
+        vocab_size=args.vocab_size,
+        teach_npz=Path(args.teach_npz) if args.teach_npz else None,
+        via=args.via,
+        seed=args.seed,
+        eval_windows=args.eval_windows,
+        emit_ir=not args.no_ir,
+        export_data=not args.no_data,
+        binary=args.sel2metal,
+    )
+    print(
+        f"Compiled {art.sel_file} [{art.target}, {art.precision}] ({art.rung}, "
+        f"V={art.vocab_size:,}, params={art.param_count:,}):\n"
+        f"  shader:   {art.metal_path} ({art.metal_bytes:,} bytes, {art.kernel_count} Metal kernels, "
+        f"sha256={art.metal_sha256[:16]}...)\n"
+        + (f"  SSA IR:   {art.ir_path} ({art.ir_node_count:,} IR values)\n" if art.ir_path else "")
+        + (f"  data npz: {art.data_path}\n" if art.data_path else "")
+        + f"  manifest: {art.manifest_path}"
+    )
     return 0
 
 
@@ -727,19 +785,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--shards", required=True)
     p_tr.add_argument("--ckpt", default=None)
     p_tr.add_argument("--max-steps", type=int, default=None)
+    backend_choices = ["auto", "jax", "sel2metal", "sel2metal-f32", "sel2metal-df64", "sel2metal-cpu", "sel", "numpy"]
     p_tr.add_argument("--eval-every", type=int, default=100)
     p_tr.add_argument("--ckpt-every", type=int, default=250)
     p_tr.add_argument("--seed", type=int, default=0)
-    p_tr.add_argument("--backend", default="auto", choices=["auto", "jax", "sel", "numpy"])
+    p_tr.add_argument("--backend", default="auto", choices=backend_choices)
     p_tr.add_argument("--no-resume", action="store_true")
     p_tr.set_defaults(func=cmd_train)
 
-    p_ver = sub.add_parser("verify", help="Verify a char or bpe checkpoint by hash against NumPy, n-grams, and parrot LCS")
+    p_cm = sub.add_parser(
+        "compile-metal",
+        help="Compile models/{char,bpe,taught}.sel to standalone Apple Silicon Metal (.metal) + SSA IR",
+    )
+    p_cm.add_argument("--model", default="char", choices=list(MODEL_FAMILY))
+    p_cm.add_argument("--rung", default="tiny", choices=list(LADDER_A))
+    p_cm.add_argument("--target", default=None, help="SEL target (default: fit for char/bpe, taught for taught)")
+    p_cm.add_argument("--precision", default="f32", choices=["f32", "df64"])
+    p_cm.add_argument("--shards", default=None, help="Optional sharded corpus directory")
+    p_cm.add_argument("--ckpt", default=None, help="Optional checkpoint directory to bake/warm-start weights")
+    p_cm.add_argument("--teach-npz", default=None, help="Optional teacher soft-targets .npz for taught.sel")
+    p_cm.add_argument("--vocab-size", type=int, default=None)
+    p_cm.add_argument("--via", default=None, help="Optional SEL strategy override")
+    p_cm.add_argument("--seed", type=int, default=0)
+    p_cm.add_argument("--eval-windows", type=int, default=32)
+    p_cm.add_argument("-o", "--out", default=None, help="Output .metal shader path")
+    p_cm.add_argument("--no-ir", action="store_true", help="Skip writing companion .ir.txt")
+    p_cm.add_argument("--no-data", action="store_true", help="Skip writing companion .data.npz")
+    p_cm.add_argument("--sel2metal", default=None, help="Explicit path to sel2metal binary or repo")
+    p_cm.set_defaults(func=cmd_compile_metal)
+
+    p_ver = sub.add_parser("verify", help="Verify a char or bpe checkpoint by hash against NumPy, sel2metal, n-grams, and parrot LCS")
     p_ver.add_argument("--ckpt", required=True)
     p_ver.add_argument("--shards", required=True)
     p_ver.add_argument("--sha256", default=None)
     p_ver.add_argument("--eval-windows", type=int, default=128)
     p_ver.add_argument("--sample-chars", type=int, default=240)
+    p_ver.add_argument("--sel2metal", action="store_true", help="Cross-verify checkpoint loss via native sel2metal")
+    p_ver.add_argument("--sel2metal-backend", default="auto", choices=["auto", "metal-f32", "metal-df64", "cpu"])
+    p_ver.add_argument("--sel2metal-bin", default=None)
     p_ver.set_defaults(func=cmd_verify)
 
     p_bl = sub.add_parser("blind-sheet", help="Generate anonymized blind human-evaluation sheet over blind_50.txt")
@@ -752,17 +835,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bl.add_argument("--seed", type=int, default=42)
     p_bl.set_defaults(func=cmd_blind_sheet)
 
-    p_bn = sub.add_parser("bench", help="Run 'No hidden tax' SEL vs JAX vs NumPy parity check for char or bpe")
+    p_bn = sub.add_parser("bench", help="Run 'No hidden tax' sel2metal / SEL / JAX / NumPy parity check for char or bpe")
     p_bn.add_argument("--model", default="char", choices=list(TRAINABLE_MODELS))
     p_bn.add_argument("--rung", default="tiny", choices=list(LADDER_A))
     p_bn.add_argument("--vocab-size", type=int, default=None)
     p_bn.add_argument("--steps", type=int, default=10)
     p_bn.set_defaults(func=cmd_bench)
 
+    sim_backends = ["auto", "jax", "sel2metal", "sel2metal-f32", "sel2metal-df64", "sel2metal-cpu", "numpy"]
     p_sim = sub.add_parser("simulate-ladder", help="Run fast end-to-end simulation across char and/or bpe babies")
     p_sim.add_argument("--model", default="both", choices=["char", "bpe", "both"])
     p_sim.add_argument("--out", default=str(PACKAGE_ROOT / "artifacts" / "sim"))
-    p_sim.add_argument("--backend", default="auto", choices=["auto", "jax", "numpy"])
+    p_sim.add_argument("--backend", default="auto", choices=sim_backends)
     p_sim.set_defaults(func=cmd_simulate_ladder)
 
     p_rec = sub.add_parser("local-receipt", help="Train and verify a local TinyStories-297 empirical smoke receipt")
@@ -776,7 +860,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--schedule-steps", type=int, default=850)
     p_rec.add_argument("--batch", type=int, default=24)
     p_rec.add_argument("--lr", type=float, default=8e-3)
-    p_rec.add_argument("--backend", default="auto", choices=["auto", "jax", "numpy"])
+    p_rec.add_argument("--backend", default="auto", choices=sim_backends)
     p_rec.set_defaults(func=cmd_local_receipt)
 
     p_fam = sub.add_parser("family-receipt", help="Head-to-head empirical receipt comparing models/char.sel vs models/bpe.sel")
@@ -792,7 +876,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fam.add_argument("--batch", type=int, default=24)
     p_fam.add_argument("--lr", type=float, default=8e-3)
     p_fam.add_argument("--bpe-lr", type=float, default=6e-3)
-    p_fam.add_argument("--backend", default="auto", choices=["auto", "jax", "numpy"])
+    p_fam.add_argument("--backend", default="auto", choices=sim_backends)
     p_fam.set_defaults(func=cmd_family_receipt)
 
     return ap

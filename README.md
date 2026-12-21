@@ -144,13 +144,27 @@ python -m bigbabytalk simulate-ladder --model both --out artifacts/sim
 python -m bigbabytalk prepare --model char --input /path/to/TinyStoriesV2-GPT4-train.txt --out artifacts/ts_char
 python -m bigbabytalk prepare --model bpe --vocab-size 4096 --input /path/to/TinyStoriesV2-GPT4-train.txt --out artifacts/ts_bpe
 
-# 5. Train or auto-resume either baby on Rung A0 -> A4 and verify against NumPy
+# 5. Train or auto-resume either baby on Rung A0 -> A4 (jax, sel2metal, sel, or numpy) and verify
 python -m bigbabytalk train --model bpe --rung A0 --shards artifacts/ts_bpe --ckpt checkpoints/A0_bpe
-python -m bigbabytalk verify --ckpt checkpoints/A0_bpe --shards artifacts/ts_bpe
+python -m bigbabytalk verify --ckpt checkpoints/A0_bpe --shards artifacts/ts_bpe --sel2metal
 
-# 6. Reproduce the head-to-head TinyStories-297 empirical receipt (char vs. bpe)
+# 6. Compile any baby (`char`, `bpe`, or `taught`) to standalone Apple Silicon Metal (.metal + SSA IR)
+python -m bigbabytalk compile-metal --model bpe --rung tiny --shards artifacts/local_ts297_bpe --ckpt checkpoints/tiny_local_bpe --out artifacts/metal/bpe_tiny.metal
+python -m bigbabytalk compile-metal --model taught --precision df64 --out artifacts/metal/taught_df64.metal
+
+# 7. Reproduce the head-to-head TinyStories-297 empirical receipt (char vs. bpe)
 python -m bigbabytalk family-receipt --steps 850 --schedule-steps 850 --batch 24 --bpe-vocab 512
 ```
+
+## Native Apple Silicon Metal compilation target (`sel2metal`)
+
+Without modifying a single line of `models/char.sel`, `models/bpe.sel`, or
+`models/taught.sel` (`docs/PLAN.md` Rule #1), `bigbabytalk` compiles every
+model and rung directly through the closed C++20/Objective-C++ `sel2metal`
+compiler (`$SEL2METAL` or sibling `../sel2metal/build/sel2metal`):
+
+- **`python -m bigbabytalk compile-metal`**: emits standalone Metal Shading Language compute shaders (`.metal`, in native `f32` or emulated double-float `df64`), pruned Ranked Tensor SSA IR (`.ir.txt`), companion `.data.npz` weight/input bundles, and a `.manifest.json` compilation receipt with kernel inventory and reproducible `sel2metal` commands.
+- **`--backend sel2metal`** (plus `sel2metal-f32`, `sel2metal-df64`, `sel2metal-cpu`): trains, resumes, benchmarks (`bench`), and cross-verifies (`verify --sel2metal`) checkpoints directly on `sel2metal`, preserving exact `Clen[y]` `nats/char` scoring and `< 10^{-10}` loss parity with `bigbabytalk/reference.py`.
 
 ## Verified head-to-head empirical receipt (`models/char.sel` vs. `models/bpe.sel`)
 
