@@ -59,7 +59,7 @@ net = embed(V, DM) >> posenc(L, DM) >> (block(DM, DK, NH, DH) ** NL) >> out(DM, 
 ```
 
 Causality is not a special primitive: a soft selection `%[j; t] s[j]` weights
-position $j$ by $\exp(-s_j / t)$, so $M_{i,j} = 10^9\,\mathbf{1}[j > i]$ removes
+position $j$ by $\exp(-s_j / t)$, so $M_{i,j} = 10^9\,\mathbf{1}[j \gt i]$ removes
 future positions via one declarative array `M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)`.
 
 ## Universal character yardstick, scaling floor, and silicon distillation
@@ -70,13 +70,13 @@ To compare a subword BPE model fairly against a raw character model and
 character $n$-gram baselines, both must be scored in **nats per character**
 ($\mathrm{bpc} = \ell / \ln 2$). Because canonical BPE encoding
 $\tau(s) = (t_1, \dots, t_M)$ maps string $s$ injectively into one sequence of
-lengths $|s| = \sum_{m=1}^{M}\mathrm{Clen}[t_m]$ among all token sequences whose
+lengths $\lvert s \rvert = \sum_{m=1}^{M}\mathrm{Clen}[t_m]$ among all token sequences whose
 concatenation equals $s$,
 
 ```math
 P_\theta(s) \;=\; \sum_{u:\,\mathrm{concat}(u)=s} P_\theta(u) \;\ge\; P_\theta\big(\tau(s)\big)
 \quad\Longrightarrow\quad
--\frac{1}{|s|}\log P_\theta(s) \;\le\; -\frac{1}{|s|}\sum_{m=1}^{M}\log p_\theta(t_m \mid t_{<m})
+-\frac{1}{\lvert s \rvert}\log P_\theta(s) \;\le\; -\frac{1}{\lvert s \rvert}\sum_{m=1}^{M}\log p_\theta(t_m \mid t_{\lt m})
 ```
 
 so dividing subword cross-entropy by exact target character count is a
@@ -107,7 +107,7 @@ $D$ trained characters), held-out strided-tail character loss is fit to:
 \ell_{\mathrm{tail}}(N, D) \;=\; E + A\,N^{-\alpha} + B\,D^{-\beta}
 ```
 
-where $E > 0$ estimates the irreducible character entropy floor of TinyStories.
+where $E \gt 0$ estimates the irreducible character entropy floor of TinyStories.
 
 ### 3. Teacher-to-silicon soft distillation (`models/taught.sel`)
 
@@ -154,6 +154,9 @@ python -m bigbabytalk compile-metal --model taught --precision df64 --out artifa
 
 # 7. Reproduce the head-to-head TinyStories-297 empirical receipt (char vs. bpe)
 python -m bigbabytalk family-receipt --steps 850 --schedule-steps 850 --batch 24 --bpe-vocab 512
+
+# 8. Sweep unchunked sel2metal learning-rate, init, and architecture variations on Apple Silicon GPU
+python3 experiments/sweep_sel2metal.py --suite quick --verify-numpy
 ```
 
 ## Native Apple Silicon Metal compilation target (`sel2metal`)
@@ -165,6 +168,7 @@ compiler (`$SEL2METAL` or sibling `../sel2metal/build/sel2metal`):
 
 - **`python -m bigbabytalk compile-metal`**: emits standalone Metal Shading Language compute shaders (`.metal`, in native `f32` or emulated double-float `df64`), pruned Ranked Tensor SSA IR (`.ir.txt`), companion `.data.npz` weight/input bundles, and a `.manifest.json` compilation receipt with kernel inventory and reproducible `sel2metal` commands.
 - **`--backend sel2metal`** (plus `sel2metal-f32`, `sel2metal-df64`, `sel2metal-cpu`): trains, resumes, benchmarks (`bench`), and cross-verifies (`verify --sel2metal`) checkpoints directly on `sel2metal`, preserving exact `Clen[y]` `nats/char` scoring and `< 10^{-10}` loss parity with `bigbabytalk/reference.py`.
+- **`python3 experiments/sweep_sel2metal.py`**: runs unchunked `sel2metal` Metal GPU (`metal-f32` / `metal-df64`) convergence sweeps across learning-rate schedules (including two-stage `>>` warmup-stable-cooldown), depth/$\mu$P-scaled initializations, and 1-page `.sel` FFN/attention variants ($\mathrm{ReLU}^2$, SiLU, QK-Norm), ranking all runs on held-out strided `tail_loss` (`nats/char` and `bits/char`).
 
 ## Verified head-to-head empirical receipt (`models/char.sel` vs. `models/bpe.sel`)
 
@@ -193,8 +197,8 @@ minibatch size $B = 24$, and window width $L = 64$ tokens** (equal attention FLO
   - `char` (`checkpoints/tiny_local`): `c009bd7a7a4f5cdba5db3f1783d201e6a0c937f8c9cd32fedf387faa52b19361`
   - `bpe` (`checkpoints/tiny_local_bpe`): `39746295b76245bf93efc0631eceb6483a37c74811640b93edca1c59653c7539`
 - **Character-level anti-parrot longest-common-substring audit ($4\times 200$ generated chars vs. $229{,}854$-char training split):**
-  - `models/char.sel`: max verbatim run $= 41$ chars ($< 48$), novel char 16-grams $= 94.9\%$, `any_parrot = false`.
-  - `models/bpe.sel`: max verbatim run $= 37$ chars ($< 48$), novel char 16-grams $= 89.3\%$, `any_parrot = false`.
+  - `models/char.sel`: max verbatim run $= 41$ chars ($\lt 48$), novel char 16-grams $= 94.9\%$, `any_parrot = false`.
+  - `models/bpe.sel`: max verbatim run $= 37$ chars ($\lt 48$), novel char 16-grams $= 89.3\%$, `any_parrot = false`.
 
 ![bigbabytalk character baby progressive receipt](figures/smoke_progress.png)
 

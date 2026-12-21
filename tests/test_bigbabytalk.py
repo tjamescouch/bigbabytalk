@@ -495,6 +495,62 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
             self.assertAlmostEqual(r2.history[-1]["tail_loss"], ref_tail_after, places=5)
 
 
+    def test_readme_math_blocks_avoid_github_html_tag_angle_brackets(self):
+        import re
+
+        for md_rel in ("README.md", "models/README.md"):
+            txt = (PKG_ROOT / md_rel).read_text(encoding="utf-8")
+            blocks = re.findall(r"```math\n(.*?)```", txt, flags=re.DOTALL)
+            self.assertGreater(len(blocks), 0, md_rel)
+            for blk in blocks:
+                # GitHub's HTML sanitizer treats `<letter` (e.g. `t_{<m}`) as an HTML tag
+                # inside TeX math, breaking closing braces in MathJax.
+                self.assertIsNone(
+                    re.search(r"<[A-Za-z]", blk),
+                    f"Unsafe '<letter' inside ```math block in {md_rel}:\n{blk}",
+                )
+
+    def test_sweep_sel2metal_variants_and_via_clauses(self):
+        from experiments.sweep_sel2metal import (
+            EXPERIMENTS,
+            make_initial_params,
+            render_sel_variant,
+            variant_param_shapes,
+        )
+
+        self.assertGreaterEqual(len(EXPERIMENTS), 12)
+        small_spec = replace(get_rung("tiny"), L=12, DM=16, DK=4, NH=2, DH=32, NL=2)
+
+        try:
+            import sel
+        except ImportError:
+            sel = None  # type: ignore[assignment]
+
+        seen_archs = sorted({e.arch for e in EXPERIMENTS})
+        for model_name, vocab_sz in (("char", 29), ("bpe", 96)):
+            for arch in seen_archs:
+                src = render_sel_variant(model_name, arch)
+                if sel is not None:
+                    tree = sel.parse(src)
+                    self.assertEqual(sel.parse(sel.to_ascii(tree)), tree, f"{model_name}:{arch}")
+                for init_mode in ("fan_in", "depth_mup"):
+                    p = make_initial_params(
+                        small_spec, vocab_sz, arch=arch, init_mode=init_mode, seed=7
+                    )
+                    shapes = variant_param_shapes(small_spec, vocab_sz, arch)
+                    self.assertEqual(set(p), set(shapes))
+                    for k, sh in shapes.items():
+                        self.assertEqual(p[k].shape, sh)
+
+        for exp in EXPERIMENTS:
+            via, eff_steps, eff_batch = exp.build_via(total_steps=850, base_batch=24, measure_rows=128)
+            self.assertGreater(eff_steps, 0)
+            self.assertGreater(eff_batch, 0)
+            if sel is not None:
+                stmt = sel.parse(f"fit via {via}")[0]
+                self.assertEqual(sel.parse(sel.to_ascii([stmt]))[0], stmt, exp.id)
+
+
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal
 
