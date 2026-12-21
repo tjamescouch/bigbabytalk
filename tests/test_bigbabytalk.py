@@ -306,6 +306,209 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         v_a4 = judge_a3_a4(a2_rec_loss=0.51, a3_loss=0.47, a4_loss=0.465)
         self.assertTrue(v_a4.passed)
 
+    def test_sel2metal_parse_compile_metal_and_differential_parity(self):
+        from bigbabytalk.__main__ import main as cli_main
+        from bigbabytalk.engine import export_teacher_soft_targets
+        from bigbabytalk.metal import (
+            compile_to_metal,
+            eval_on_sel2metal,
+            has_sel2metal,
+            init_taught_params_numpy,
+            parse_via_sel2metal,
+            taught_loss_numpy,
+            taught_param_count,
+            train_taught_on_sel2metal,
+        )
+
+        if not has_sel2metal():
+            self.skipTest("sibling sel2metal binary not built")
+
+        # 1. All 3 models/*.sel files round-trip cleanly through sel2metal's C++20 parser (ASCII & Unicode)
+        for variant in MODEL_FAMILY.values():
+            asc = parse_via_sel2metal(variant.sel_path, unicode=False)
+            uni = parse_via_sel2metal(variant.sel_path, unicode=True)
+            self.assertTrue(len(asc.strip()) > 0, variant.sel_filename)
+            self.assertEqual(parse_via_sel2metal_roundtrip(variant.sel_path, asc, uni), True)
+
+        # 2. Standalone .metal (F32 & DF64) + .ir.txt + .manifest.json emission across char, bpe, and taught
+        small_spec = replace(
+            get_rung("tiny"),
+            L=12, DM=16, DK=4, NH=2, DH=32, NL=2,
+            batch=4, warmup_steps=2, target_chars=12 * 4 * 4,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for m_name, prec in (("char", "f32"), ("bpe", "df64")):
+                art = compile_to_metal(
+                    model=m_name,
+                    rung=small_spec,
+                    target="fit",
+                    precision=prec,
+                    vocab_size=(29 if m_name == "char" else 96),
+                    out_metal=td_path / f"{m_name}_{prec}.metal",
+                    eval_windows=4,
+                )
+                self.assertTrue(art.metal_path.exists())
+                self.assertTrue(art.ir_path is not None and art.ir_path.exists())
+                self.assertTrue(art.data_path is not None and art.data_path.exists())
+                self.assertTrue(art.manifest_path.exists())
+                self.assertGreater(art.kernel_count, 10)
+                self.assertGreater(art.ir_node_count, 40)
+                msl_src = art.metal_path.read_text(encoding="utf-8")
+                self.assertIn("#include <metal_stdlib>", msl_src)
+                if prec == "df64":
+                    self.assertIn("struct df64", msl_src)
+
+            art_taught = compile_to_metal(
+                model="taught",
+                target="taught",
+                precision="f32",
+                vocab_size=65,
+                out_metal=td_path / "taught_f32.metal",
+            )
+            self.assertEqual(art_taught.param_count, 34_112)
+            self.assertEqual(taught_param_count(65), 34_112)
+            self.assertGreater(art_taught.kernel_count, 10)
+
+            # CLI compile-metal smoke test
+            rc = cli_main([
+                "compile-metal",
+                "--model", "bpe",
+                "--rung", "tiny",
+                "--target", "tail_loss",
+                "--precision", "f32",
+                "--vocab-size", "128",
+                "--eval-windows", "4",
+                "--out", str(td_path / "cli_bpe_tail.metal"),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue((td_path / "cli_bpe_tail.metal").exists())
+            self.assertTrue((td_path / "cli_bpe_tail.manifest.json").exists())
+
+            # 3. Exact float64 differential loss parity: sel2metal vs NumPy reference (< 1e-10)
+            rng = np.random.default_rng(2026)
+            for m_name, v_sz in (("char", 23), ("bpe", 72)):
+                p_ref = reference.init_params_numpy(small_spec, v_sz, seed=31)
+                Xte = rng.integers(0, v_sz, size=(5, small_spec.L), dtype=np.int32)
+                Yte = rng.integers(0, v_sz, size=(5, small_spec.L), dtype=np.int32)
+                clen = (
+                    np.ones((v_sz,), dtype=np.float64)
+                    if m_name == "char"
+                    else rng.integers(1, 6, size=(v_sz,)).astype(np.float64)
+                )
+                np_full = reference.char_loss(p_ref, Xte, Yte, token_char_lengths=clen, start_pos=0)
+                np_tail = reference.char_tail_loss(p_ref, Xte, Yte, token_char_lengths=clen, L2=small_spec.L2)
+                s2m_metrics = eval_on_sel2metal(
+                    model=m_name,
+                    spec=small_spec,
+                    params=p_ref,
+                    Xte=Xte,
+                    Yte=Yte,
+                    vocab_size=v_sz,
+                    clen=clen,
+                    sel2metal_backend="auto",
+                )
+                self.assertAlmostEqual(s2m_metrics["loss"], np_full, places=10)
+                self.assertAlmostEqual(s2m_metrics["tail_loss"], np_tail, places=10)
+                if m_name == "bpe":
+                    np_tok = reference.loss(p_ref, Xte, Yte, start_pos=0)
+                    np_tok_tail = reference.tail_loss(p_ref, Xte, Yte, L2=small_spec.L2)
+                    self.assertAlmostEqual(s2m_metrics["tok_loss"], np_tok, places=10)
+                    self.assertAlmostEqual(s2m_metrics["tok_tail_loss"], np_tok_tail, places=10)
+
+            # Differential parity + distillation training for models/taught.sel
+            v_t = 19
+            p_taught = init_taught_params_numpy(v_t, seed=17)
+            Xt_te = rng.integers(0, v_t, size=(4, 16), dtype=np.int32)
+            Yt_te = rng.integers(0, v_t, size=(4, 16), dtype=np.int32)
+            np_taught_held = taught_loss_numpy(p_taught, Xt_te, Yt_te)
+            s2m_taught = eval_on_sel2metal(
+                model="taught",
+                params=p_taught,
+                Xte=Xt_te,
+                Yte=Yt_te,
+                vocab_size=v_t,
+                sel2metal_backend="auto",
+            )
+            self.assertAlmostEqual(s2m_taught["taught_heldout"], np_taught_held, places=10)
+
+            teacher_spec = replace(small_spec, L=20)
+            teacher_params = reference.init_params_numpy(teacher_spec, v_t, seed=3)
+            tok_stream = rng.integers(0, v_t, size=(96,), dtype=np.int32)
+            teach_npz = export_teacher_soft_targets(
+                teacher_params, tok_stream, td_path / "teach.npz", student_L=16, max_windows=12
+            )
+            solved_stu, stu_metrics = train_taught_on_sel2metal(
+                teach_npz,
+                Xte=Xt_te,
+                Yte=Yt_te,
+                vocab_size=v_t,
+                steps=4,
+                lr=5e-3,
+                batch=4,
+                warmup_steps=1,
+                start_params=p_taught,
+                sel2metal_backend="auto",
+            )
+            self.assertAlmostEqual(
+                stu_metrics["taught_heldout"],
+                taught_loss_numpy(solved_stu, Xt_te, Yt_te),
+                places=6,
+            )
+
+            # 4. End-to-end train_rung(..., backend="sel2metal") + checkpoint save & resume
+            corpus_file = td_path / "s2m_stories.txt"
+            corpus_file.write_text(
+                "\n\n".join(
+                    f"Once upon a time, little otter {i} swam down the clear mountain creek."
+                    for i in range(60)
+                ),
+                encoding="utf-8",
+            )
+            shards = prepare_sharded_corpus(
+                corpus_file, td_path / "s2m_shards", hold_chars=240,
+                excluded_hashes=set(), tokenizer="bpe", bpe_vocab_size=280,
+            )
+            ckpt_dir = td_path / "s2m_ckpt"
+            r1 = train_rung(
+                small_spec, shards, model="bpe", ckpt_dir=ckpt_dir, max_steps=4,
+                eval_every=2, ckpt_every=2, eval_windows=6, seed=5,
+                backend="sel2metal", resume=False, verbose=False,
+            )
+            self.assertEqual(r1.step, 4)
+            self.assertEqual(len(r1.history), 2)
+            self.assertIsNotNone(r1.weights_sha256)
+
+            r2 = train_rung(
+                small_spec, shards, model="bpe", ckpt_dir=ckpt_dir, max_steps=6,
+                eval_every=2, ckpt_every=2, eval_windows=6, seed=5,
+                backend="sel2metal", resume=True, verbose=False,
+            )
+            self.assertEqual(r2.step, 6)
+            self.assertEqual(len(r2.history), 3)
+            X_hold, Y_hold = make_eval_windows(
+                shards.open_hold(), small_spec.L, max_windows=6, stride=small_spec.L2
+            )
+            ref_tail_after = reference.char_tail_loss(
+                r2.params, X_hold, Y_hold, token_char_lengths=shards.clen_vector, L2=small_spec.L2
+            )
+            self.assertAlmostEqual(r2.history[-1]["tail_loss"], ref_tail_after, places=5)
+
+
+def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
+    from bigbabytalk.metal import parse_via_sel2metal
+
+    with tempfile.TemporaryDirectory() as td:
+        p_asc = Path(td) / "rt_asc.sel"
+        p_uni = Path(td) / "rt_uni.sel"
+        p_asc.write_text(asc, encoding="utf-8")
+        p_uni.write_text(uni, encoding="utf-8")
+        return (
+            parse_via_sel2metal(p_asc, unicode=False) == asc
+            and parse_via_sel2metal(p_uni, unicode=False) == asc
+            and parse_via_sel2metal(p_asc, unicode=True) == uni
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

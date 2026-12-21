@@ -1,5 +1,5 @@
 """Execution engine for the `models/` family (`char.sel` and `bpe.sel`) across
-`jax`, `sel`, and `numpy` backends.
+`jax`, `sel2metal`, `sel`, and `numpy` backends.
 
 Design contract (docs/PLAN.md):
   1. `models/char.sel` and `models/bpe.sel` are the mathematical definitions of
@@ -15,15 +15,30 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
+import tempfile
 import time
 
 import numpy as np
 
 from .checkpoint import latest_checkpoint_path, load_checkpoint, save_checkpoint
 from .corpus import ShardedCorpus, make_eval_windows, sample_batch_64
+from .metal import (
+    EVAL_TARGETS,
+    _run_sel2metal,
+    _save_npz,
+    build_sel2metal_data,
+    build_via_clause,
+    eval_on_sel2metal,
+    has_sel2metal,
+    init_params_via_sel2metal,
+    parse_sel2metal_backend_flag,
+)
 from .models import get_model
 from . import reference
-from .rungs import RungSpec
+from .rungs import RungSpec, param_shapes
+
+_S2M_OBJ_RE = re.compile(r"objective\s+([-+0-9.eE]+)")
 
 
 def cosine_lr(peak_lr: float, step: int, warmup_steps: int, total_steps: int, min_lr_ratio: float = 0.1) -> float:
@@ -283,6 +298,10 @@ def train_rung(
     else:
         if chosen == "sel":
             params = init_params_via_sel(spec, corpus.vocab_size, seed=seed, model=model_name, clen=clen)
+        elif chosen.startswith("sel2metal"):
+            params = init_params_via_sel2metal(
+                spec, corpus.vocab_size, seed=seed, model=model_name, clen=clen
+            )
         else:
             params = reference.init_params_numpy(spec, corpus.vocab_size, seed=seed)
         opt_m = {k: np.zeros_like(v) for k, v in params.items()}
@@ -294,6 +313,22 @@ def train_rung(
             model_name=model_name,
             start_step=start_step, total_steps=stop_step,
             ckpt_dir=ckpt_dir, seed=seed, history=history, verbose=verbose,
+        )
+
+    if chosen.startswith("sel2metal"):
+        return _train_via_sel2metal(
+            spec, corpus, train_mm, Xte, Yte, params,
+            model_name=model_name,
+            backend_label=chosen,
+            start_step=start_step,
+            total_steps=stop_step,
+            horizon_steps=horizon_steps,
+            eval_every=eval_every,
+            ckpt_every=ckpt_every,
+            ckpt_dir=ckpt_dir,
+            seed=seed,
+            history=history,
+            verbose=verbose,
         )
 
     t0 = time.time()
@@ -562,6 +597,196 @@ def _train_via_sel_program(
     )
 
 
+def _train_via_sel2metal(
+    spec: RungSpec,
+    corpus: ShardedCorpus,
+    train_mm: np.ndarray,
+    Xte: np.ndarray,
+    Yte: np.ndarray,
+    params: dict[str, np.ndarray],
+    *,
+    model_name: str,
+    backend_label: str,
+    start_step: int,
+    total_steps: int,
+    horizon_steps: int,
+    eval_every: int,
+    ckpt_every: int,
+    ckpt_dir: Path | None,
+    seed: int,
+    history: list[dict],
+    verbose: bool,
+) -> TrainResult:
+    variant = get_model(model_name)
+    s2m_backend = parse_sel2metal_backend_flag(backend_label)
+    eval_tgts = list(EVAL_TARGETS[variant.name])
+    clen = corpus.clen_vector
+    full_c_per_tok = float(clen[Yte].mean())
+    tail_c_per_tok = float(clen[Yte[:, spec.L2:]].mean())
+    dims = spec.sel_data_dims(corpus.vocab_size)
+    expected_shapes = param_shapes(
+        **{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")}
+    )
+    out_dtype = np.float64 if spec.dtype == "f64" else np.float32
+
+    rem_steps = max(0, total_steps - start_step)
+    chunk = max(1, min(int(eval_every), int(ckpt_every)))
+    milestones: list[int] = []
+    if rem_steps == 0:
+        milestones.append(start_step)
+    else:
+        cur = start_step
+        while cur < total_steps:
+            nxt = min(total_steps, cur + chunk)
+            milestones.append(nxt)
+            cur = nxt
+
+    t0 = time.time()
+    cur_step = start_step
+    ckpt_path: Path | None = None
+    sha: str | None = None
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        for m_step in milestones:
+            delta = m_step - cur_step
+            if delta > 0:
+                if cur_step == 0 and m_step == horizon_steps:
+                    lr_eff = spec.lr
+                    wu_eff = spec.warmup_steps
+                    use_cos = True
+                else:
+                    mid_step = cur_step + max(1, (delta + 1) // 2)
+                    lr_eff = cosine_lr(spec.lr, mid_step, spec.warmup_steps, horizon_steps)
+                    wu_eff = max(0, min(delta, spec.warmup_steps - cur_step))
+                    use_cos = (cur_step + delta > spec.warmup_steps) and (delta >= 8)
+
+                via_clause = build_via_clause(
+                    spec,
+                    steps=delta,
+                    batch=spec.batch,
+                    warmup_steps=wu_eff,
+                    lr=lr_eff,
+                    cosine_decay=use_cos,
+                    measure_rows=min(1024, len(Xte)),
+                )
+                payload = build_sel2metal_data(
+                    model=variant.name,
+                    spec=spec,
+                    vocab_size=corpus.vocab_size,
+                    stream=train_mm,
+                    Xte=Xte,
+                    Yte=Yte,
+                    clen=clen,
+                    params=params,
+                    max_stream_tokens=16_000_000,
+                    eval_windows=len(Xte),
+                )
+                in_npz = _save_npz(td_p / f"step_{m_step}_in.npz", payload)
+                out_npz = td_p / f"step_{m_step}_out.npz"
+                proc = _run_sel2metal(
+                    [
+                        "run",
+                        str(variant.sel_path),
+                        "fit",
+                        *eval_tgts,
+                        "--data",
+                        str(in_npz),
+                        "--via",
+                        f"fit via {via_clause}",
+                        "--seed",
+                        str(seed + cur_step),
+                        "--backend",
+                        s2m_backend,
+                        "--out",
+                        str(out_npz),
+                    ]
+                )
+                m_obj = _S2M_OBJ_RE.search(proc.stdout)
+                with np.load(out_npz, allow_pickle=False) as z:
+                    params = {
+                        pname: np.asarray(z[f"fit.{pname}"], dtype=out_dtype).reshape(pshape)
+                        for pname, pshape in expected_shapes.items()
+                    }
+                    metrics = {t: float(np.asarray(z[t]).reshape(-1)[0]) for t in eval_tgts}
+                held_l = metrics["loss"]
+                tail_l = metrics["tail_loss"]
+                held_tok = metrics.get("tok_loss", held_l * full_c_per_tok)
+                tail_tok = metrics.get("tok_tail_loss", tail_l * tail_c_per_tok)
+                tr_obj = float(m_obj.group(1)) if m_obj else held_tok
+            else:
+                metrics = eval_on_sel2metal(
+                    model=variant.name,
+                    spec=spec,
+                    params=params,
+                    Xte=Xte,
+                    Yte=Yte,
+                    vocab_size=corpus.vocab_size,
+                    clen=clen,
+                    sel2metal_backend=s2m_backend,
+                )
+                held_l = metrics["loss"]
+                tail_l = metrics["tail_loss"]
+                held_tok = metrics.get("tok_loss", held_l * full_c_per_tok)
+                tail_tok = metrics.get("tok_tail_loss", tail_l * tail_c_per_tok)
+                lr_eff = cosine_lr(spec.lr, max(1, m_step), spec.warmup_steps, horizon_steps)
+                tr_obj = held_tok
+
+            tokens_seen = m_step * spec.batch * spec.L
+            chars_seen = int(round(tokens_seen * corpus.chars_per_token))
+            tr_char_loss = tr_obj / max(1e-12, corpus.chars_per_token)
+            rec = {
+                "step": m_step,
+                "tokens_seen": tokens_seen,
+                "chars_seen": chars_seen,
+                "lr": lr_eff,
+                "train_tok_loss": tr_obj,
+                "train_loss": tr_char_loss,
+                "held_tok_loss": held_tok,
+                "tail_tok_loss": tail_tok,
+                "held_loss": held_l,
+                "tail_loss": tail_l,
+                "elapsed_s": time.time() - t0,
+            }
+            history.append(rec)
+            if verbose:
+                print(
+                    f"[{backend_label}:{model_name} step {m_step:6d}/{total_steps}] "
+                    f"{chars_seen:>12,} chars | train {tr_char_loss:.4f} | "
+                    f"held {held_l:.4f} | tail {tail_l:.4f} nats/char"
+                )
+            if ckpt_dir is not None and (m_step % ckpt_every == 0 or m_step == total_steps):
+                ckpt_path, sha = save_checkpoint(
+                    ckpt_dir,
+                    rung=spec.name,
+                    step=m_step,
+                    chars_seen=chars_seen,
+                    seed=seed,
+                    params=params,
+                    history=history,
+                    extra={
+                        "model": model_name,
+                        "vocab_size": corpus.vocab_size,
+                        "backend": backend_label,
+                    },
+                )
+            cur_step = m_step
+
+    tot_toks = total_steps * spec.batch * spec.L
+    return TrainResult(
+        rung=spec.name,
+        model=model_name,
+        backend=backend_label,
+        step=total_steps,
+        tokens_seen=tot_toks,
+        chars_seen=int(round(tot_toks * corpus.chars_per_token)),
+        params=params,
+        history=history,
+        checkpoint_path=ckpt_path,
+        weights_sha256=sha,
+    )
+
+
 def bench_no_hidden_tax(
     spec: RungSpec,
     vocab_size: int | None = None,
@@ -569,10 +794,8 @@ def bench_no_hidden_tax(
     *,
     model: str = "char",
 ) -> dict:
-    """PLAN.md Rule #2 ('No hidden tax'): verify `models/{model}.sel` in `sel.Program`
-    matches our JAX & NumPy forward passes (in nats/char) and compare step wall-clock times."""
-    import sel
-
+    """PLAN.md Rule #2 ('No hidden tax'): verify `models/{model}.sel` across `sel2metal`,
+    `sel.Program`, `JAX`, and `NumPy` forward passes (in nats/char) and compare step times."""
     variant = get_model(model)
     v = int(vocab_size) if vocab_size is not None else variant.default_vocab_tiny
     rng = np.random.default_rng(42)
@@ -590,62 +813,132 @@ def bench_no_hidden_tax(
     ref_full = reference.char_loss(params, Xte, Yte, token_char_lengths=clen, start_pos=0)
     ref_tail = reference.char_tail_loss(params, Xte, Yte, token_char_lengths=clen, L2=spec.L2)
 
-    # 2. SEL Program evaluation & step timing
-    sel_data = {**spec.sel_data_dims(v), "Str": stream, "Xte": Xte, "Yte": Yte}
-    if variant.name == "bpe":
-        sel_data["Clen"] = clen
-    p = sel.Program(
-        variant.sel_path.read_text(encoding="utf-8"),
-        data=sel_data,
-        config={"dtype": "f32"} if spec.dtype != "f64" else None,
-    )
-    _ = p.run("fit", via="sgd(0.0, 1) batch 4 measure 4", start=params)
-    sel_full = float(np.asarray(p.eval("loss")))
-    sel_tail = float(np.asarray(p.eval("tail_loss")))
-
-    t_sel0 = time.time()
-    _ = p.run("fit", via=f"adam({spec.lr}, {steps}) batch {min(spec.batch, 16)} measure 8", start=params)
-    sel_sec_per_step = (time.time() - t_sel0) / steps
-
-    # 3. JAX engine evaluation & step timing
-    import jax.numpy as jnp
-
-    master_dtype, _, make_step, eval_full_fn, eval_tail_fn = _build_jax_stepper(spec)
-    j_params = {k: jnp.asarray(v, dtype=master_dtype) for k, v in params.items()}
-    j_m = {k: jnp.zeros_like(v) for k, v in j_params.items()}
-    j_v = {k: jnp.zeros_like(v) for k, v in j_params.items()}
-    jax_full = float(eval_full_fn(j_params, Xte, Yte)) / float(clen[Yte].mean())
-    jax_tail = float(eval_tail_fn(j_params, Xte, Yte)) / float(clen[Yte[:, spec.L2:]].mean())
-
-    step_fn = make_step({k: should_decay_param(k, v_arr) for k, v_arr in params.items()}, multi_device=False)
-    Xb, Yb = sample_batch_64(stream, spec.L, min(spec.batch, 16), 1)
-    j_params, j_m, j_v, _, _ = step_fn(
-        j_params, j_m, j_v, Xb, Yb,
-        jnp.asarray(1.0, dtype=master_dtype), jnp.asarray(spec.lr, dtype=master_dtype),
-    )
-    t_jax0 = time.time()
-    for s in range(1, steps + 1):
-        j_params, j_m, j_v, loss_v, _ = step_fn(
-            j_params, j_m, j_v, Xb, Yb,
-            jnp.asarray(float(s), dtype=master_dtype), jnp.asarray(spec.lr, dtype=master_dtype),
-        )
-    _ = float(loss_v)
-    jax_sec_per_step = (time.time() - t_jax0) / steps
-
-    return {
+    report: dict = {
         "model": variant.name,
         "rung": spec.name,
         "vocab_size": v,
         "ref_full_loss": ref_full,
-        "sel_full_loss": sel_full,
-        "jax_full_loss": jax_full,
-        "sel_vs_numpy_diff": abs(sel_full - ref_full),
-        "jax_vs_numpy_diff": abs(jax_full - ref_full),
-        "sel_tail_vs_numpy_diff": abs(sel_tail - ref_tail),
-        "jax_tail_vs_numpy_diff": abs(jax_tail - ref_tail),
-        "sel_sec_per_step": sel_sec_per_step,
-        "jax_sec_per_step": jax_sec_per_step,
+        "ref_tail_loss": ref_tail,
     }
+
+    # 2. Native sel2metal compiler & runtime evaluation + step timing
+    if has_sel2metal():
+        s2m_eval = eval_on_sel2metal(
+            model=variant.name,
+            spec=spec,
+            params=params,
+            Xte=Xte,
+            Yte=Yte,
+            vocab_size=v,
+            clen=clen,
+            sel2metal_backend="auto",
+        )
+        s2m_full = s2m_eval["loss"]
+        s2m_tail = s2m_eval["tail_loss"]
+        payload = build_sel2metal_data(
+            model=variant.name,
+            spec=spec,
+            vocab_size=v,
+            stream=stream,
+            Xte=Xte,
+            Yte=Yte,
+            clen=clen,
+            params=params,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            in_npz = _save_npz(Path(td) / "bench_in.npz", payload)
+            t_s2m0 = time.time()
+            _run_sel2metal(
+                [
+                    "run",
+                    str(variant.sel_path),
+                    "fit",
+                    "--data",
+                    str(in_npz),
+                    "--via",
+                    f"fit via adam({spec.lr}, {steps}) batch {min(spec.batch, 16)} measure 8",
+                    "--backend",
+                    "auto",
+                ]
+            )
+            s2m_sec_per_step = (time.time() - t_s2m0) / max(1, steps)
+        report.update(
+            {
+                "sel2metal_full_loss": s2m_full,
+                "sel2metal_tail_loss": s2m_tail,
+                "sel2metal_vs_numpy_diff": abs(s2m_full - ref_full),
+                "sel2metal_tail_vs_numpy_diff": abs(s2m_tail - ref_tail),
+                "sel2metal_sec_per_step": s2m_sec_per_step,
+            }
+        )
+
+    # 3. SEL Program evaluation & step timing (if sel is installed)
+    try:
+        import sel
+    except ImportError:
+        sel = None  # type: ignore[assignment]
+    if sel is not None:
+        sel_data = {**spec.sel_data_dims(v), "Str": stream, "Xte": Xte, "Yte": Yte}
+        if variant.name == "bpe":
+            sel_data["Clen"] = clen
+        p = sel.Program(
+            variant.sel_path.read_text(encoding="utf-8"),
+            data=sel_data,
+            config={"dtype": "f32"} if spec.dtype != "f64" else None,
+        )
+        _ = p.run("fit", via="sgd(0.0, 1) batch 4 measure 4", start=params)
+        sel_full = float(np.asarray(p.eval("loss")))
+        sel_tail = float(np.asarray(p.eval("tail_loss")))
+
+        t_sel0 = time.time()
+        _ = p.run("fit", via=f"adam({spec.lr}, {steps}) batch {min(spec.batch, 16)} measure 8", start=params)
+        sel_sec_per_step = (time.time() - t_sel0) / max(1, steps)
+        report.update(
+            {
+                "sel_full_loss": sel_full,
+                "sel_vs_numpy_diff": abs(sel_full - ref_full),
+                "sel_tail_vs_numpy_diff": abs(sel_tail - ref_tail),
+                "sel_sec_per_step": sel_sec_per_step,
+            }
+        )
+
+    # 4. JAX engine evaluation & step timing (if jax is installed)
+    try:
+        import jax.numpy as jnp
+    except ImportError:
+        jnp = None  # type: ignore[assignment]
+    if jnp is not None:
+        master_dtype, _, make_step, eval_full_fn, eval_tail_fn = _build_jax_stepper(spec)
+        j_params = {k: jnp.asarray(val, dtype=master_dtype) for k, val in params.items()}
+        j_m = {k: jnp.zeros_like(val) for k, val in j_params.items()}
+        j_v = {k: jnp.zeros_like(val) for k, val in j_params.items()}
+        jax_full = float(eval_full_fn(j_params, Xte, Yte)) / float(clen[Yte].mean())
+        jax_tail = float(eval_tail_fn(j_params, Xte, Yte)) / float(clen[Yte[:, spec.L2:]].mean())
+
+        step_fn = make_step({k: should_decay_param(k, v_arr) for k, v_arr in params.items()}, multi_device=False)
+        Xb, Yb = sample_batch_64(stream, spec.L, min(spec.batch, 16), 1)
+        j_params, j_m, j_v, _, _ = step_fn(
+            j_params, j_m, j_v, Xb, Yb,
+            jnp.asarray(1.0, dtype=master_dtype), jnp.asarray(spec.lr, dtype=master_dtype),
+        )
+        t_jax0 = time.time()
+        for s in range(1, steps + 1):
+            j_params, j_m, j_v, loss_v, _ = step_fn(
+                j_params, j_m, j_v, Xb, Yb,
+                jnp.asarray(float(s), dtype=master_dtype), jnp.asarray(spec.lr, dtype=master_dtype),
+            )
+        _ = float(loss_v)
+        jax_sec_per_step = (time.time() - t_jax0) / max(1, steps)
+        report.update(
+            {
+                "jax_full_loss": jax_full,
+                "jax_vs_numpy_diff": abs(jax_full - ref_full),
+                "jax_tail_vs_numpy_diff": abs(jax_tail - ref_tail),
+                "jax_sec_per_step": jax_sec_per_step,
+            }
+        )
+
+    return report
 
 
 def export_teacher_soft_targets(
