@@ -215,7 +215,7 @@ def build_via_clause(
     lr_v = float(spec.lr if lr is None else lr)
     b_v = int(spec.batch if batch is None else batch)
     wu_v = int(spec.warmup_steps if warmup_steps is None else warmup_steps)
-    parts = [f"adam({lr_v:g}, {max(1, int(steps))})", f"batch {max(1, b_v)}"]
+    parts = [f"adam({lr_v:.12g}, {max(1, int(steps))})", f"batch {max(1, b_v)}"]
     if wu_v > 0:
         parts.append(f"warmup {wu_v}")
     if cosine_decay:
@@ -337,6 +337,11 @@ def build_sel2metal_data(
     Yte: np.ndarray | None = None,
     clen: np.ndarray | None = None,
     params: dict[str, np.ndarray] | None = None,
+    opt_m: dict[str, np.ndarray] | None = None,
+    opt_v: dict[str, np.ndarray] | None = None,
+    opt_step: int | None = None,
+    opt_horizon_steps: int | None = None,
+    opt_min_lr_ratio: float | None = None,
     Xtr: np.ndarray | None = None,
     Ytr: np.ndarray | None = None,
     Ptr: np.ndarray | None = None,
@@ -431,6 +436,27 @@ def build_sel2metal_data(
             if arr.dtype not in (np.float32, np.float64):
                 arr = arr.astype(np.float32)
             payload[f"p::{pname}"] = arr
+
+    if opt_m is not None:
+        for pname, marr in opt_m.items():
+            arr = np.asarray(marr)
+            if arr.dtype not in (np.float32, np.float64):
+                arr = arr.astype(np.float64)
+            payload[f"opt_m::{pname}"] = arr
+
+    if opt_v is not None:
+        for pname, varr in opt_v.items():
+            arr = np.asarray(varr)
+            if arr.dtype not in (np.float32, np.float64):
+                arr = arr.astype(np.float64)
+            payload[f"opt_v::{pname}"] = arr
+
+    if opt_step is not None:
+        payload["opt::step"] = np.asarray(float(int(opt_step)), dtype=np.float64)
+    if opt_horizon_steps is not None:
+        payload["opt::horizon_steps"] = np.asarray(float(int(opt_horizon_steps)), dtype=np.float64)
+    if opt_min_lr_ratio is not None:
+        payload["opt::min_lr_ratio"] = np.asarray(float(opt_min_lr_ratio), dtype=np.float64)
 
     return payload
 
@@ -713,7 +739,6 @@ def init_params_via_sel2metal(
         max_stream_tokens=max(spec.L + 8, 32),
         eval_windows=2,
     )
-    out_dtype = np.float64 if spec.dtype == "f64" else np.float32
     with tempfile.TemporaryDirectory() as td:
         in_npz = _save_npz(Path(td) / "init_in.npz", payload)
         out_npz = Path(td) / "init_out.npz"
@@ -739,7 +764,7 @@ def init_params_via_sel2metal(
             params = {}
             for pname, pshape in expected_shapes.items():
                 key = f"{sel_target}.{pname}"
-                params[pname] = np.asarray(z[key], dtype=out_dtype).reshape(pshape)
+                params[pname] = np.asarray(z[key], dtype=np.float64).reshape(pshape)
             return params
 
 

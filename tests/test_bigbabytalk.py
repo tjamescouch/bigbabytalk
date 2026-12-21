@@ -550,6 +550,139 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                 stmt = sel.parse(f"fit via {via}")[0]
                 self.assertEqual(sel.parse(sel.to_ascii([stmt]))[0], stmt, exp.id)
 
+    def test_sel2metal_chunked_and_resumed_adam_bit_exact_parity(self):
+        from bigbabytalk.metal import has_sel2metal
+
+        if not has_sel2metal():
+            self.skipTest("sibling sel2metal binary not built")
+
+        small_spec = replace(
+            get_rung("tiny"),
+            L=12, DM=16, DK=4, NH=2, DH=32, NL=2,
+            lr=1e-3, batch=4, warmup_steps=2, target_chars=12 * 4 * 6 * 3,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            corpus_file = td_path / "stories.txt"
+            corpus_file.write_text(
+                "\n\n".join(
+                    f"Once upon a time, little badger {i} strolled down the mossy woodland path."
+                    for i in range(60)
+                ),
+                encoding="utf-8",
+            )
+            for m_name, bpe_v in (("char", 256), ("bpe", 280)):
+                shards = prepare_sharded_corpus(
+                    corpus_file,
+                    td_path / f"shards_{m_name}",
+                    hold_chars=240,
+                    excluded_hashes=set(),
+                    tokenizer=m_name,
+                    bpe_vocab_size=bpe_v,
+                )
+                # 1. Single unchunked 6-step run
+                unchunked = train_rung(
+                    small_spec,
+                    shards,
+                    model=m_name,
+                    ckpt_dir=td_path / f"{m_name}_unchunked",
+                    max_steps=6,
+                    schedule_steps=6,
+                    eval_every=6,
+                    ckpt_every=6,
+                    eval_windows=6,
+                    seed=13,
+                    backend="sel2metal-cpu",
+                    resume=False,
+                    verbose=False,
+                )
+                # 2. Multi-chunk 6-step run (3 chunks of 2 steps)
+                chunked = train_rung(
+                    small_spec,
+                    shards,
+                    model=m_name,
+                    ckpt_dir=td_path / f"{m_name}_chunked",
+                    max_steps=6,
+                    schedule_steps=6,
+                    eval_every=2,
+                    ckpt_every=6,
+                    eval_windows=6,
+                    seed=13,
+                    backend="sel2metal-cpu",
+                    resume=False,
+                    verbose=False,
+                )
+                # 3. Interrupted at step 4 and resumed from checkpoint to step 6
+                _ = train_rung(
+                    small_spec,
+                    shards,
+                    model=m_name,
+                    ckpt_dir=td_path / f"{m_name}_resumed",
+                    max_steps=4,
+                    schedule_steps=6,
+                    eval_every=2,
+                    ckpt_every=2,
+                    eval_windows=6,
+                    seed=13,
+                    backend="sel2metal-cpu",
+                    resume=False,
+                    verbose=False,
+                )
+                ckpt_mid = load_checkpoint(td_path / f"{m_name}_resumed")
+                self.assertEqual(ckpt_mid.step, 4)
+                self.assertEqual(set(ckpt_mid.opt_m), set(unchunked.params))
+                self.assertEqual(set(ckpt_mid.opt_v), set(unchunked.params))
+                self.assertTrue(
+                    any(float(np.max(np.abs(v))) > 0.0 for v in ckpt_mid.opt_m.values()),
+                    f"Expected non-zero saved Adam first moments in {m_name} checkpoint",
+                )
+
+                resumed = train_rung(
+                    small_spec,
+                    shards,
+                    model=m_name,
+                    ckpt_dir=td_path / f"{m_name}_resumed",
+                    max_steps=6,
+                    schedule_steps=6,
+                    eval_every=2,
+                    ckpt_every=2,
+                    eval_windows=6,
+                    seed=13,
+                    backend="sel2metal-cpu",
+                    resume=True,
+                    verbose=False,
+                )
+
+                self.assertEqual(unchunked.weights_sha256, chunked.weights_sha256)
+                self.assertEqual(unchunked.weights_sha256, resumed.weights_sha256)
+                self.assertAlmostEqual(
+                    unchunked.history[-1]["tail_loss"],
+                    chunked.history[-1]["tail_loss"],
+                    places=12,
+                )
+                self.assertAlmostEqual(
+                    unchunked.history[-1]["tail_loss"],
+                    resumed.history[-1]["tail_loss"],
+                    places=12,
+                )
+                for k in unchunked.params:
+                    np.testing.assert_allclose(
+                        unchunked.params[k], chunked.params[k], atol=1e-12, rtol=1e-12
+                    )
+                    np.testing.assert_allclose(
+                        unchunked.params[k], resumed.params[k], atol=1e-12, rtol=1e-12
+                    )
+
+                ckpt_unchunked = load_checkpoint(td_path / f"{m_name}_unchunked")
+                ckpt_resumed = load_checkpoint(td_path / f"{m_name}_resumed")
+                for k in unchunked.params:
+                    np.testing.assert_allclose(
+                        ckpt_unchunked.opt_m[k], ckpt_resumed.opt_m[k], atol=1e-12, rtol=1e-12
+                    )
+                    np.testing.assert_allclose(
+                        ckpt_unchunked.opt_v[k], ckpt_resumed.opt_v[k], atol=1e-12, rtol=1e-12
+                    )
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal
