@@ -146,10 +146,11 @@ def cmd_verify(args) -> int:
     Xte, Yte = make_eval_windows(ho_mm, L, max_windows=args.eval_windows, stride=L2)
     clen = corpus.clen_vector
 
-    tok_full = reference.loss(st.params, Xte, Yte, start_pos=0)
-    tok_tail = reference.tail_loss(st.params, Xte, Yte, L2=L2)
-    full_l = reference.char_loss(st.params, Xte, Yte, token_char_lengths=clen, start_pos=0)
-    tail_l = reference.char_tail_loss(st.params, Xte, Yte, token_char_lengths=clen, L2=L2)
+    tok_full, tok_tail = reference.both_losses(st.params, Xte, Yte, L2=L2)
+    full_c_per_tok = float(clen[Yte].mean())
+    tail_c_per_tok = float(clen[Yte[:, L2:]].mean())
+    full_l = tok_full / max(1e-12, full_c_per_tok)
+    tail_l = tok_tail / max(1e-12, tail_c_per_tok)
 
     print(
         f"Checkpoint {st.rung} ({corpus.tokenizer}, V={corpus.vocab_size}, "
@@ -180,8 +181,43 @@ def cmd_verify(args) -> int:
 
     tr_chars = corpus.open_train_chars()
     ho_chars = corpus.open_hold_chars()
+    ngram_cache_path = Path(args.shards) / "ngrams_hold.json"
+    cached_ngrams: dict[str, float] | None = None
+    if ngram_cache_path.exists():
+        try:
+            ng_obj = json.loads(ngram_cache_path.read_text(encoding="utf-8"))
+            if (
+                int(ng_obj.get("train_chars", -1)) == corpus.train_chars
+                and int(ng_obj.get("hold_chars", -1)) == corpus.hold_chars
+                and int(ng_obj.get("char_vocab_size", -1)) == corpus.char_vocab_size
+            ):
+                cached_ngrams = {str(k): float(v) for k, v in ng_obj["ngrams"].items()}
+        except Exception:
+            cached_ngrams = None
+    if cached_ngrams is None:
+        cached_ngrams = {}
+        for order in (1, 2, 3, 4):
+            cached_ngrams[str(order)] = reference.ngram_loss(
+                tr_chars, ho_chars, order, corpus.char_vocab_size
+            )
+        try:
+            ngram_cache_path.write_text(
+                json.dumps(
+                    {
+                        "train_chars": corpus.train_chars,
+                        "hold_chars": corpus.hold_chars,
+                        "char_vocab_size": corpus.char_vocab_size,
+                        "ngrams": cached_ngrams,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
     for order in (1, 2, 3, 4):
-        m_val = reference.ngram_loss(tr_chars, ho_chars, order, corpus.char_vocab_size)
+        m_val = cached_ngrams[str(order)]
         print(f"  {order}-gram smoothed char baseline: {m_val:.6f} nats/char")
 
     rng = np.random.default_rng(0)

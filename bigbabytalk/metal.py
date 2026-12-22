@@ -345,6 +345,8 @@ def build_sel2metal_data(
     opt_step: int | None = None,
     opt_horizon_steps: int | None = None,
     opt_min_lr_ratio: float | None = None,
+    opt_weight_decay: float | None = None,
+    opt_grad_clip: float | None = None,
     Xtr: np.ndarray | None = None,
     Ytr: np.ndarray | None = None,
     Ptr: np.ndarray | None = None,
@@ -548,6 +550,10 @@ def build_sel2metal_data(
         payload["opt::horizon_steps"] = np.asarray(float(int(opt_horizon_steps)), dtype=np.float64)
     if opt_min_lr_ratio is not None:
         payload["opt::min_lr_ratio"] = np.asarray(float(opt_min_lr_ratio), dtype=np.float64)
+    if opt_weight_decay is not None and float(opt_weight_decay) > 0.0:
+        payload["opt::weight_decay"] = np.asarray(float(opt_weight_decay), dtype=np.float64)
+    if opt_grad_clip is not None and float(opt_grad_clip) > 0.0:
+        payload["opt::grad_clip"] = np.asarray(float(opt_grad_clip), dtype=np.float64)
 
     return payload
 
@@ -842,8 +848,8 @@ def init_params_via_sel2metal(
         spec=spec,
         vocab_size=vocab_size,
         clen=clen,
-        max_stream_tokens=max(spec.L + 8, 32),
-        eval_windows=2,
+        max_stream_tokens=max(spec.L + 2, 16),
+        eval_windows=1,
     )
     with tempfile.TemporaryDirectory() as td:
         in_npz = _save_npz(Path(td) / "init_in.npz", payload)
@@ -856,7 +862,7 @@ def init_params_via_sel2metal(
                 "--data",
                 str(in_npz),
                 "--via",
-                f"{sel_target} via sgd(0.0, 1) batch 2",
+                f"{sel_target} via sgd(0.0, 1) batch 1 measure 1",
                 "--seed",
                 str(seed),
                 "--backend",

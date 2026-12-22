@@ -782,6 +782,43 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                         ckpt_unchunked.opt_v[k], ckpt_resumed.opt_v[k], atol=1e-12, rtol=1e-12
                     )
 
+    def test_streaming_corpus_sharder_matches_in_memory(self) -> None:
+        from bigbabytalk.corpus import _prepare_sharded_corpus_streaming
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            raw = td_p / "stories.txt"
+            stories = [
+                f"Once upon a time story {i} had a cat and a dog playing under a palm \U0001f334 in the sun."
+                for i in range(60)
+            ]
+            raw.write_text("\n\n".join(stories), encoding="utf-8")
+            c_mem = prepare_sharded_corpus(
+                raw, td_p / "c_mem", hold_chars=600, excluded_hashes=set(), tokenizer="char"
+            )
+            c_str = _prepare_sharded_corpus_streaming(
+                [raw], td_p / "c_str", 600, set(), tok_mode="char", bpe_vocab_size=300
+            )
+            self.assertEqual(c_mem.train_chars, c_str.train_chars)
+            self.assertEqual(c_mem.hold_chars, c_str.hold_chars)
+            self.assertEqual(c_mem.train_bin.read_bytes(), c_str.train_bin.read_bytes())
+            self.assertEqual(c_mem.hold_bin.read_bytes(), c_str.hold_bin.read_bytes())
+
+            b_mem = prepare_sharded_corpus(
+                raw,
+                td_p / "b_mem",
+                hold_chars=600,
+                excluded_hashes=set(),
+                tokenizer="bpe",
+                bpe_vocab_size=300,
+            )
+            b_str = _prepare_sharded_corpus_streaming(
+                [raw], td_p / "b_str", 600, set(), tok_mode="bpe", bpe_vocab_size=300
+            )
+            self.assertEqual(b_mem.train_chars, b_str.train_chars)
+            self.assertEqual(b_mem.hold_chars, b_str.hold_chars)
+            self.assertEqual(b_mem.hold_char_bin.read_bytes(), b_str.hold_char_bin.read_bytes())
+
     def test_prototyping_summary_plot_and_merge(self) -> None:
         import json
         from experiments import plot_prototyping
