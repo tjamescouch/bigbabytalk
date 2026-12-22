@@ -53,9 +53,26 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--corpus",
-        choices=("valid", "train", "full", "oasst2", "simplewiki", "instruct"),
+        choices=(
+            "valid",
+            "train",
+            "full",
+            "oasst2",
+            "simplewiki",
+            "instruct",
+            "standard_ebooks",
+            "plays",
+            "drama",
+            "standard_ebooks_all",
+            "plays_all",
+        ),
         default="valid",
-        help="Corpus: 'valid' (22.5 MB TinyStories), 'train'/'full' (2.23 GB TinyStories), 'oasst2' (100%% human multi-turn Q&A/reasoning, Apache-2.0), or 'simplewiki'/'instruct' (100%% human SimpleWiki + OASST2 + Dolly-15k, CC-BY-SA + Apache-2.0)",
+        help=(
+            "Corpus: 'valid' (22.5 MB TinyStories), 'train'/'full' (2.23 GB TinyStories), "
+            "'plays'/'drama'/'standard_ebooks' (100%% human CC0-1.0 Standard Ebooks prose plays), "
+            "'plays_all'/'standard_ebooks_all' (CC0-1.0 prose + verse plays), "
+            "'oasst2' (human multi-turn Q&A, Apache-2.0), or 'simplewiki'/'instruct' (CC-BY-SA + Apache-2.0)"
+        ),
     )
     ap.add_argument(
         "--max-mb",

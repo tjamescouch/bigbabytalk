@@ -100,6 +100,20 @@ CORPUS_TIERS: dict[str, dict] = {
         "bytes": 362_000_000,
         "label": "SimpleWiki + OASST2 + Dolly-15k (100% human explanatory + Q&A, CC-BY-SA + Apache-2.0)",
     },
+    "standard_ebooks": {
+        "filename": "standard_ebooks_drama_v1.jsonl",
+        "url": "https://standardebooks.org/subjects/drama",
+        "sha256": None,
+        "bytes": 18_000_000,
+        "label": "Standard Ebooks Drama prose plays (100% human public-domain dialogue, CC0-1.0)",
+    },
+    "standard_ebooks_all": {
+        "filename": "standard_ebooks_drama_v1.jsonl",
+        "url": "https://standardebooks.org/subjects/drama",
+        "sha256": None,
+        "bytes": 18_000_000,
+        "label": "Standard Ebooks Drama prose + verse plays (100% human public-domain dialogue, CC0-1.0)",
+    },
 }
 
 CHAT_END_TAG = "<|end|>"
@@ -391,9 +405,14 @@ def normalize_corpus_tier(corpus_tier: str = "valid") -> str:
         return "train"
     if key == "instruct":
         return "simplewiki"
+    if key in ("plays", "drama"):
+        return "standard_ebooks"
+    if key == "plays_all":
+        return "standard_ebooks_all"
     if key not in CORPUS_TIERS:
         raise ValueError(
-            f"Unknown --corpus {corpus_tier!r}; expected 'valid', 'train', 'full', 'oasst2', or 'simplewiki'"
+            f"Unknown --corpus {corpus_tier!r}; expected 'valid', 'train', 'full', "
+            f"'oasst2', 'simplewiki', 'standard_ebooks' ('plays'), or 'standard_ebooks_all' ('plays_all')"
         )
     return key
 
@@ -721,6 +740,137 @@ def prepare_chat_workspace(
     test_bin = shards_dir / "test.u16.bin"
     chat_train_bin = shards_dir / "chat_train.u16.bin"
     chat_val_bin = shards_dir / "chat_val.u16.bin"
+
+    if explicit_input is None and tier in ("standard_ebooks", "standard_ebooks_all"):
+        from .instruct_corpora import INSTRUCT_LICENSE_SPECS, ensure_instruct_raw_files
+        from .standard_ebooks import extract_play_dialogue_blocks, load_cached_se_plays
+
+        raw_files = ensure_instruct_raw_files(tier, max_mb=max_mb)
+        lic_spec = INSTRUCT_LICENSE_SPECS[tier]
+        se_jsonl = raw_files["standard_ebooks"]
+        print(f"[prep] loading CC0-verified Standard Ebooks plays from {se_jsonl} ...", flush=True)
+        plays = load_cached_se_plays(se_jsonl)
+        prose_only = tier == "standard_ebooks"
+
+        # Filter to plays yielding >= 1 dialogue block under the chosen prose/verse mode
+        usable_plays = []
+        for p in plays:
+            pre_b, sft_b = extract_play_dialogue_blocks(p, prose_only=prose_only, augment_perspective=False)
+            if pre_b and sft_b:
+                usable_plays.append(p)
+        if len(usable_plays) < 6:
+            raise ValueError(f"Too few usable CC0 plays ({len(usable_plays)}) in {se_jsonl}")
+
+        rng = np.random.default_rng(seed)
+        perm = rng.permutation(len(usable_plays))
+        usable_plays = [usable_plays[int(i)] for i in perm]
+        n_val_p = max(1, min(6, len(usable_plays) // 16))
+        n_test_p = max(1, min(6, len(usable_plays) // 16))
+        n_tr_p = len(usable_plays) - n_val_p - n_test_p
+        tr_plays = usable_plays[:n_tr_p]
+        va_plays = usable_plays[n_tr_p : n_tr_p + n_val_p]
+        te_plays = usable_plays[n_tr_p + n_val_p :]
+
+        tr_pre_blocks: list[str] = []
+        tr_sft_blocks: list[str] = []
+        for p in tr_plays:
+            pb, sb = extract_play_dialogue_blocks(p, prose_only=prose_only, augment_perspective=True)
+            tr_pre_blocks.extend(pb)
+            tr_sft_blocks.extend(sb)
+        rng.shuffle(tr_pre_blocks)
+        rng.shuffle(tr_sft_blocks)
+
+        va_sft_blocks: list[str] = []
+        for p in va_plays:
+            _, sb = extract_play_dialogue_blocks(p, prose_only=prose_only, augment_perspective=False)
+            va_sft_blocks.extend(sb)
+
+        te_sft_blocks: list[str] = []
+        for p in te_plays:
+            _, sb = extract_play_dialogue_blocks(p, prose_only=prose_only, augment_perspective=False)
+            te_sft_blocks.extend(sb)
+
+        train_text = "\n\n".join(tr_pre_blocks)
+        chat_train_text = "\n\n".join(tr_sft_blocks)
+        val_text = "\n\n".join(va_sft_blocks)
+        test_text = "\n\n".join(te_sft_blocks)
+        if max_mb is not None and float(max_mb) > 0:
+            cap_chars = int(round(float(max_mb) * 1_000_000))
+            if len(train_text) > cap_chars:
+                cut = train_text.rfind(CHAT_END_TAG, 0, cap_chars)
+                if cut != -1:
+                    train_text = train_text[: cut + len(CHAT_END_TAG)]
+
+        bpe = BPETokenizer.train(train_text, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
+        bpe.save(bpe_path)
+        n_tr_tok = bpe.encode_to_memmap(train_text, train_bin)
+        n_va_tok = bpe.encode_to_memmap(val_text, val_bin)
+        n_te_tok = bpe.encode_to_memmap(test_text, test_bin)
+        n_ctr_tok = bpe.encode_to_memmap(chat_train_text, chat_train_bin)
+        n_cva_tok = bpe.encode_to_memmap(val_text, chat_val_bin)
+        n_tr_chars = len(train_text)
+        n_va_chars = len(val_text)
+        n_te_chars = len(test_text)
+        cpt = float(n_tr_chars) / max(1.0, float(n_tr_tok))
+        kept_total = len(tr_pre_blocks) + len(va_sft_blocks) + len(te_sft_blocks)
+
+        meta = {
+            "corpus_tier": tier,
+            "prose_only": prose_only,
+            "max_mb": max_mb,
+            "vocab_size": bpe.vocab_size,
+            "has_chat_sft": True,
+            "license": lic_spec["license"],
+            "share_alike": lic_spec["share_alike"],
+            "human_authored": lic_spec["human_authored"],
+            "llm_distilled": lic_spec["llm_distilled"],
+            "attribution": lic_spec["attribution"],
+            "upstream_urls": lic_spec["urls"],
+            "train_plays": len(tr_plays),
+            "val_plays": len(va_plays),
+            "test_plays": len(te_plays),
+            "kept_stories": kept_total,
+            "dropped_leaks": 0,
+            "train_chars": n_tr_chars,
+            "val_chars": n_va_chars,
+            "test_chars": n_te_chars,
+            "train_tokens": n_tr_tok,
+            "val_tokens": n_va_tok,
+            "test_tokens": n_te_tok,
+            "chat_train_tokens": n_ctr_tok,
+            "chat_val_tokens": n_cva_tok,
+            "chars_per_token": cpt,
+            "source_file": str(se_jsonl),
+        }
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"[prep] ready in {time.time() - t0:.1f}s ({tier}, license={lic_spec['license']}): "
+            f"{len(tr_plays)} train / {len(va_plays)} val / {len(te_plays)} test CC0 plays "
+            f"({kept_total:,} dialogue blocks), V={bpe.vocab_size} ({cpt:.2f} chars/tok), "
+            f"{n_tr_tok:,} pretrain + {n_ctr_tok:,} multi-turn SFT tokens",
+            flush=True,
+        )
+        return PreparedChatWorkspace(
+            work_dir=shards_dir,
+            bpe=bpe,
+            train_bin=train_bin,
+            val_bin=val_bin,
+            test_bin=test_bin,
+            chat_train_bin=chat_train_bin,
+            chat_val_bin=chat_val_bin,
+            train_tokens=n_tr_tok,
+            val_tokens=n_va_tok,
+            test_tokens=n_te_tok,
+            chat_train_tokens=n_ctr_tok,
+            chat_val_tokens=n_cva_tok,
+            train_chars=n_tr_chars,
+            val_chars=n_va_chars,
+            test_chars=n_te_chars,
+            chars_per_token=cpt,
+            kept_stories=kept_total,
+            dropped_leaks=0,
+            has_chat_sft=True,
+        )
 
     if explicit_input is None and tier in ("oasst2", "simplewiki"):
         from .instruct_corpora import (
@@ -3078,6 +3228,12 @@ def load_chat_bundle(
     """Load `(params, bpe, metadata)` from a trained `r2_08` chat checkpoint directory."""
     ckpt_dir = Path(ckpt_dir)
     st = load_checkpoint(ckpt_dir)
+    if "p::posenc0.P" in st.params and "p::rmsnorm0.g" not in st.params:
+        raise ValueError(
+            f"Checkpoint {ckpt_dir} uses the Ladder A baseline GPT architecture "
+            f"(posenc + LayerNorm + GELU MLP), whereas train_and_chat.py expects an "
+            f"r2_08 chat checkpoint (ALiBi + RMSNorm + SwiGLU, e.g. checkpoints/chat_r2_08*)."
+        )
     bpe_candidates = []
     if bpe_override is not None:
         bpe_candidates.append(Path(bpe_override))
