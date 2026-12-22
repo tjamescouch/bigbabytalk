@@ -11,6 +11,7 @@ referee), and native Apple Silicon Metal (`sel2metal` in `f32` or `df64`).
 | [`char.sel`](char.sel) | `uint8` (`train.u8.bin`) | `65` / `96` | `111,360` | Raw character causal transformer (`Clen[c] == 1`) |
 | [`bpe.sel`](bpe.sel) | `uint16` (`train.u16.bin`) | `512` / `4,096` | `168,576` | Byte-level BPE causal transformer with exact `Clen[y[i]]` normalization |
 | [`taught.sel`](taught.sel) | `(Xtr, Ytr, Ptr)` | `65` | `34,112` | Soft-distillation student matching `babytalk`'s Q5.11 Verilog chip (`talk_lm.v`) |
+| [`grpo.sel`](grpo.sel) | `(Xtr, Ytr, OldNLL, RefNLL, Adv, RlMask, SftMask)` | `512` / `4,096` | `164,780` | Continual Predictive-Sentiment GRPO + Schulman KL + SFT anchor replay on `r2_08` |
 
 ## 1. `char.sel` to `bpe.sel`: two added lines for character cross-entropy
 
@@ -100,6 +101,37 @@ soft_xent(logits, p) = lse[c] logits[c] - p . logits
 taught = @ E[(x, y, p) ~ Dtr] +[i] (0.5 xent(net(x)[i], y[i]) + 0.5 soft_xent(net(x)[i], p[i])) / L
 ```
 
+## 4. `grpo.sel`: continual Predictive-Sentiment GRPO on `r2_08`
+
+[`grpo.sel`](grpo.sel) pairs the `r2_08` (`ALiBi + RMSNorm + SwiGLU`) dialogue
+backbone with a critic-free clipped Group Relative Policy Optimization
+surrogate, a non-negative Schulman reverse-KL penalty against a frozen
+reference checkpoint (`RefNLL`), and `ALPHA_SFT`-weighted human-dialogue anchor
+replay (`SftMask`):
+
+```math
+\ell_{\mathrm{GRPO}}(n_i, o_i, r^{\mathrm{ref}}_i, A_i) \;=\; \max\!\big(-\rho_i A_i,\; -\mathrm{clip}(\rho_i,\, 1-\epsilon,\, 1+\epsilon)\,A_i\big) \;+\; \beta\big(\exp(n_i - r^{\mathrm{ref}}_i) - (n_i - r^{\mathrm{ref}}_i) - 1\big)
+```
+
+where $n_i = \mathrm{xent}(\mathrm{net}_\theta(x)_i, y_i)$ is the live token
+negative log-likelihood and $\rho_i = \exp(o_i - n_i)$ is the importance ratio
+against the rollout policy:
+
+```sel
+clip(u, lo, hi) = lo + relu(u - lo) - relu(u - hi)
+max2(u, v)      = u + relu(v - u)
+
+kl_tok(nll, rnll) = exp(clip(nll - rnll, 0 - 10, 10)) - (nll - rnll) - 1
+grpo_tok(nll, onll, rnll, a) =
+  (\r. max2(0 - r * a, 0 - clip(r, 1 - EPS, 1 + EPS) * a) + BETA * kl_tok(nll, rnll))
+  (exp(clip(onll - nll, 0 - 10, 10)))
+
+fit = @ E[(x, y, onll, rnll, adv, m_rl, m_sft) ~ Dtr]
+  +[i] (m_rl[i] * grpo_tok(nll[i], onll[i], rnll[i], adv[i]) + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+```
+
 ## Standalone Metal shader emission
 
 Any `.sel` program in `models/` compiles to standalone Metal Shading Language
@@ -111,4 +143,5 @@ python3 -m bigbabytalk models
 python3 -m bigbabytalk compile-metal --model char --rung tiny --out artifacts/metal/char_tiny.metal
 python3 -m bigbabytalk compile-metal --model bpe --rung tiny --out artifacts/metal/bpe_tiny.metal
 python3 -m bigbabytalk compile-metal --model taught --precision df64 --out artifacts/metal/taught_df64.metal
+python3 -m bigbabytalk compile-metal --model grpo --rung tiny --out artifacts/metal/grpo_tiny.metal
 ```
