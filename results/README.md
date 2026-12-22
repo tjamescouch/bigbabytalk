@@ -51,7 +51,7 @@ Jump to:
 | Study | Model & scale | Headline result (`float64` referee) | What it tests |
 | --- | --- | --- | --- |
 | [`tokenizer/`](tokenizer/README.md) | [`models/char.sel`](../models/char.sel) vs. [`models/bpe.sel`](../models/bpe.sel) | `1.3369 -> 1.1288 nats/c` (`tiny`); `0.7170 -> 0.5542 nats/c` (`A1`) | Packing `2.41–3.94` chars/token eliminates the spelling tax and looks ~4x farther back at equal attention FLOPs |
-| [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M` & `6.86M` weights, `L=128`) | **`0.3599 nats/c` (`0.5193 bpc`)** across `2.20B` chars (`A2_5M`, `parrot=False`) | Leak-filtered `2.23 GB` TinyStories scaling past `1..4`-gram tables and Shannon's `0.60 bpc` general-English bound |
+| [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M`–`84.3M` weights, `L=128`) | **`0.3599 nats/c` (`0.5193 bpc`)** across `2.20B` chars (`A2_5M`; `A2_20M` & `A2_80M` live) | Leak-filtered `2.23 GB` TinyStories single-pass scaling past `1..4`-gram tables and Shannon's `0.60 bpc` general-English bound |
 | [`prototyping/`](prototyping/README.md) | 12 `.sel` variants (`55` M3 Ultra GPU runs) | `-0.1930 nats/c` from `>>` WSD; **`-0.0650 nats/c`** on `char.sel` from `r2_08` | 1-to-3-line `.sel` edits (`ALiBi`, `RMSNorm`, `ReLU^2`, `SwiGLU`, `codec`) lowered to Metal with zero C++ compiler changes |
 | [`epochs/`](epochs/README.md) | `r2_08` (`2.17M` weights, `1 hr` on M3 Ultra) | `0.4793 nats/c` (`45.2x` on `22.5 MB`) vs. **`0.4235 nats/c`** (`2.41x` on `400 MB`) | Why fresh data beats 45 epochs, and unseen-split greedy LZ77 proof that `0.61 bpc` samples stock GPT-4 clauses rather than memorized stories |
 
