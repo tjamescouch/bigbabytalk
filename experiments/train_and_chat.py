@@ -45,7 +45,11 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
         "--preset",
         choices=tuple(CHAT_PRESETS.keys()),
         default="medium",
-        help="Model size preset: medium (default, 2.17M params, L=192), a0 (1.72M, L=128), large (4.20M, L=256), xlarge (10.9M, L=256), or tiny (165K)",
+        help=(
+            "Model size preset: medium (default, 2.17M, L=192), a0 (1.72M, L=128), "
+            "large (4.20M, L=256), xlarge (12.2M, L=256), xxlarge (29.4M, L=256, V=4096), "
+            "ultra (54.4M, L=256, V=4096), max (70.0M, L=256, V=4096, ~47 GB Metal peak), or tiny (165K)"
+        ),
     )
     ap.add_argument(
         "--corpus",
@@ -95,6 +99,12 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--context", type=int, default=None, help="Override context window L (in BPE tokens)")
     ap.add_argument("--batch", type=int, default=None, help="Override minibatch size")
     ap.add_argument("--lr", type=float, default=None, help="Override peak learning rate")
+    ap.add_argument(
+        "--max-ram-frac",
+        type=float,
+        default=0.55,
+        help="Max fraction of physical RAM allowed for sel2metal Metal buffers (default: 0.55; auto-clamps batch to prevent macOS IOGPU freezes)",
+    )
     ap.add_argument("--seed", type=int, default=0, help="Random seed (default: 0)")
     ap.add_argument("--sel2metal", default=None, help="Explicit path to sel2metal binary")
     ap.add_argument("--no-resume", action="store_true", help="Train from scratch even if --ckpt exists")
@@ -166,6 +176,7 @@ def run_from_args(args: argparse.Namespace) -> int:
         batch_override=args.batch,
         lr_override=args.lr,
         context_override=args.context,
+        max_ram_fraction=args.max_ram_frac,
         sample_every_chunks=args.sample_every,
         resume=not args.no_resume,
         seed=args.seed,

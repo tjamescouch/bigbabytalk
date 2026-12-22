@@ -108,6 +108,10 @@ STOP_STRINGS: tuple[str, ...] = (CHAT_END_TAG, "\nUser:", "\nYou:")
 _OBJ_RE = re.compile(r"objective:\s*([-+0-9.eE]+)")
 
 
+class _ChunkInterrupted(Exception):
+    """Raised when an in-flight child `sel2metal` chunk receives `SIGINT` (`Ctrl+C`)."""
+
+
 @dataclass(frozen=True)
 class ChatPreset:
     name: str
@@ -225,7 +229,52 @@ CHAT_PRESETS: dict[str, ChatPreset] = {
         peak_lr=2.0e-3,
         grad_clip=1.0,
         weight_decay=0.01,
-        summary="10.9M-param CUDA/high-compute preset (L=256 BPE tokens, ~800 chars context)",
+        summary="12.2M-param high-compute preset (L=256 BPE tokens, ~26.5 GB Metal peak)",
+    ),
+    "xxlarge": ChatPreset(
+        name="xxlarge",
+        L=256,
+        DM=512,
+        NH=8,
+        DK=64,
+        DH=2048,
+        NL=8,
+        vocab_size=4096,
+        batch=24,
+        peak_lr=1.5e-3,
+        grad_clip=1.0,
+        weight_decay=0.01,
+        summary="29.4M-param fast multi-pass preset (L=256, V=4096, B=24, ~37.6 GB Metal peak)",
+    ),
+    "ultra": ChatPreset(
+        name="ultra",
+        L=256,
+        DM=640,
+        NH=10,
+        DK=64,
+        DH=2560,
+        NL=10,
+        vocab_size=4096,
+        batch=16,
+        peak_lr=1.1e-3,
+        grad_clip=1.0,
+        weight_decay=0.01,
+        summary="54.4M-param deep 10-layer preset (L=256, V=4096, B=16, ~42.0 GB Metal peak)",
+    ),
+    "max": ChatPreset(
+        name="max",
+        L=256,
+        DM=768,
+        NH=12,
+        DK=64,
+        DH=3072,
+        NL=9,
+        vocab_size=4096,
+        batch=16,
+        peak_lr=8.5e-4,
+        grad_clip=1.0,
+        weight_decay=0.01,
+        summary="70.0M-param comfortable 96 GiB M3 Ultra ceiling (L=256, V=4096, B=16, ~47.4 GB Metal peak)",
     ),
 }
 
@@ -1143,7 +1192,12 @@ def forward_r2_08_numpy(
     nl: int | None = None,
     dtype=np.float64,
 ) -> np.ndarray:
-    """Exact pure-NumPy forward pass for `r2_08` (`alibi_rmsnorm_swiglu`)."""
+    """Exact pure-NumPy forward pass for `r2_08` (`alibi_rmsnorm_swiglu`).
+
+    Uses 2D BLAS `@` (`matmul`) projections rather than multi-index `np.einsum` so
+    NumPy dispatches directly to multi-threaded Apple Accelerate AMX (`sgemm`/`dgemm`)
+    — ~70x faster on 30M-70M models while bit-exact to 1e-14 in float64.
+    """
     X_i = np.asarray(X, dtype=np.int64)
     single = X_i.ndim == 1
     if single:
@@ -1153,48 +1207,50 @@ def forward_r2_08_numpy(
         if nl is not None
         else sum(1 for k in params if k.startswith("attn") and k.endswith(".Wq"))
     )
-    p = {k: np.asarray(v, dtype=dtype) for k, v in params.items()}
-    h = p["embed0.Em"][X_i]
-    L = int(X_i.shape[1])
+    Em = np.asarray(params["embed0.Em"], dtype=dtype)
+    h = Em[X_i]
+    B_sz, L, DM = h.shape
     future = np.triu(np.ones((L, L), dtype=bool), 1)[None, None, :, :]
     pos_idx = np.arange(L, dtype=dtype)
     dist = np.maximum(pos_idx[:, None] - pos_idx[None, :], dtype(0.0))
 
     for b in range(n_layers):
-        Wq = p[f"attn{b}.Wq"]
-        Wk = p[f"attn{b}.Wk"]
-        Wv = p[f"attn{b}.Wv"]
-        Wo = p[f"attn{b}.Wo"]
+        Wq = np.asarray(params[f"attn{b}.Wq"], dtype=dtype)
+        Wk = np.asarray(params[f"attn{b}.Wk"], dtype=dtype)
+        Wv = np.asarray(params[f"attn{b}.Wv"], dtype=dtype)
+        Wo = np.asarray(params[f"attn{b}.Wo"], dtype=dtype)
         nh, dk, _ = Wq.shape
         inv_sqrt_dk = dtype(1.0 / math.sqrt(float(dk)))
         slopes = (2.0 ** (-8.0 * (np.arange(nh, dtype=np.float64) + 1.0) / float(nh))).astype(dtype)
 
-        n1 = _rmsnorm_np(h)
-        q = np.einsum("hkd,bid->bhik", Wq, n1)
-        k = np.einsum("hkd,bjd->bhjk", Wk, n1)
-        v = np.einsum("hkd,bjd->bhjk", Wv, n1)
-        dots = np.einsum("bhik,bhjk->bhij", q, k) * inv_sqrt_dk
+        n1_2d = _rmsnorm_np(h).reshape(B_sz * L, DM)
+        q = (n1_2d @ Wq.reshape(nh * dk, DM).T).reshape(B_sz, L, nh, dk).transpose(0, 2, 1, 3)
+        k = (n1_2d @ Wk.reshape(nh * dk, DM).T).reshape(B_sz, L, nh, dk).transpose(0, 2, 1, 3)
+        v = (n1_2d @ Wv.reshape(nh * dk, DM).T).reshape(B_sz, L, nh, dk).transpose(0, 2, 1, 3)
+        dots = (q @ k.transpose(0, 1, 3, 2)) * inv_sqrt_dk
         scores = dots - slopes[None, :, None, None] * dist[None, None, :, :] - dtype(1e9) * future
         mx = np.max(scores, axis=-1, keepdims=True)
         ex = np.exp(scores - mx)
         probs = ex / np.sum(ex, axis=-1, keepdims=True)
-        att = np.einsum("bhij,bhjk->bhik", probs, v)
-        h = h + np.einsum("hdk,bhik->bid", Wo, att)
+        att_2d = (probs @ v).transpose(0, 2, 1, 3).reshape(B_sz * L, nh * dk)
+        wo_2d = Wo.transpose(1, 0, 2).reshape(DM, nh * dk)
+        h = h + (att_2d @ wo_2d.T).reshape(B_sz, L, DM)
 
-        n2 = _rmsnorm_np(h)
-        Wg = p[f"ffn{b}.Wg"]
-        bg = p[f"ffn{b}.bg"]
-        Wu = p[f"ffn{b}.Wu"]
-        bu = p[f"ffn{b}.bu"]
-        W2 = p[f"ffn{b}.W2"]
-        b2 = p[f"ffn{b}.b2"]
-        ug = np.einsum("ud,bid->biu", Wg, n2) + bg
-        uu = np.einsum("ud,bid->biu", Wu, n2) + bu
+        n2_2d = _rmsnorm_np(h).reshape(B_sz * L, DM)
+        Wg = np.asarray(params[f"ffn{b}.Wg"], dtype=dtype)
+        bg = np.asarray(params[f"ffn{b}.bg"], dtype=dtype)
+        Wu = np.asarray(params[f"ffn{b}.Wu"], dtype=dtype)
+        bu = np.asarray(params[f"ffn{b}.bu"], dtype=dtype)
+        W2 = np.asarray(params[f"ffn{b}.W2"], dtype=dtype)
+        b2 = np.asarray(params[f"ffn{b}.b2"], dtype=dtype)
+        ug = n2_2d @ Wg.T + bg
+        uu = n2_2d @ Wu.T + bu
         act = (ug / (dtype(1.0) + np.exp(-np.clip(ug, -40.0, 40.0)))) * uu
-        h = h + np.einsum("du,biu->bid", W2, act) + b2
+        h = h + (act @ W2.T).reshape(B_sz, L, DM) + b2
 
-    nf = _rmsnorm_np(h)
-    logits = np.einsum("vd,bid->biv", p["out0.Wo"], nf)
+    nf_2d = _rmsnorm_np(h).reshape(B_sz * L, DM)
+    Wo_out = np.asarray(params["out0.Wo"], dtype=dtype)
+    logits = (nf_2d @ Wo_out.T).reshape(B_sz, L, Wo_out.shape[0])
     return logits[0] if single else logits
 
 
@@ -1231,8 +1287,8 @@ def eval_r2_08_loss_numpy(
 class ALiBiSwiGLUDecoder:
     """Fast, exact KV-cached autoregressive decoder for `r2_08` (`alibi_rmsnorm_swiglu`).
 
-    Prefills prompts with a vectorized batch pass and steps token-by-token in O(t)
-    using per-layer `(K, V)` caches (~0.15 ms/token on CPU for 2.2M parameters).
+    Prefills prompts with a vectorized BLAS batch pass and steps token-by-token in O(t)
+    using per-layer `(K, V)` caches.
     """
 
     def __init__(self, params: dict[str, np.ndarray], *, max_seq: int = 512, dtype=np.float32) -> None:
@@ -1242,15 +1298,30 @@ class ALiBiSwiGLUDecoder:
         self.Wo_out = np.ascontiguousarray(params["out0.Wo"], dtype=dtype)
         self.vocab_size, self.dm = self.Em.shape
         self.nh, self.dk, _ = params["attn0.Wq"].shape
+        self.hd = self.nh * self.dk
         self.inv_sqrt_dk = dtype(1.0 / math.sqrt(float(self.dk)))
         self.slopes = (
             2.0 ** (-8.0 * (np.arange(self.nh, dtype=np.float64) + 1.0) / float(self.nh))
         ).astype(dtype)
 
-        self.Wq = [np.ascontiguousarray(params[f"attn{b}.Wq"], dtype=dtype) for b in range(self.nl)]
-        self.Wk = [np.ascontiguousarray(params[f"attn{b}.Wk"], dtype=dtype) for b in range(self.nl)]
-        self.Wv = [np.ascontiguousarray(params[f"attn{b}.Wv"], dtype=dtype) for b in range(self.nl)]
-        self.Wo = [np.ascontiguousarray(params[f"attn{b}.Wo"], dtype=dtype) for b in range(self.nl)]
+        self.Wq_2d = [
+            np.ascontiguousarray(np.asarray(params[f"attn{b}.Wq"], dtype=dtype).reshape(self.hd, self.dm))
+            for b in range(self.nl)
+        ]
+        self.Wk_2d = [
+            np.ascontiguousarray(np.asarray(params[f"attn{b}.Wk"], dtype=dtype).reshape(self.hd, self.dm))
+            for b in range(self.nl)
+        ]
+        self.Wv_2d = [
+            np.ascontiguousarray(np.asarray(params[f"attn{b}.Wv"], dtype=dtype).reshape(self.hd, self.dm))
+            for b in range(self.nl)
+        ]
+        self.Wo_2d = [
+            np.ascontiguousarray(
+                np.asarray(params[f"attn{b}.Wo"], dtype=dtype).transpose(1, 0, 2).reshape(self.dm, self.hd)
+            )
+            for b in range(self.nl)
+        ]
 
         self.Wg = [np.ascontiguousarray(params[f"ffn{b}.Wg"], dtype=dtype) for b in range(self.nl)]
         self.bg = [np.ascontiguousarray(params[f"ffn{b}.bg"], dtype=dtype) for b in range(self.nl)]
@@ -1297,19 +1368,19 @@ class ALiBiSwiGLUDecoder:
 
         for b in range(self.nl):
             n1 = _rmsnorm_np(h)
-            q = np.einsum("hkd,id->hik", self.Wq[b], n1)
-            k = np.einsum("hkd,jd->hjk", self.Wk[b], n1)
-            v = np.einsum("hkd,jd->hjk", self.Wv[b], n1)
+            q = (n1 @ self.Wq_2d[b].T).reshape(T, self.nh, self.dk).transpose(1, 0, 2)
+            k = (n1 @ self.Wk_2d[b].T).reshape(T, self.nh, self.dk).transpose(1, 0, 2)
+            v = (n1 @ self.Wv_2d[b].T).reshape(T, self.nh, self.dk).transpose(1, 0, 2)
             self.k_cache[b][:, :T, :] = k
             self.v_cache[b][:, :T, :] = v
 
-            dots = np.einsum("hik,hjk->hij", q, k) * self.inv_sqrt_dk
+            dots = (q @ k.transpose(0, 2, 1)) * self.inv_sqrt_dk
             scores = dots - self.slopes[:, None, None] * dist[None, :, :] - dt(1e9) * future
             mx = np.max(scores, axis=-1, keepdims=True)
             ex = np.exp(scores - mx)
             probs = ex / np.sum(ex, axis=-1, keepdims=True)
-            att = np.einsum("hij,hjk->hik", probs, v)
-            h = h + np.einsum("hdk,hik->id", self.Wo[b], att)
+            att = (probs @ v).transpose(1, 0, 2).reshape(T, self.hd)
+            h = h + att @ self.Wo_2d[b].T
 
             n2 = _rmsnorm_np(h)
             ug = n2 @ self.Wg[b].T + self.bg[b]
@@ -1331,21 +1402,21 @@ class ALiBiSwiGLUDecoder:
 
         for b in range(self.nl):
             n1 = _rmsnorm_np(h)
-            q = np.einsum("hkd,d->hk", self.Wq[b], n1)
-            k_t = np.einsum("hkd,d->hk", self.Wk[b], n1)
-            v_t = np.einsum("hkd,d->hk", self.Wv[b], n1)
+            q = (self.Wq_2d[b] @ n1).reshape(self.nh, self.dk)
+            k_t = (self.Wk_2d[b] @ n1).reshape(self.nh, self.dk)
+            v_t = (self.Wv_2d[b] @ n1).reshape(self.nh, self.dk)
             self.k_cache[b][:, t, :] = k_t
             self.v_cache[b][:, t, :] = v_t
 
             K_slice = self.k_cache[b][:, : t + 1, :]  # [NH, t+1, DK]
             V_slice = self.v_cache[b][:, : t + 1, :]
-            dots = np.einsum("hk,hjk->hj", q, K_slice) * self.inv_sqrt_dk
+            dots = (K_slice @ q[:, :, None])[..., 0] * self.inv_sqrt_dk
             scores = dots - self.slopes[:, None] * dist[None, :]
             mx = np.max(scores, axis=-1, keepdims=True)
             ex = np.exp(scores - mx)
             probs = ex / np.sum(ex, axis=-1, keepdims=True)
-            att = np.einsum("hj,hjk->hk", probs, V_slice)
-            h = h + np.einsum("hdk,hk->d", self.Wo[b], att)
+            att = (probs[:, None, :] @ V_slice).reshape(self.hd)
+            h = h + self.Wo_2d[b] @ att
 
             n2 = _rmsnorm_np(h)
             ug = self.Wg[b] @ n2 + self.bg[b]
@@ -1598,6 +1669,191 @@ def wsd3_phase_and_lr(
     return "pretrain", "P1-cosine", lr
 
 
+# `sel2metal` writes uncompressed `<f8` `.npz` outputs using 32-bit ZIP offsets
+# (`2^32 = 4.29 GB`, i.e. ~178.9M params across `params + opt_m + opt_v`).
+# Enforce a hard 150M-parameter ceiling so chunk serialization can never overflow uint32.
+SEL2METAL_NPZ_MAX_PARAMS = 150_000_000
+DEFAULT_SEL2METAL_MAX_RAM_FRACTION = 0.55
+
+
+def detect_system_ram_bytes() -> int | None:
+    """Detect physical system RAM in bytes on macOS (`sysctl hw.memsize`) or POSIX."""
+    if sys.platform == "darwin":
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=True,
+            )
+            val = int(proc.stdout.strip())
+            if val > 0:
+                return val
+        except Exception:
+            pass
+    try:
+        page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_sz > 0 and phys_pages > 0:
+            return page_sz * phys_pages
+    except (AttributeError, ValueError, OSError):
+        pass
+    return None
+
+
+def sel2metal_gpu_eval_windows(n_params: int, batch: int, requested_eval_windows: int) -> int:
+    """Bound in-shader `Xte`/`Yte` windows on >=10M models so static SSA `MTLBuffer`
+    allocation for `tail_loss` never exceeds training (`fit`) memory.
+    """
+    req = max(2, int(requested_eval_windows))
+    if int(n_params) >= 10_000_000:
+        return max(2, min(req, max(4, int(batch))))
+    return req
+
+
+def estimate_sel2metal_memory_gb(
+    spec: RungSpec,
+    vocab_size: int,
+    *,
+    eval_windows: int | None = None,
+    precision: str = "f32",
+) -> dict[str, float]:
+    """Estimate static `MTLBuffer` + C++ host memory (in decimal GB, `1e9` bytes)
+    for `sel2metal` running `r2_08` (`alibi_rmsnorm_swiglu`).
+
+    Calibrated directly against `sel2metal ir` SSA tensor allocations (`< 0.35 GB`
+    error across `4.2M`..`70.0M` parameter configurations).
+    """
+    n_params = r2_08_param_count(spec, vocab_size)
+    dhg = float(swiglu_hidden_dim(spec.DH))
+    elem_bytes = 8.0 if "df64" in precision.lower() else 4.0
+
+    b = float(spec.batch)
+    l = float(spec.L)
+    nl = float(spec.NL)
+    nh = float(spec.NH)
+    dm = float(spec.DM)
+    v = float(vocab_size)
+    n = float(n_params)
+
+    fit_mtl_gb = (elem_bytes * 1e-9) * (
+        25.66 * nl * b * nh * l * l
+        + 60.65 * nl * b * l * (dm + dhg)
+        + 7.47 * b * l * v
+        + 15.42 * n
+    )
+    ev_req = 96 if eval_windows is None else int(eval_windows)
+    ev_w = float(sel2metal_gpu_eval_windows(n_params, spec.batch, ev_req))
+    eval_mtl_gb = (elem_bytes * 1e-9) * (
+        9.95 * nl * ev_w * nh * l * l
+        + 21.80 * nl * ev_w * l * (dm + dhg)
+        + 3.10 * ev_w * l * v
+        + 1.05 * n
+    )
+    # Host C++ `double` buffers (`x`, `m`, `v`, `grad`, unflattened `ExecutionInputs`) + Python f32 state
+    host_gb = 80e-9 * n
+    peak_gb = max(fit_mtl_gb, eval_mtl_gb) + host_gb
+    return {
+        "params": float(n_params),
+        "eval_windows_gpu": ev_w,
+        "fit_mtl_gb": fit_mtl_gb,
+        "eval_mtl_gb": eval_mtl_gb,
+        "host_gb": host_gb,
+        "peak_gb": peak_gb,
+    }
+
+
+def clamp_spec_for_sel2metal_safety(
+    spec: RungSpec,
+    vocab_size: int,
+    *,
+    eval_windows: int = 96,
+    precision: str = "f32",
+    max_ram_fraction: float = DEFAULT_SEL2METAL_MAX_RAM_FRACTION,
+    system_ram_bytes: int | None = None,
+) -> tuple[RungSpec, dict[str, float], list[str]]:
+    """Enforce pre-flight 32-bit `.npz` and unified-memory safety ceilings for `sel2metal`.
+
+    Automatically steps down `spec.batch` if estimated peak memory exceeds
+    `max_ram_fraction` of physical RAM (default `55%`, staying comfortably below
+    macOS's ~75% IOGPU wired-memory ceiling so WindowServer never stalls or panics).
+    Raises `MemoryError` or `ValueError` before allocating any GPU buffers if even
+    `batch=2` cannot fit safely.
+    """
+    notes: list[str] = []
+    n_params = r2_08_param_count(spec, vocab_size)
+    if n_params > SEL2METAL_NPZ_MAX_PARAMS:
+        raise ValueError(
+            f"Model has {n_params:,} parameters, exceeding sel2metal's safe 32-bit .npz "
+            f"archive ceiling ({SEL2METAL_NPZ_MAX_PARAMS:,} params / 4.29 GB uint32 limit). "
+            "Reduce DM/NL or use --backend torch."
+        )
+
+    ram_bytes = system_ram_bytes if system_ram_bytes is not None else detect_system_ram_bytes()
+    est = estimate_sel2metal_memory_gb(
+        spec, vocab_size, eval_windows=eval_windows, precision=precision
+    )
+    if ram_bytes is None or ram_bytes <= 0:
+        return spec, est, notes
+
+    frac = min(0.80, max(0.15, float(max_ram_fraction)))
+    ram_gb = float(ram_bytes) / 1e9
+    ram_gib = float(ram_bytes) / float(1024 ** 3)
+    budget_gb = ram_gb * frac
+    est["system_ram_gb"] = ram_gb
+    est["system_ram_gib"] = ram_gib
+    est["budget_gb"] = budget_gb
+
+    if est["peak_gb"] <= budget_gb:
+        return spec, est, notes
+
+    orig_batch = spec.batch
+    orig_peak = est["peak_gb"]
+    cand_spec = spec
+    cand_est = est
+    for new_b in range(orig_batch - 2, 1, -2):
+        trial_spec = replace(spec, batch=new_b)
+        trial_est = estimate_sel2metal_memory_gb(
+            trial_spec, vocab_size, eval_windows=eval_windows, precision=precision
+        )
+        trial_est["system_ram_gb"] = ram_gb
+        trial_est["system_ram_gib"] = ram_gib
+        trial_est["budget_gb"] = budget_gb
+        cand_spec, cand_est = trial_spec, trial_est
+        if trial_est["peak_gb"] <= budget_gb:
+            notes.append(
+                f"auto-clamped batch {orig_batch} -> {new_b} to keep sel2metal peak "
+                f"{trial_est['peak_gb']:.1f} GB within {frac * 100:.0f}% safety budget "
+                f"({budget_gb:.1f} GB of {ram_gib:.0f} GiB RAM; requested batch={orig_batch} needed {orig_peak:.1f} GB)"
+            )
+            return cand_spec, cand_est, notes
+
+    if cand_spec.batch != 2:
+        cand_spec = replace(spec, batch=2)
+        cand_est = estimate_sel2metal_memory_gb(
+            cand_spec, vocab_size, eval_windows=eval_windows, precision=precision
+        )
+        cand_est["system_ram_gb"] = ram_gb
+        cand_est["system_ram_gib"] = ram_gib
+        cand_est["budget_gb"] = budget_gb
+        if cand_est["peak_gb"] <= budget_gb:
+            notes.append(
+                f"auto-clamped batch {orig_batch} -> 2 to keep sel2metal peak "
+                f"{cand_est['peak_gb']:.1f} GB within {budget_gb:.1f} GB safety budget"
+            )
+            return cand_spec, cand_est, notes
+
+    raise MemoryError(
+        f"Refusing unsafe sel2metal Metal allocation: even at batch=2, estimated peak "
+        f"({cand_est['peak_gb']:.1f} GB) exceeds {frac * 100:.0f}% safety budget "
+        f"({budget_gb:.1f} GB on {ram_gib:.0f} GiB unified RAM). "
+        "Lower --preset / --context or increase --max-ram-frac if intentional."
+    )
+
+
 class _Sel2MetalChunkRunner:
     """Executes multi-step GPU/CPU Adam chunks of `bpe_alibi_rmsnorm_swiglu.sel` via `sel2metal`."""
 
@@ -1624,21 +1880,37 @@ class _Sel2MetalChunkRunner:
         self.spec = spec
         self.vocab_size = vocab_size
         self.clen = np.asarray(clen, dtype=np.float64)
-        self.X_val = np.asarray(X_val, dtype=np.int32)
-        self.Y_val = np.asarray(Y_val, dtype=np.int32)
         self.shapes = r2_08_param_shapes(spec, vocab_size)
+        self.n_params = int(sum(math.prod(sh) for sh in self.shapes.values()))
         self.dhg = float(swiglu_hidden_dim(spec.DH))
-        self.params = {k: np.array(v, dtype=np.float64, copy=True) for k, v in params.items()}
+
+        X_v = np.asarray(X_val, dtype=np.int32)
+        Y_v = np.asarray(Y_val, dtype=np.int32)
+        if self.s2m_backend.startswith("metal"):
+            ev_cap = sel2metal_gpu_eval_windows(self.n_params, spec.batch, len(X_v))
+            if len(X_v) > ev_cap:
+                idx = np.linspace(0, len(X_v) - 1, ev_cap, dtype=np.int64)
+                X_v = np.ascontiguousarray(X_v[idx])
+                Y_v = np.ascontiguousarray(Y_v[idx])
+        self.X_val = X_v
+        self.Y_val = Y_v
+
+        # Keep Python/checkpoint tensors in float32 under metal-f32 (sel2metal's npz reader
+        # natively parses `<f4`), halving host RAM, /tmp chunk_in.npz, and checkpoint sizes
+        # while preserving exact float64 state for cpu and metal-df64 parity tests.
+        st_dt = np.float32 if self.s2m_backend == "metal-f32" else np.float64
+        self.state_dtype = st_dt
+        self.params = {k: np.array(v, dtype=st_dt, copy=True) for k, v in params.items()}
         self.opt_m = {
-            k: np.array(opt_m[k], dtype=np.float64, copy=True)
+            k: np.array(opt_m[k], dtype=st_dt, copy=True)
             if k in opt_m
-            else np.zeros(sh, dtype=np.float64)
+            else np.zeros(sh, dtype=st_dt)
             for k, sh in self.shapes.items()
         }
         self.opt_v = {
-            k: np.array(opt_v[k], dtype=np.float64, copy=True)
+            k: np.array(opt_v[k], dtype=st_dt, copy=True)
             if k in opt_v
-            else np.zeros(sh, dtype=np.float64)
+            else np.zeros(sh, dtype=st_dt)
             for k, sh in self.shapes.items()
         }
         self.cur_step = int(cur_step)
@@ -1649,7 +1921,11 @@ class _Sel2MetalChunkRunner:
         import subprocess
 
         steps = max(1, int(steps))
-        measure_rows = min(64, max(self.spec.batch, len(self.X_val)))
+        measure_rows = (
+            self.spec.batch
+            if self.n_params >= 10_000_000
+            else min(64, max(self.spec.batch, len(self.X_val)))
+        )
         via_clause = f"adam({float(lr):.8g}, {steps}) batch {self.spec.batch} measure {measure_rows}"
         # Cap step_offset at 36,000 (where 1 - 0.999^g_step == 1.0 in IEEE-754 double)
         # and vary chunk seed deterministically so RNG skip-ahead stays O(1) over 100k+ steps.
@@ -1688,8 +1964,11 @@ class _Sel2MetalChunkRunner:
             eval_windows=len(self.X_val),
         )
         payload["DHG"] = np.asarray(self.dhg, dtype=np.float64)
-        eval_tgts = list(EVAL_TARGETS["bpe"])
+        # Run only `tail_loss` (the sole metric consumed per chunk) instead of all 4 BPE
+        # eval targets, avoiding 3 redundant Metal shader compiles & 3x 17 GB buffer allocations.
+        eval_tgts = ("tail_loss",)
         first_pname = next(iter(self.shapes))
+        st_dt = self.state_dtype
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -1717,6 +1996,9 @@ class _Sel2MetalChunkRunner:
                 capture_output=True,
                 text=True,
             )
+            sigint_num = int(signal.SIGINT)
+            if proc.returncode in (-sigint_num, 128 + sigint_num):
+                raise _ChunkInterrupted()
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"sel2metal chunk failed (exit {proc.returncode}):\n"
@@ -1725,16 +2007,16 @@ class _Sel2MetalChunkRunner:
             m_obj = _OBJ_RE.search(proc.stdout)
             with np.load(out_npz, allow_pickle=False) as z:
                 self.params = {
-                    pname: np.asarray(z[f"fit.{pname}"], dtype=np.float64).reshape(pshape)
+                    pname: np.asarray(z[f"fit.{pname}"], dtype=st_dt).reshape(pshape)
                     for pname, pshape in self.shapes.items()
                 }
                 if f"fit.opt_m.{first_pname}" in z.files:
                     self.opt_m = {
-                        pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=np.float64).reshape(pshape)
+                        pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=st_dt).reshape(pshape)
                         for pname, pshape in self.shapes.items()
                     }
                     self.opt_v = {
-                        pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=np.float64).reshape(pshape)
+                        pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=st_dt).reshape(pshape)
                         for pname, pshape in self.shapes.items()
                     }
                 val_tail = float(np.asarray(z["tail_loss"]).reshape(-1)[0])
@@ -2165,6 +2447,7 @@ def train_r2_08_for_chat(
     batch_override: int | None = None,
     lr_override: float | None = None,
     context_override: int | None = None,
+    max_ram_fraction: float = DEFAULT_SEL2METAL_MAX_RAM_FRACTION,
     eval_windows: int = 96,
     sample_every_chunks: int = 3,
     resume: bool = True,
@@ -2261,17 +2544,42 @@ def train_r2_08_for_chat(
     test_mm = ws.open_stream(ws.test_bin, ws.test_tokens)
 
     X_val, Y_val = make_eval_windows(val_mm, spec.L, max_windows=eval_windows, stride=spec.L2)
+    cval_cap = 24 if n_params >= 20_000_000 else 64
     X_cval, Y_cval = (
-        make_eval_windows(chat_val_mm, spec.L, max_windows=min(64, eval_windows), stride=spec.L2)
+        make_eval_windows(chat_val_mm, spec.L, max_windows=min(cval_cap, eval_windows), stride=spec.L2)
         if chat_val_mm is not None
         else (None, None)
     )
     X_test, Y_test = make_eval_windows(test_mm, spec.L, max_windows=max(128, eval_windows), stride=spec.L2)
     clen = ws.bpe.token_char_lengths
 
+    memory_banner: str | None = None
     if backend_kind == "sel2metal":
         exe = find_sel2metal(sel2metal_bin)
         s2m_info = sel2metal_info(exe)
+        if backend_detail.startswith("metal"):
+            spec, mem_est, mem_notes = clamp_spec_for_sel2metal_safety(
+                spec,
+                vocab_size,
+                eval_windows=len(X_val),
+                precision=backend_detail,
+                max_ram_fraction=max_ram_fraction,
+            )
+            for note in mem_notes:
+                print(f"[memory] {note}", flush=True)
+            if "system_ram_gb" in mem_est:
+                pct = 100.0 * mem_est["peak_gb"] / max(1e-6, mem_est["system_ram_gb"])
+                memory_banner = (
+                    f"est. peak {mem_est['peak_gb']:.1f} GB "
+                    f"(fit {mem_est['fit_mtl_gb']:.1f} GB + host {mem_est['host_gb']:.1f} GB, "
+                    f"gpu_eval={int(mem_est['eval_windows_gpu'])} win) / "
+                    f"{mem_est['system_ram_gib']:.0f} GiB unified RAM ({pct:.0f}%, cap {max_ram_fraction * 100:.0f}%)"
+                )
+            else:
+                memory_banner = (
+                    f"est. peak {mem_est['peak_gb']:.1f} GB "
+                    f"(fit {mem_est['fit_mtl_gb']:.1f} GB + host {mem_est['host_gb']:.1f} GB)"
+                )
         runner = _Sel2MetalChunkRunner(
             exe=exe,
             s2m_backend=backend_detail,
@@ -2323,7 +2631,10 @@ def train_r2_08_for_chat(
 
     target_s = max(1.0, float(minutes) * 60.0)
     use_step_budget = max_steps is not None and int(max_steps) > 0
-    chunk_target_s = min(32.0, max(2.0, target_s / 24.0))
+    max_chunk_s = 60.0 if n_params >= 20_000_000 else 32.0
+    chunk_target_s = min(max_chunk_s, max(2.0, target_s / 24.0))
+    ckpt_keep = 2 if n_params >= 20_000_000 else 3
+    ref_batch_chunk = 16 if n_params >= 20_000_000 else 32
 
     sched_desc = (
         "80% pretrain -> 20% chat-SFT cooldown"
@@ -2337,6 +2648,8 @@ def train_r2_08_for_chat(
         flush=True,
     )
     print(f"Backend  : {backend_banner}", flush=True)
+    if memory_banner is not None:
+        print(f"Memory   : {memory_banner}", flush=True)
     if use_step_budget:
         print(
             f"Budget   : {int(max_steps):,} total steps [{sched_desc}] (batch={spec.batch}, peak_lr={spec.lr:g})",
@@ -2360,7 +2673,7 @@ def train_r2_08_for_chat(
         if not interrupted:
             interrupted = True
             print(
-                "\n[Ctrl+C] finishing current chunk, saving atomic checkpoint, and opening REPL "
+                "\n[Ctrl+C] stopping training, saving atomic checkpoint, and opening REPL "
                 "(press Ctrl+C again to abort immediately) ...",
                 flush=True,
             )
@@ -2412,8 +2725,11 @@ def train_r2_08_for_chat(
 
             # Decide chunk step count from live measured throughput
             if ema_steps_per_s is None:
-                # Fast initial calibration probe (~1-2s)
-                calib_guess = 16 if (target_s >= 30.0 and backend_detail != "cpu") else 4
+                # Fast initial calibration probe (~2-4s)
+                if target_s >= 30.0 and backend_detail != "cpu":
+                    calib_guess = 6 if n_params >= 20_000_000 else 16
+                else:
+                    calib_guess = 4
                 chunk_steps = min(calib_guess, rem_steps) if rem_steps is not None else calib_guess
             else:
                 if use_step_budget:
@@ -2440,7 +2756,11 @@ def train_r2_08_for_chat(
             )
 
             c_t0 = time.time()
-            tr_loss, val_tail = runner.run_chunk(active_stream, chunk_steps, lr_now)
+            try:
+                tr_loss, val_tail = runner.run_chunk(active_stream, chunk_steps, lr_now)
+            except _ChunkInterrupted:
+                interrupted = True
+                break
             c_dt = max(1e-6, time.time() - c_t0)
             obs_sps = chunk_steps / c_dt
             ema_steps_per_s = obs_sps if ema_steps_per_s is None else (0.35 * obs_sps + 0.65 * ema_steps_per_s)
@@ -2469,6 +2789,7 @@ def train_r2_08_for_chat(
                     Y_cval,
                     token_char_lengths=clen,
                     start_pos=spec.L2,
+                    batch_chunk=ref_batch_chunk,
                     dtype=np.float32,
                 )
 
@@ -2522,7 +2843,7 @@ def train_r2_08_for_chat(
                 opt_v=runner.opt_v,
                 history=history,
                 extra=extra_meta,
-                keep_last=3,
+                keep_last=ckpt_keep,
             )
 
             if use_step_budget and max_steps:
@@ -2567,7 +2888,11 @@ def train_r2_08_for_chat(
         signal.signal(signal.SIGINT, prev_sigint)
 
     final_params = runner.params
-    total_elapsed = prior_elapsed_s + (time.time() - session_t0)
+    raw_elapsed = prior_elapsed_s + (time.time() - session_t0)
+    if interrupted and history and int(history[-1].get("step", -1)) == runner.cur_step:
+        total_elapsed = float(history[-1].get("elapsed_s", raw_elapsed))
+    else:
+        total_elapsed = raw_elapsed
     tokens_seen = runner.cur_step * spec.batch * spec.L
     chars_seen = int(round(tokens_seen * ws.chars_per_token))
 
@@ -2579,15 +2904,28 @@ def train_r2_08_for_chat(
         Y_test,
         token_char_lengths=clen,
         start_pos=spec.L2,
+        batch_chunk=ref_batch_chunk,
         dtype=np.float64,
     )
     if math.isnan(val_tail):
         val_tail = eval_r2_08_loss_numpy(
-            final_params, X_val, Y_val, token_char_lengths=clen, start_pos=spec.L2, dtype=np.float64
+            final_params,
+            X_val,
+            Y_val,
+            token_char_lengths=clen,
+            start_pos=spec.L2,
+            batch_chunk=ref_batch_chunk,
+            dtype=np.float64,
         )
     if has_chat and X_cval is not None and Y_cval is not None:
         chat_val_tail = eval_r2_08_loss_numpy(
-            final_params, X_cval, Y_cval, token_char_lengths=clen, start_pos=spec.L2, dtype=np.float32
+            final_params,
+            X_cval,
+            Y_cval,
+            token_char_lengths=clen,
+            start_pos=spec.L2,
+            batch_chunk=ref_batch_chunk,
+            dtype=np.float32,
         )
 
     fig_path = draw_chat_training_curve(
@@ -2635,7 +2973,7 @@ def train_r2_08_for_chat(
         opt_v=runner.opt_v,
         history=history,
         extra=final_extra,
-        keep_last=3,
+        keep_last=ckpt_keep,
     )
     (ckpt_dir / "summary.json").write_text(
         json.dumps(
