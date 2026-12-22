@@ -108,6 +108,10 @@ STOP_STRINGS: tuple[str, ...] = (CHAT_END_TAG, "\nUser:", "\nYou:")
 _OBJ_RE = re.compile(r"objective:\s*([-+0-9.eE]+)")
 
 
+class _ChunkInterrupted(Exception):
+    """Raised when an in-flight child `sel2metal` chunk receives `SIGINT` (`Ctrl+C`)."""
+
+
 @dataclass(frozen=True)
 class ChatPreset:
     name: str
@@ -1992,6 +1996,9 @@ class _Sel2MetalChunkRunner:
                 capture_output=True,
                 text=True,
             )
+            sigint_num = int(signal.SIGINT)
+            if proc.returncode in (-sigint_num, 128 + sigint_num):
+                raise _ChunkInterrupted()
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"sel2metal chunk failed (exit {proc.returncode}):\n"
@@ -2666,7 +2673,7 @@ def train_r2_08_for_chat(
         if not interrupted:
             interrupted = True
             print(
-                "\n[Ctrl+C] finishing current chunk, saving atomic checkpoint, and opening REPL "
+                "\n[Ctrl+C] stopping training, saving atomic checkpoint, and opening REPL "
                 "(press Ctrl+C again to abort immediately) ...",
                 flush=True,
             )
@@ -2749,7 +2756,11 @@ def train_r2_08_for_chat(
             )
 
             c_t0 = time.time()
-            tr_loss, val_tail = runner.run_chunk(active_stream, chunk_steps, lr_now)
+            try:
+                tr_loss, val_tail = runner.run_chunk(active_stream, chunk_steps, lr_now)
+            except _ChunkInterrupted:
+                interrupted = True
+                break
             c_dt = max(1e-6, time.time() - c_t0)
             obs_sps = chunk_steps / c_dt
             ema_steps_per_s = obs_sps if ema_steps_per_s is None else (0.35 * obs_sps + 0.65 * ema_steps_per_s)
@@ -2877,7 +2888,11 @@ def train_r2_08_for_chat(
         signal.signal(signal.SIGINT, prev_sigint)
 
     final_params = runner.params
-    total_elapsed = prior_elapsed_s + (time.time() - session_t0)
+    raw_elapsed = prior_elapsed_s + (time.time() - session_t0)
+    if interrupted and history and int(history[-1].get("step", -1)) == runner.cur_step:
+        total_elapsed = float(history[-1].get("elapsed_s", raw_elapsed))
+    else:
+        total_elapsed = raw_elapsed
     tokens_seen = runner.cur_step * spec.batch * spec.L
     chars_seen = int(round(tokens_seen * ws.chars_per_token))
 

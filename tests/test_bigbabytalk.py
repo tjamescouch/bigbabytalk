@@ -1337,6 +1337,85 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         self.assertEqual(runner.state_dtype, np.float32)
         self.assertEqual(next(iter(runner.params.values())).dtype, np.float32)
 
+    def test_ctrl_c_child_sigint_saves_checkpoint_and_returns_cleanly(self) -> None:
+        import signal
+        import subprocess
+        from unittest import mock
+        from bigbabytalk.chat import (
+            CHAT_PRESETS,
+            _ChunkInterrupted,
+            _Sel2MetalChunkRunner,
+            init_r2_08_params,
+            load_chat_bundle,
+            train_r2_08_for_chat,
+        )
+
+        # 1. Both POSIX -SIGINT (-2) and shell 128+SIGINT (130) raise _ChunkInterrupted
+        tiny = CHAT_PRESETS["tiny"]
+        t_spec = tiny.to_rung_spec()
+        t_params = init_r2_08_params(t_spec, tiny.vocab_size, seed=0)
+        X4 = np.zeros((4, t_spec.L), dtype=np.int32)
+        Y4 = np.zeros((4, t_spec.L), dtype=np.int32)
+        runner = _Sel2MetalChunkRunner(
+            exe=Path("/bin/echo"),
+            s2m_backend="cpu",
+            sel_path=Path("/tmp/dummy.sel"),
+            spec=replace(t_spec, batch=4),
+            vocab_size=tiny.vocab_size,
+            clen=np.ones((tiny.vocab_size,), dtype=np.float64),
+            X_val=X4,
+            Y_val=Y4,
+            params=t_params,
+            opt_m={},
+            opt_v={},
+            cur_step=5,
+            seed=0,
+        )
+        stream = np.zeros((t_spec.L * 8,), dtype=np.uint16)
+        sigint_num = int(signal.SIGINT)
+        for rc in (-sigint_num, 128 + sigint_num):
+            fake_proc = subprocess.CompletedProcess(args=["sel2metal"], returncode=rc, stdout="", stderr="")
+            with mock.patch("subprocess.run", return_value=fake_proc):
+                with self.assertRaises(_ChunkInterrupted):
+                    runner.run_chunk(stream, steps=4, lr=1e-3)
+            # Committed step and weights remain intact when child chunk is interrupted
+            self.assertEqual(runner.cur_step, 5)
+
+        # 2. End-to-end train_r2_08_for_chat catches _ChunkInterrupted, evaluates last committed
+        #    checkpoint cleanly, and returns summary.interrupted == True ready for Baby REPL.
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            corpus_p = td_p / "stories.txt"
+            corpus_p.write_text(
+                "\n\n".join(
+                    f"Once upon a time, little turtle {i} paddled across the quiet blue pond in the morning sun."
+                    for i in range(60)
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(_Sel2MetalChunkRunner, "run_chunk", side_effect=_ChunkInterrupted()):
+                summary, _, _, _ = train_r2_08_for_chat(
+                    preset_name="tiny",
+                    max_steps=8,
+                    ckpt_dir=td_p / "ckpt_int",
+                    work_dir=td_p / "work_int",
+                    explicit_input=corpus_p,
+                    backend="cpu",
+                    vocab_override=288,
+                    context_override=24,
+                    batch_override=4,
+                    eval_windows=4,
+                    sample_every_chunks=0,
+                    resume=False,
+                    seed=3,
+                )
+            self.assertTrue(summary.interrupted)
+            self.assertEqual(summary.step, 0)
+            self.assertTrue(np.isfinite(summary.test_tail_nats_per_char))
+            loaded_p, _, meta = load_chat_bundle(td_p / "ckpt_int")
+            self.assertEqual(meta["step"], 0)
+            self.assertGreater(len(loaded_p), 0)
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal
