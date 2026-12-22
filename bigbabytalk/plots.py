@@ -235,7 +235,7 @@ def draw_prototyping_summary(
     ),
     invariants: list[str] | None = None,
 ) -> Path:
-    """Multi-panel summary figure for `docs/PROTOTYPING.md`:
+    """Multi-panel summary figure for `results/prototyping/README.md`:
       - Left: ranked held-out full-split strided tail loss across BPE `.sel` & `via` variants
         (top cluster shown without single-winner highlighting where n=3 error bars overlap).
       - Top-right: matched-schedule 3-seed BPE ablations anchored on WSD controls (separating

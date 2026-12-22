@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Audit verbatim training-corpus provenance on `r2_08` chat transcripts and
-render the 1-hour receipt figures:
-  - `figures/chat_r2_08_curve.png`             (TinyStories: 22.5 MB 45.2x vs. 400 MB 2.41x curves)
-  - `figures/chat_r2_08_provenance.png`        (TinyStories valid 45.2x REPL verbatim span & splice map)
-  - `figures/chat_r2_08_400mb_provenance.png`  (TinyStories train 400 MB 2.41x REPL verbatim span & splice map)
-  - `figures/chat_r2_08_oasst2_curve.png`      (Separate: 100% human OpenAssistant OASST2 4.20M-param 1-hr curve)
-  - `figures/chat_r2_08_oasst2_provenance.png` (Separate: 100% human OpenAssistant OASST2 REPL provenance map)
+render the empirical study figures under `results/`:
+  - `results/epochs/epochs.png`              (TinyStories: 22.5 MB 45.2x vs. 400 MB 2.41x curves)
+  - `results/epochs/valid_provenance.png`    (TinyStories valid 45.2x REPL verbatim span & splice map)
+  - `results/epochs/train400_provenance.png` (TinyStories train 400 MB 2.41x REPL verbatim span & splice map)
+  - `results/oasst2/oasst2.png`              (100% human OpenAssistant OASST2 4.20M-param 1-hr curve)
+  - `results/oasst2/oasst2_provenance.png`   (100% human OpenAssistant OASST2 REPL provenance map)
+  - `results/plays/plays.png`                (CC0 Standard Ebooks Drama 113 plays 4.20M-param 20-min curve)
+  - `results/plays/plays_provenance.png`     (CC0 Standard Ebooks Drama REPL verbatim span & splice map)
 
 Usage:
   python3 experiments/trace_provenance.py
   python3 experiments/trace_provenance.py --oasst2-only
+  python3 experiments/trace_provenance.py --plays-only
   python3 experiments/trace_provenance.py --markdown
   python3 experiments/trace_provenance.py --text "Once upon a time, ..."
 """
@@ -145,6 +148,29 @@ UNEDITED_REPL_TURNS_OASST2: tuple[tuple[str, str], ...] = (
     ),
 )
 
+# Unedited 3-turn interactive REPL session on CC0 Standard Ebooks Drama (113 prose plays, CC0-1.0)
+# (preset=large, 4,201,816 params, L=256, V=2048, 14.77 passes, step 9,358)
+# (weights sha256: df8d3ee1323d2588260c2c8630a91213d739d9db86ad06b0df4e5a940859f952)
+UNEDITED_REPL_TURNS_PLAYS: tuple[tuple[str, str], ...] = (
+    (
+        "How are you Baby?",
+        "Oh, my poor head! I wish I were dead!",
+    ),
+    (
+        "Oh?",
+        "The life of this house is like a stock. It's real to be known as the sun in a cage, and a peasant, "
+        "or a saint. There's no living creature in it, and no one knows what human beings are with them. "
+        "You are the best you take.",
+    ),
+    (
+        "My name is James",
+        "Stephen: you're making fun of me. You are the best I simply will not think of when your voices. "
+        "Take care: if one has nothing else to do, let him see what can be allowed. But it must be born for "
+        "country. Besides, they don't exist, why are they not? Because the latest centurions, or the stage "
+        "of death, have you any more wife than her own than the veil of another?",
+    ),
+)
+
 FALLBACK_CURVE_HISTORY: list[dict] = [
     {"elapsed_s": 8.0, "step": 16, "phase": "pretrain", "lr": 4.63e-4, "train_nats_per_char": 1.7774, "val_tail_nats_per_char": 1.7971, "chat_val_tail_nats_per_char": 1.9065},
     {"elapsed_s": 16.0, "step": 84, "phase": "pretrain", "lr": 9.31e-4, "train_nats_per_char": 1.1722, "val_tail_nats_per_char": 1.1617, "chat_val_tail_nats_per_char": 1.9065},
@@ -231,6 +257,49 @@ FALLBACK_CURVE_OASST2_HISTORY: list[dict] = [
     {"elapsed_s": 3063.0, "step": 24010, "phase": "chat_sft", "lr": 4.926e-04, "chars_seen": 599992751, "train_nats_per_char": 0.6107, "val_tail_nats_per_char": 1.1851, "chat_val_tail_nats_per_char": 1.1715},
     {"elapsed_s": 3225.1, "step": 25155, "phase": "chat_sft", "lr": 3.546e-04, "chars_seen": 628605484, "train_nats_per_char": 0.6071, "val_tail_nats_per_char": 1.2092, "chat_val_tail_nats_per_char": 1.1914},
     {"elapsed_s": 3595.3, "step": 27826, "phase": "chat_sft", "lr": 1.009e-04, "chars_seen": 695351866, "train_nats_per_char": 0.5748, "val_tail_nats_per_char": 1.2484, "chat_val_tail_nats_per_char": 1.2290},
+]
+
+FALLBACK_CURVE_PLAYS_HISTORY: list[dict] = [
+    {"elapsed_s": 11.6, "step": 16, "phase": "pretrain", "stage": "P1-warmup", "lr": 4.082032e-04, "chars_seen": 400060, "train_nats_per_char": 1.7397, "val_tail_nats_per_char": 1.8944, "chat_val_tail_nats_per_char": 1.9033},
+    {"elapsed_s": 18.9, "step": 60, "phase": "pretrain", "stage": "P1-warmup", "lr": 1.652293e-03, "chars_seen": 1500224, "train_nats_per_char": 1.3793, "val_tail_nats_per_char": 1.5494, "chat_val_tail_nats_per_char": 1.9033},
+    {"elapsed_s": 33.1, "step": 171, "phase": "pretrain", "stage": "P1-warmup", "lr": 1.919966e-03, "chars_seen": 4275637, "train_nats_per_char": 1.1176, "val_tail_nats_per_char": 1.3197, "chat_val_tail_nats_per_char": 1.3334},
+    {"elapsed_s": 54.6, "step": 331, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 8276233, "train_nats_per_char": 1.0546, "val_tail_nats_per_char": 1.2571, "chat_val_tail_nats_per_char": 1.3334},
+    {"elapsed_s": 78.4, "step": 524, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 13101953, "train_nats_per_char": 0.9827, "val_tail_nats_per_char": 1.2191, "chat_val_tail_nats_per_char": 1.3334},
+    {"elapsed_s": 105.0, "step": 741, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 18527761, "train_nats_per_char": 0.9552, "val_tail_nats_per_char": 1.1900, "chat_val_tail_nats_per_char": 1.2040},
+    {"elapsed_s": 135.3, "step": 973, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 24328626, "train_nats_per_char": 0.9182, "val_tail_nats_per_char": 1.1770, "chat_val_tail_nats_per_char": 1.2040},
+    {"elapsed_s": 164.1, "step": 1214, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 30354524, "train_nats_per_char": 0.8975, "val_tail_nats_per_char": 1.1715, "chat_val_tail_nats_per_char": 1.2040},
+    {"elapsed_s": 194.8, "step": 1465, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 36630459, "train_nats_per_char": 0.9183, "val_tail_nats_per_char": 1.1702, "chat_val_tail_nats_per_char": 1.1832},
+    {"elapsed_s": 228.0, "step": 1719, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 42981405, "train_nats_per_char": 0.8875, "val_tail_nats_per_char": 1.1647, "chat_val_tail_nats_per_char": 1.1832},
+    {"elapsed_s": 259.5, "step": 1975, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 49382359, "train_nats_per_char": 0.8557, "val_tail_nats_per_char": 1.1648, "chat_val_tail_nats_per_char": 1.1832},
+    {"elapsed_s": 291.2, "step": 2232, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 55808317, "train_nats_per_char": 0.8743, "val_tail_nats_per_char": 1.1719, "chat_val_tail_nats_per_char": 1.1899},
+    {"elapsed_s": 325.9, "step": 2490, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 62259278, "train_nats_per_char": 0.8572, "val_tail_nats_per_char": 1.1792, "chat_val_tail_nats_per_char": 1.1899},
+    {"elapsed_s": 357.9, "step": 2747, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 68685236, "train_nats_per_char": 0.8376, "val_tail_nats_per_char": 1.1771, "chat_val_tail_nats_per_char": 1.1899},
+    {"elapsed_s": 389.9, "step": 3004, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 75111193, "train_nats_per_char": 0.8072, "val_tail_nats_per_char": 1.1817, "chat_val_tail_nats_per_char": 1.2002},
+    {"elapsed_s": 423.7, "step": 3261, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 81537151, "train_nats_per_char": 0.7300, "val_tail_nats_per_char": 1.1789, "chat_val_tail_nats_per_char": 1.2002},
+    {"elapsed_s": 455.6, "step": 3517, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 87938105, "train_nats_per_char": 0.7861, "val_tail_nats_per_char": 1.1834, "chat_val_tail_nats_per_char": 1.2002},
+    {"elapsed_s": 487.4, "step": 3774, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 94364063, "train_nats_per_char": 0.7588, "val_tail_nats_per_char": 1.1903, "chat_val_tail_nats_per_char": 1.2090},
+    {"elapsed_s": 520.9, "step": 4031, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 100790020, "train_nats_per_char": 0.7839, "val_tail_nats_per_char": 1.1939, "chat_val_tail_nats_per_char": 1.2090},
+    {"elapsed_s": 552.8, "step": 4288, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 107215978, "train_nats_per_char": 0.7670, "val_tail_nats_per_char": 1.1918, "chat_val_tail_nats_per_char": 1.2090},
+    {"elapsed_s": 584.7, "step": 4545, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 113641936, "train_nats_per_char": 0.6915, "val_tail_nats_per_char": 1.2019, "chat_val_tail_nats_per_char": 1.2190},
+    {"elapsed_s": 618.3, "step": 4803, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 120092897, "train_nats_per_char": 0.7516, "val_tail_nats_per_char": 1.2126, "chat_val_tail_nats_per_char": 1.2190},
+    {"elapsed_s": 650.2, "step": 5060, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 126518855, "train_nats_per_char": 0.7803, "val_tail_nats_per_char": 1.2100, "chat_val_tail_nats_per_char": 1.2190},
+    {"elapsed_s": 682.2, "step": 5318, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 132969816, "train_nats_per_char": 0.7528, "val_tail_nats_per_char": 1.2109, "chat_val_tail_nats_per_char": 1.2311},
+    {"elapsed_s": 716.0, "step": 5576, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 139420777, "train_nats_per_char": 0.7857, "val_tail_nats_per_char": 1.2157, "chat_val_tail_nats_per_char": 1.2311},
+    {"elapsed_s": 747.9, "step": 5833, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 145846735, "train_nats_per_char": 0.7687, "val_tail_nats_per_char": 1.2195, "chat_val_tail_nats_per_char": 1.2311},
+    {"elapsed_s": 779.8, "step": 6090, "phase": "pretrain", "stage": "P1-peak", "lr": 2.500000e-03, "chars_seen": 152272692, "train_nats_per_char": 0.6691, "val_tail_nats_per_char": 1.2290, "chat_val_tail_nats_per_char": 1.2545},
+    {"elapsed_s": 813.4, "step": 6347, "phase": "pretrain", "stage": "P1-cool", "lr": 8.250000e-04, "chars_seen": 158698650, "train_nats_per_char": 0.6317, "val_tail_nats_per_char": 1.2224, "chat_val_tail_nats_per_char": 1.2545},
+    {"elapsed_s": 845.1, "step": 6604, "phase": "pretrain", "stage": "P1-cool", "lr": 8.250000e-04, "chars_seen": 165124608, "train_nats_per_char": 0.6511, "val_tail_nats_per_char": 1.2382, "chat_val_tail_nats_per_char": 1.2545},
+    {"elapsed_s": 877.0, "step": 6862, "phase": "pretrain", "stage": "P1-cool", "lr": 8.250000e-04, "chars_seen": 171575569, "train_nats_per_char": 0.6600, "val_tail_nats_per_char": 1.2552, "chat_val_tail_nats_per_char": 1.2778},
+    {"elapsed_s": 910.6, "step": 7120, "phase": "pretrain", "stage": "P1-cool", "lr": 8.250000e-04, "chars_seen": 178026530, "train_nats_per_char": 0.6462, "val_tail_nats_per_char": 1.2645, "chat_val_tail_nats_per_char": 1.2778},
+    {"elapsed_s": 942.5, "step": 7378, "phase": "pretrain", "stage": "P1-cool", "lr": 8.250000e-04, "chars_seen": 184477492, "train_nats_per_char": 0.6754, "val_tail_nats_per_char": 1.2734, "chat_val_tail_nats_per_char": 1.2778},
+    {"elapsed_s": 974.4, "step": 7636, "phase": "pretrain", "stage": "P1-cool", "lr": 8.250000e-04, "chars_seen": 190928453, "train_nats_per_char": 0.6412, "val_tail_nats_per_char": 1.2803, "chat_val_tail_nats_per_char": 1.3013},
+    {"elapsed_s": 1009.1, "step": 7894, "phase": "chat_sft", "stage": "P2-chat-sft", "lr": 5.306429e-04, "chars_seen": 197379415, "train_nats_per_char": 0.6662, "val_tail_nats_per_char": 1.2984, "chat_val_tail_nats_per_char": 1.3240},
+    {"elapsed_s": 1042.3, "step": 8149, "phase": "chat_sft", "stage": "P2-chat-sft", "lr": 4.699821e-04, "chars_seen": 203755365, "train_nats_per_char": 0.6961, "val_tail_nats_per_char": 1.3153, "chat_val_tail_nats_per_char": 1.3459},
+    {"elapsed_s": 1075.7, "step": 8405, "phase": "chat_sft", "stage": "P2-chat-sft", "lr": 3.836332e-04, "chars_seen": 210156319, "train_nats_per_char": 0.6884, "val_tail_nats_per_char": 1.3268, "chat_val_tail_nats_per_char": 1.3584},
+    {"elapsed_s": 1109.0, "step": 8661, "phase": "chat_sft", "stage": "P2-chat-sft", "lr": 2.863554e-04, "chars_seen": 216557273, "train_nats_per_char": 0.6946, "val_tail_nats_per_char": 1.3370, "chat_val_tail_nats_per_char": 1.3677},
+    {"elapsed_s": 1142.4, "step": 8918, "phase": "chat_sft", "stage": "P2-chat-sft", "lr": 1.964161e-04, "chars_seen": 222983230, "train_nats_per_char": 0.6954, "val_tail_nats_per_char": 1.3434, "chat_val_tail_nats_per_char": 1.3737},
+    {"elapsed_s": 1175.9, "step": 9175, "phase": "chat_sft", "stage": "P2-chat-sft", "lr": 1.302427e-04, "chars_seen": 229409188, "train_nats_per_char": 0.6732, "val_tail_nats_per_char": 1.3491, "chat_val_tail_nats_per_char": 1.3811},
+    {"elapsed_s": 1200.4, "step": 9358, "phase": "chat_sft", "stage": "P2-chat-sft", "lr": 1.024760e-04, "chars_seen": 233984870, "train_nats_per_char": 0.6749, "val_tail_nats_per_char": 1.3515, "chat_val_tail_nats_per_char": 1.3828},
 ]
 
 
@@ -491,6 +560,127 @@ def render_oasst2_curve(ckpt_oasst2_dir: Path, out_png: Path) -> Path:
     return out_png
 
 
+def render_plays_curve(ckpt_plays_dir: Path, out_png: Path) -> Path:
+    """Render a standalone 2-panel 20-minute training & overfitting figure for the
+    CC0 Standard Ebooks Drama `plays` `large` (`4,201,816` weights) M3 Ultra run.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    hist = _load_ckpt_history(ckpt_plays_dir, FALLBACK_CURVE_PLAYS_HISTORY)
+    mins = [float(h["elapsed_s"]) / 60.0 for h in hist]
+    tr = [float(h["train_nats_per_char"]) for h in hist]
+    va = [float(h["val_tail_nats_per_char"]) for h in hist]
+    cva = [
+        (float(h["elapsed_s"]) / 60.0, float(h["chat_val_tail_nats_per_char"]))
+        for h in hist
+        if h.get("chat_val_tail_nats_per_char") is not None
+    ]
+    lrs = [float(h["lr"]) * 1e3 for h in hist]
+
+    best_rec = min(hist, key=lambda h: float(h["val_tail_nats_per_char"]))
+    best_min = float(best_rec["elapsed_s"]) / 60.0
+    best_val = float(best_rec["val_tail_nats_per_char"])
+
+    fig, (ax1, ax2) = plt.subplots(
+        2,
+        1,
+        figsize=(10.2, 6.25),
+        dpi=180,
+        gridspec_kw={"height_ratios": [2.8, 1.0]},
+        sharex=True,
+    )
+    fig.patch.set_facecolor("white")
+
+    ax1.axvspan(13.0, 16.25, color="#f1f5f9", alpha=0.88, label="P1 cooldown (0.33x LR)")
+    ax1.axvspan(16.25, 20.3, color="#fef3c7", alpha=0.48, label="P2 multi-turn drama Chat-SFT cooldown")
+    ax2.axvspan(13.0, 16.25, color="#f1f5f9", alpha=0.88)
+    ax2.axvspan(16.25, 20.3, color="#fef3c7", alpha=0.48)
+
+    ax1.axvline(best_min, color="#0f766e", lw=1.2, ls=":", alpha=0.82)
+    ax2.axvline(best_min, color="#0f766e", lw=1.2, ls=":", alpha=0.82)
+
+    ax1.plot(mins, tr, color="#64748b", lw=1.45, alpha=0.82, label="Train batch loss (0.6749 @ 20m)")
+    ax1.plot(mins, va, color="#0f766e", lw=2.3, label="Disjoint-play val (min 1.1647 @ 03:48 -> 1.3515 @ 20m)")
+    if cva:
+        ax1.plot(
+            [p[0] for p in cva],
+            [p[1] for p in cva],
+            color="#c2410c",
+            lw=1.95,
+            ls="--",
+            label="User:/Baby: drama chat_val (min 1.1832 @ 03:48 -> 1.3828 @ 20m)",
+        )
+    ax1.scatter([best_min], [best_val], color="#0f766e", s=38, zorder=6)
+
+    ax1.set_ylim(0.58, 1.96)
+    ax1.set_xlim(0.0, 20.25)
+    ax1.set_ylabel("Cross-entropy (nats / char)", fontsize=9.8)
+    ax1.set_title(
+        "20-min M3 Ultra metal-f32 on CC0 Standard Ebooks Drama: r2_08 large (4,201,816 weights, L=256, V=2048)",
+        fontsize=10.1,
+        fontweight="bold",
+        loc="left",
+        pad=15,
+    )
+    ax1.text(
+        0.0,
+        1.016,
+        "101 train / 6 val / 6 test CC0 prose plays (15.81M train chars)  |  9,358 steps (234.0M chars = 14.77x passes)  |  "
+        "Untouched float64 test @ 20:02: 1.2701 nats/c (1.832 bpc)",
+        transform=ax1.transAxes,
+        fontsize=7.55,
+        color="#475569",
+    )
+
+    ax1.annotate(
+        "Generalization min @ 03:48 (step 1,719, 2.71x passes):\n"
+        "val = 1.1647 nats/c (1.680 bpc) | chat_val = 1.1832",
+        xy=(best_min, best_val),
+        xytext=(1.15, 1.38),
+        fontsize=7.85,
+        color="#115e59",
+        fontweight="bold",
+        bbox={"boxstyle": "round,pad=0.30", "fc": "#f0fdfa", "ec": "#5eead4", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#0f766e", "lw": 1.05},
+    )
+    ax1.annotate(
+        "Multi-epoch drift (2.71x -> 14.77x passes, 3.76 chars/weight):\n"
+        "train drops 0.89 -> 0.67 while disjoint-play val climbs 1.16 -> 1.35\n"
+        "(still 0% >= 48c verbatim & 100% novel 32-grams in REPL)",
+        xy=(19.95, va[-1]),
+        xytext=(8.6, 0.94),
+        fontsize=7.8,
+        color="#991b1b",
+        bbox={"boxstyle": "round,pad=0.32", "fc": "#fef2f2", "ec": "#fca5a5", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#dc2626", "lw": 1.05},
+    )
+
+    ax1.grid(True, alpha=0.24)
+    ax1.legend(loc="upper right", fontsize=7.75, framealpha=0.96)
+
+    ax2.plot(mins, lrs, color="#1d4ed8", lw=1.9)
+    for px, plbl, align in (
+        (3.80, "2.7x", "center"),
+        (8.12, "6.0x", "center"),
+        (13.00, "9.6x", "center"),
+        (16.25, "12.1x", "center"),
+        (20.00, "14.8x", "right"),
+    ):
+        ax2.text(px, 2.58, plbl, fontsize=7.3, color="#475569", ha=align)
+    ax2.set_ylabel("LR (x 1e-3)", fontsize=9.3)
+    ax2.set_xlabel("Wall-clock training time on Apple M3 Ultra (minutes; labels show passes over 15.81M chars)", fontsize=9.4)
+    ax2.set_ylim(0.0, 2.95)
+    ax2.grid(True, alpha=0.24)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_png)
+    plt.close(fig)
+    return out_png
+
+
 def _wrap_turn_lines(text: str, width: int = 92) -> list[tuple[int, int]]:
     """Word-wrap `text` into `(start_idx, end_idx)` character slices of length <= `width`."""
     n = len(text)
@@ -732,6 +922,7 @@ def render_provenance_figure(
 FALLBACK_PROVENANCE_JSON = REPO_ROOT / "experiments" / "chat_r2_08_provenance.json"
 FALLBACK_PROVENANCE_400MB_JSON = REPO_ROOT / "experiments" / "chat_r2_08_400mb_provenance.json"
 FALLBACK_PROVENANCE_OASST2_JSON = REPO_ROOT / "experiments" / "chat_r2_08_oasst2_provenance.json"
+FALLBACK_PROVENANCE_PLAYS_JSON = REPO_ROOT / "experiments" / "chat_r2_08_plays_provenance.json"
 
 
 def _deserialize_reports(json_path: Path) -> list[tuple[str, str, ProvenanceReport]]:
@@ -832,6 +1023,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Prepared OpenAssistant OASST2 shard directory",
     )
     ap.add_argument(
+        "--shards-plays",
+        default=str(REPO_ROOT / "artifacts" / "chat_r2_08" / "shards_standard_ebooks_v2048"),
+        help="Prepared CC0 Standard Ebooks Drama shard directory",
+    )
+    ap.add_argument(
         "--ckpt",
         default=str(REPO_ROOT / "checkpoints" / "chat_r2_08"),
         help="Valid-split checkpoint directory",
@@ -846,34 +1042,50 @@ def main(argv: list[str] | None = None) -> int:
         default=str(REPO_ROOT / "checkpoints" / "chat_r2_08_oasst2"),
         help="OpenAssistant OASST2 checkpoint directory",
     )
+    ap.add_argument(
+        "--ckpt-plays",
+        default=str(REPO_ROOT / "checkpoints" / "chat_r2_08_standard_ebooks"),
+        help="CC0 Standard Ebooks Drama checkpoint directory",
+    )
     ap.add_argument("--oasst2-only", action="store_true", help="Render only the separate OASST2 figures")
+    ap.add_argument("--plays-only", action="store_true", help="Render only the CC0 Standard Ebooks Drama figures")
     ap.add_argument("--recompute", action="store_true", help="Re-scan raw shards even when cached JSON exists")
     ap.add_argument("--text", default=None, help="Optional custom generated string to trace against --shards")
     ap.add_argument("--markdown", action="store_true", help="Print GitHub-safe inline Markdown splice markup")
     ap.add_argument(
         "--curve-out",
-        default=str(REPO_ROOT / "figures" / "chat_r2_08_curve.png"),
+        default=str(REPO_ROOT / "results" / "epochs" / "epochs.png"),
         help="Output PNG for 1-hour TinyStories training curve comparison",
     )
     ap.add_argument(
         "--prov-out",
-        default=str(REPO_ROOT / "figures" / "chat_r2_08_provenance.png"),
+        default=str(REPO_ROOT / "results" / "epochs" / "valid_provenance.png"),
         help="Output PNG for 22.5 MB valid-split verbatim provenance ribbon",
     )
     ap.add_argument(
         "--prov-400mb-out",
-        default=str(REPO_ROOT / "figures" / "chat_r2_08_400mb_provenance.png"),
+        default=str(REPO_ROOT / "results" / "epochs" / "train400_provenance.png"),
         help="Output PNG for 400 MB train-split verbatim provenance ribbon",
     )
     ap.add_argument(
         "--oasst2-curve-out",
-        default=str(REPO_ROOT / "figures" / "chat_r2_08_oasst2_curve.png"),
+        default=str(REPO_ROOT / "results" / "oasst2" / "oasst2.png"),
         help="Separate output PNG for 1-hour OASST2 human-dialogue curve",
     )
     ap.add_argument(
         "--prov-oasst2-out",
-        default=str(REPO_ROOT / "figures" / "chat_r2_08_oasst2_provenance.png"),
+        default=str(REPO_ROOT / "results" / "oasst2" / "oasst2_provenance.png"),
         help="Separate output PNG for OASST2 human-dialogue verbatim provenance ribbon",
+    )
+    ap.add_argument(
+        "--plays-curve-out",
+        default=str(REPO_ROOT / "results" / "plays" / "plays.png"),
+        help="Separate output PNG for 20-minute CC0 Standard Ebooks Drama curve",
+    )
+    ap.add_argument(
+        "--prov-plays-out",
+        default=str(REPO_ROOT / "results" / "plays" / "plays_provenance.png"),
+        help="Separate output PNG for CC0 Standard Ebooks Drama verbatim provenance ribbon",
     )
     args = ap.parse_args(argv)
 
@@ -889,7 +1101,7 @@ def main(argv: list[str] | None = None) -> int:
             print(format_provenance_terminal(rep))
         return 0
 
-    if not args.oasst2_only:
+    if not (args.oasst2_only or args.plays_only):
         session_valid = compute_or_load_session_reports(
             shards_dir,
             UNEDITED_REPL_TURNS,
@@ -931,32 +1143,61 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Wrote valid provenance fig  -> {p_png}")
         print(f"Wrote 400MB provenance fig  -> {p4_png}")
 
-    session_oasst2 = compute_or_load_session_reports(
-        Path(args.shards_oasst2),
-        UNEDITED_REPL_TURNS_OASST2,
-        FALLBACK_PROVENANCE_OASST2_JSON,
-        prefer_cached=not args.recompute,
-    )
-    print("=== OpenAssistant OASST2 (100% human, 4.20M params, 45.24 passes) ===")
-    for idx, (u_msg, _, rep) in enumerate(session_oasst2, 1):
-        print(f"--- Turn {idx}: You > {u_msg} ---")
-        print(format_provenance_markdown(rep) if args.markdown else format_provenance_terminal(rep))
-        print()
+    if not args.plays_only:
+        session_oasst2 = compute_or_load_session_reports(
+            Path(args.shards_oasst2),
+            UNEDITED_REPL_TURNS_OASST2,
+            FALLBACK_PROVENANCE_OASST2_JSON,
+            prefer_cached=not args.recompute,
+        )
+        print("=== OpenAssistant OASST2 (100% human, 4.20M params, 45.24 passes) ===")
+        for idx, (u_msg, _, rep) in enumerate(session_oasst2, 1):
+            print(f"--- Turn {idx}: You > {u_msg} ---")
+            print(format_provenance_markdown(rep) if args.markdown else format_provenance_terminal(rep))
+            print()
 
-    co_png = render_oasst2_curve(Path(args.ckpt_oasst2), Path(args.oasst2_curve_out))
-    po_png = render_provenance_figure(
-        session_oasst2,
-        Path(args.prov_oasst2_out),
-        title="OpenAssistant OASST2 (100% human dialogue, 4.20M weights, 45.2x passes) — verbatim spans & splice seams",
-        subtitle=(
-            "Shaded against all 15,373,734 human training chars (4,768 English trees, Apache-2.0). Despite 45.2 passes (val 1.0049 -> 1.2484),\n"
-            "0% of reply chars hit >= 48c verbatim runs (max = 38c) and 97.0%-100% of 32-grams are novel; high-entropy Q&A splices every 4-15 chars."
-        ),
-        amber_legend="32-47 chars (boilerplate phrase; max = 38c)",
-        red_legend=">= 48 chars (0% across all 5 turns)",
-    )
-    print(f"Wrote OASST2 curve figure   -> {co_png}")
-    print(f"Wrote OASST2 provenance fig -> {po_png}")
+        co_png = render_oasst2_curve(Path(args.ckpt_oasst2), Path(args.oasst2_curve_out))
+        po_png = render_provenance_figure(
+            session_oasst2,
+            Path(args.prov_oasst2_out),
+            title="OpenAssistant OASST2 (100% human dialogue, 4.20M weights, 45.2x passes) — verbatim spans & splice seams",
+            subtitle=(
+                "Shaded against all 15,373,734 human training chars (4,768 English trees, Apache-2.0). Despite 45.2 passes (val 1.0049 -> 1.2484),\n"
+                "0% of reply chars hit >= 48c verbatim runs (max = 38c) and 97.0%-100% of 32-grams are novel; high-entropy Q&A splices every 4-15 chars."
+            ),
+            amber_legend="32-47 chars (boilerplate phrase; max = 38c)",
+            red_legend=">= 48 chars (0% across all 5 turns)",
+        )
+        print(f"Wrote OASST2 curve figure   -> {co_png}")
+        print(f"Wrote OASST2 provenance fig -> {po_png}")
+
+    if not args.oasst2_only:
+        session_plays = compute_or_load_session_reports(
+            Path(args.shards_plays),
+            UNEDITED_REPL_TURNS_PLAYS,
+            FALLBACK_PROVENANCE_PLAYS_JSON,
+            prefer_cached=not args.recompute,
+        )
+        print("=== CC0 Standard Ebooks Drama (113 prose plays, 4.20M params, 14.77 passes) ===")
+        for idx, (u_msg, _, rep) in enumerate(session_plays, 1):
+            print(f"--- Turn {idx}: You > {u_msg} ---")
+            print(format_provenance_markdown(rep) if args.markdown else format_provenance_terminal(rep))
+            print()
+
+        cp_png = render_plays_curve(Path(args.ckpt_plays), Path(args.plays_curve_out))
+        pp_png = render_provenance_figure(
+            session_plays,
+            Path(args.prov_plays_out),
+            title="CC0 Standard Ebooks Drama (113 prose plays, 4.20M weights, 14.8x passes) — verbatim spans & splice seams",
+            subtitle=(
+                "Shaded against all 15,806,540 human dialogue chars (101 training plays, CC0-1.0). Even 'Oh, my poor head! I wish I were dead!' is a\n"
+                "novel 2-factor splice (19c | 18c); 0% of chars hit >= 32c verbatim runs (max = 25c) and 100.0% of 32-grams are novel across all 3 turns."
+            ),
+            amber_legend="32-47 chars (0% across all 3 turns; max = 25c)",
+            red_legend=">= 48 chars (0% across all 3 turns)",
+        )
+        print(f"Wrote Plays curve figure    -> {cp_png}")
+        print(f"Wrote Plays provenance fig  -> {pp_png}")
     return 0
 
 

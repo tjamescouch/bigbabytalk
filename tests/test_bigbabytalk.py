@@ -498,16 +498,63 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
     def test_readme_math_blocks_avoid_github_html_tag_angle_brackets(self):
         import re
 
-        for md_rel in ("README.md", "models/README.md"):
-            txt = (PKG_ROOT / md_rel).read_text(encoding="utf-8")
+        md_paths = [
+            PKG_ROOT / "README.md",
+            PKG_ROOT / "models" / "README.md",
+        ] + sorted((PKG_ROOT / "results").glob("*/README.md"))
+        for md_path in md_paths:
+            txt = md_path.read_text(encoding="utf-8")
             blocks = re.findall(r"```math\n(.*?)```", txt, flags=re.DOTALL)
-            self.assertGreater(len(blocks), 0, md_rel)
+            self.assertGreater(len(blocks), 0, str(md_path))
             for blk in blocks:
                 # GitHub's HTML sanitizer treats `<letter` (e.g. `t_{<m}`) as an HTML tag
                 # inside TeX math, breaking closing braces in MathJax.
                 self.assertIsNone(
                     re.search(r"<[A-Za-z]", blk),
-                    f"Unsafe '<letter' inside ```math block in {md_rel}:\n{blk}",
+                    f"Unsafe '<letter' inside ```math block in {md_path}:\n{blk}",
+                )
+
+    def test_results_gallery_structure_and_local_links(self):
+        import re
+
+        expected_studies = (
+            "tokenizer",
+            "ladder",
+            "prototyping",
+            "epochs",
+            "plays",
+            "oasst2",
+            "grpo",
+            "silicon",
+        )
+        results_root = PKG_ROOT / "results"
+        self.assertTrue((results_root / "README.md").is_file())
+        for study in expected_studies:
+            self.assertTrue((results_root / study / "README.md").is_file(), study)
+            self.assertTrue((results_root / study / f"{study}.png").is_file(), study)
+
+        md_files = [
+            PKG_ROOT / "README.md",
+            PKG_ROOT / "models" / "README.md",
+            PKG_ROOT / "experiments" / "README.md",
+            results_root / "README.md",
+        ] + [results_root / s / "README.md" for s in expected_studies]
+
+        for md_file in md_files:
+            txt = md_file.read_text(encoding="utf-8")
+            # Strip fenced code blocks before checking Markdown / HTML relative links
+            stripped = re.sub(r"```.*?```", "", txt, flags=re.DOTALL)
+            targets = re.findall(r'(?:src|href)="([^"]+)"', stripped) + re.findall(
+                r"\]\(([^)]+)\)", stripped
+            )
+            for raw_t in targets:
+                t = raw_t.split("#", 1)[0].strip()
+                if not t or t.startswith(("http://", "https://", "mailto:")):
+                    continue
+                resolved = (md_file.parent / t).resolve()
+                self.assertTrue(
+                    resolved.exists(),
+                    f"Broken relative link {raw_t!r} in {md_file} -> {resolved}",
                 )
 
     def test_sweep_sel2metal_variants_and_via_clauses(self):
@@ -823,9 +870,9 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         import json
         from experiments import plot_prototyping
 
-        proto_doc = (PKG_ROOT / "docs" / "PROTOTYPING.md").read_text(encoding="utf-8")
+        proto_doc = (PKG_ROOT / "results" / "prototyping" / "README.md").read_text(encoding="utf-8")
         self.assertIn("Preliminary: Algorithmic Prototyping in Selection Calculus", proto_doc)
-        self.assertTrue((PKG_ROOT / "figures" / "sel_prototyping_preliminary.png").exists())
+        self.assertTrue((PKG_ROOT / "results" / "prototyping" / "prototyping.png").exists())
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)

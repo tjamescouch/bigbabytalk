@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render the Selection Calculus algorithmic-prototyping summary figure
-(`figures/sel_prototyping_preliminary.png`) from `artifacts/sweeps/` JSON receipts
+(`results/prototyping/prototyping.png`) from `artifacts/sweeps/` JSON receipts
 (with verified multi-seed BPE and `models/char.sel` transfer fallbacks embedded so
 the figure is reproducible even in a clean checkout).
 
@@ -284,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "-o",
         "--out",
-        default=str(REPO_ROOT / "figures" / "sel_prototyping_preliminary.png"),
+        default=str(REPO_ROOT / "results" / "prototyping" / "prototyping.png"),
         help="Output PNG path",
     )
     args = ap.parse_args(argv)
