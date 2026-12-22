@@ -102,6 +102,44 @@ INSTRUCT_LICENSE_SPECS: dict[str, dict] = {
             "OASST2 (Apache-2.0) & Dolly-15k (CC-BY-SA-3.0) human Q&A/inference SFT"
         ),
     },
+    "standard_ebooks": {
+        "tier": "standard_ebooks",
+        "license": "CC0-1.0",
+        "share_alike": False,
+        "human_authored": True,
+        "llm_distilled": False,
+        "attribution": (
+            "Standard Ebooks Drama Collection — US Public Domain plays with transcriptions "
+            "and markup dedicated to the worldwide public domain under CC0 1.0 Universal."
+        ),
+        "urls": [
+            "https://standardebooks.org/subjects/drama",
+            "https://github.com/standardebooks",
+        ],
+        "summary": (
+            "Standard Ebooks CC0 1.0 public-domain prose play dialogues "
+            "(stage directions & z3998:verse stanzas stripped)"
+        ),
+    },
+    "standard_ebooks_all": {
+        "tier": "standard_ebooks_all",
+        "license": "CC0-1.0",
+        "share_alike": False,
+        "human_authored": True,
+        "llm_distilled": False,
+        "attribution": (
+            "Standard Ebooks Drama Collection — US Public Domain plays with transcriptions "
+            "and markup dedicated to the worldwide public domain under CC0 1.0 Universal."
+        ),
+        "urls": [
+            "https://standardebooks.org/subjects/drama",
+            "https://github.com/standardebooks",
+        ],
+        "summary": (
+            "Standard Ebooks CC0 1.0 public-domain play dialogues "
+            "(both prose & z3998:verse dramatic speeches, stage directions stripped)"
+        ),
+    },
 }
 
 CHAT_END_TAG = "<|end|>"
@@ -128,15 +166,31 @@ _FOOTER_HEADING_RE = re.compile(
 
 def is_instruct_corpus_tier(tier: str) -> bool:
     key = (tier or "").strip().lower()
-    return key in ("oasst2", "simplewiki", "instruct")
+    return key in (
+        "oasst2",
+        "simplewiki",
+        "instruct",
+        "standard_ebooks",
+        "plays",
+        "drama",
+        "standard_ebooks_all",
+        "plays_all",
+    )
 
 
 def canonical_instruct_tier(tier: str) -> str:
     key = (tier or "").strip().lower()
     if key == "instruct":
         return "simplewiki"
+    if key in ("plays", "drama"):
+        return "standard_ebooks"
+    if key == "plays_all":
+        return "standard_ebooks_all"
     if key not in INSTRUCT_LICENSE_SPECS:
-        raise ValueError(f"Unknown instruct corpus tier {tier!r}; expected 'oasst2' or 'simplewiki'")
+        raise ValueError(
+            f"Unknown instruct corpus tier {tier!r}; expected 'oasst2', 'simplewiki', "
+            f"'standard_ebooks' ('plays'), or 'standard_ebooks_all' ('plays_all')"
+        )
     return key
 
 
@@ -517,6 +571,12 @@ def ensure_instruct_raw_files(
         else Path(os.environ.get("SEL_DATA_DIR", str(Path.home() / ".cache" / "sel"))).expanduser()
     )
     print_license_banner(key)
+    if key in ("standard_ebooks", "standard_ebooks_all"):
+        from .standard_ebooks import ensure_standard_ebooks_drama_jsonl
+
+        se_path = ensure_standard_ebooks_drama_jsonl(cache_root=root)
+        return {"standard_ebooks": se_path}
+
     oasst_p = _download_file(OASST2_URL, root / OASST2_FILENAME)
     if key == "oasst2":
         return {"oasst2": oasst_p}
