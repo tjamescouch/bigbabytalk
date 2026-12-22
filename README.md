@@ -121,43 +121,55 @@ What those 55 deterministic Apple M3 Ultra `metal-f32` runs do and do not show
 - **Schedule vs. architecture on `tiny` BPE (`V = 512`, `325` windows, `seeds = 0..2`):** Almost all of the drop from Round 1's `1.2811` cosine (`lr = 3e-3`) baseline comes from schedule tuning to 3-stage `>>` WSD (`1.0881 ± 0.0117`, `-0.193 nats/char`). Matched-schedule architecture edits add another `-0.017` to `-0.022 nats/char` (`1.0658 ± 0.0091` for `r2_08`, within `n = 3` seed spread and `~0.007` peak-LR sensitivity).
 - **Transfer to raw characters (`models/char.sel`, `V = 65`, `797` windows, `seeds = 0..2`):** Under matched WSD-3 (`1.3166 ± 0.0138`), `ALiBi + ReLU^2` (`1.2667 ± 0.0016`) and `ALiBi + RMSNorm + SwiGLU` (`1.2516 ± 0.0050`) lower held-out loss by `0.050` and `0.065 nats/char` while using `3,796–4,096` fewer parameters.
 
-## Receipt 3: One hour on an M3 Ultra, then a conversation
+## Receipt 3: One hour on an M3 Ultra (`45.2x` vs. `2.41x` passes), then a conversation
 
 `experiments/train_and_chat.py` scales `r2_08` (`ALiBi + RMSNorm + SwiGLU`) up
 to `2,167,552` weights ($N_L = 4, d_m = 192, d_{hg} = 512, L = 192, V = 1{,}024$,
-$3.16$ chars/token) on `TinyStoriesV2-GPT4-valid.txt` (`26,900` train / `400`
-val / `400` untouched test stories after dropping `babytalk` overlaps) for one
-wall-clock hour on Apple M3 Ultra `metal-f32`:
+$\approx 3.15$ chars/token) for one wall-clock hour on Apple M3 Ultra
+`metal-f32` (`48` min raw TinyStories pretraining with a `0.33x` WSD step-down
+at `38:24`, followed by `12` min synthetic Story-Chat SFT cooldown). Running the
+exact same model and 60-minute budget on `22.5 MB` (`valid`, `45.2` passes) vs.
+a `400 MB` slice of `train` (`487,320` stories, `2.41` passes) isolates the
+effect of multi-epoch repetition:
 
-- **`00:00–48:00` (Phase 1, raw TinyStories):** WSD warmup + `3e-3` plateau (`00:00–38:24`), followed by a `0.33x` LR cooldown (`38:24–48:00`) where held-out story loss reaches **`0.4793 nats/char` (`0.691 bpc`)**. Because the model has seen zero `User:` / `Baby:` turns up to minute 48, `chat_val` sits at `0.8095` and zero-shot chat prompts complete as mid-story dialogue (*`"I'm a generous castorn. I'm here to help you heal something."`*).
-- **`48:00–60:00` (Phase 2, synthetic Story-Chat SFT cooldown):** Switching to training stories wrapped as `User:` / `Baby:` turns drops `chat_val` from **`0.8095` to `0.4784 nats/char`**, while raw story loss shifts to `0.5549` (**`0.5538 nats/char` / `0.7990 bpc`** on the untouched 400-story test split in `float64` NumPy; weights SHA-256 `d01487275333...` at step `50,049`).
+| 1-hour M3 Ultra run (`2,167,552` weights) | Train stories | Train chars | Steps (`60` min) | Passes | Pre-SFT story `val` min ($\mathrm{nats/c}$) | Post-SFT `chat_val` ($\mathrm{nats/c}$) | Post-SFT untouched `test` ($\mathrm{nats/c}$ / $\mathrm{bpc}$) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--corpus valid` (`22.5 MB`, `d0148727...`) | `26,900` | `21.5M` | `50,049` | `45.2x` | `0.4793` (`0.691 bpc`) | `0.4784` | `0.5538` / `0.7990` |
+| **`--corpus train --max-mb 400` (`7d91cba0...`)** | **`487,320`** | **`392.6M`** | **`48,899`** | **`2.41x`** | **`0.4235` (`0.611 bpc`)** | **`0.3494`** | **`0.5153` / `0.7435`** |
 
-![1-hour M3 Ultra training curve for r2_08](figures/chat_r2_08_curve.png)
+![1-hour M3 Ultra training curves: 22.5 MB (45.2x) vs 400 MB (2.41x)](figures/chat_r2_08_curve.png)
 
-At `60:00`, the script drops into a KV-cached terminal REPL. Below is the
-**unedited first 6-turn session**, with every character shaded by the longest
-verbatim training-set substring covering it (`21,485,036` training characters,
-seen `45.2` times over the hour) and every vertical tick marking a greedy LZ77
-splice boundary where zero training stories continue:
+Up to minute `14`, both curves track each other; once the `22.5 MB` run passes
+~`14` epochs, it flattens near `0.493` (`0.4793` after cooldown), whereas the
+`400 MB` stream keeps descending to **`0.4235 nats/char`** (`-0.0558 nats/char`
+at identical parameter count and wall-clock time) and **`0.3494`** on
+`chat_val` (`-0.1290 nats/char`).
 
-![Unedited first REPL session shaded by verbatim training-data span length](figures/chat_r2_08_provenance.png)
+At `60:00`, the script opens a KV-cached terminal REPL. Below are the
+**unedited REPL sessions** from both checkpoints, with every character shaded by
+the longest verbatim training-set substring covering it and every vertical tick
+marking a greedy LZ77 splice boundary where zero training stories continue:
+
+![22.5 MB valid split (45.2 passes) unedited REPL session shaded by verbatim training-data span length](figures/chat_r2_08_provenance.png)
+
+![400 MB train slice (2.41 passes) unedited REPL session shaded by verbatim training-data span length](figures/chat_r2_08_400mb_provenance.png)
 
 Two excerpts in inline Markdown (`<ins>...</ins>` marks verbatim spans $\ge 20$
 chars, `**<ins>...</ins>**` marks $\ge 48$ chars, `len·N×` gives exact length and
 training-set occurrence count, and **`∣`** marks each splice where no training
 story continues):
 
-> **`You > My name is James`**  
+> **`You > My name is James`** *(`22.5 MB` run, Turn 3)*  
 > Caterpillar<sub>11c·11×</sub> **∣** s," Mommy said, <sub>16c·2×</sub> **∣** pointing to the en<sub>18c·1×</sub> **∣** trance. <sub>8c·6×</sub> **∣** "What's inside?" <sub>17c·2×</sub> **∣** James a<sub>7c·10×</sub> **∣** sked, looking at <sub>17c·6×</sub> **∣** each other. "That<sub>17c·4×</sub> **∣** 's a pe<sub>7c·2×</sub> **∣** rfect toy!<sub>10c·1×</sub> **∣** " he shouted. "<sub>15c·10×</sub> **∣** I'm a r<sub>7c·1×</sub> **∣** egular toy<sub>10c·1×</sub> **∣** ," said Lily. "<sub>15c·21×</sub> **∣** <ins>Let's go home and play with </ins><sub>28c·2×</sub> **∣** it." The two <sub>13c·2×</sub> **∣** of them l<sub>9c·12×</sub> **∣** eft their <sub>10c·16×</sub> **∣** owners and <sub>11c·1×</sub> **∣** <ins>went home with a big smile on their faces.</ins><sub>42c·3×</sub>
 
-> **`You > This has been real`** *(opening & closing splices)*  
-> <ins>Every day he would go on </ins><sub>25c·1×</sub> **∣** his secret world<sub>16c·1×</sub> **∣** . One morning he w<sub>18c·3×</sub> **∣** <ins>ent to the park with his mom and his </ins><sub>37c·5×</sub> **∣** <ins>mom. She was very proud of him for </ins><sub>35c·1×</sub> **∣** being a good boy.<sub>18c·4×</sub> … Instead, s<sub>10c·26×</sub> **∣** <ins>omething unexpected happened! A big dog </ins><sub>40c·1×</sub> **∣** jumped out of the s<sub>19c·4×</sub> **∣** lide and took t<sub>15c·2×</sub> **∣** he slide b<sub>10c·9×</sub> **∣** ack to Tom. The b<sub>17c·1×</sub> **∣** oy caught the<sub>13c·3×</sub>
+> **`You > Hi I'm James.`** *(`400 MB` run, Turn 1 — ball $\to$ broken window arc)*  
+> **<ins>Once upon a time, there was an adorable little boy named Tim. </ins>**<sub>62c·2×</sub> **∣** **<ins>He loved to play with his toy cars and trucks in the </ins>**<sub>53c·1×</sub> **∣** <ins>park. One day, he found a big red ball </ins><sub>39c·1×</sub> **∣** <ins>in his yard. Tim thought it would be fun to </ins><sub>44c·7×</sub> … <ins>hit a tall tree </ins><sub>16c·1×</sub> **∣** <ins>and broke a window. The window </ins><sub>31c·1×</sub> **∣** <ins>fell down and it broke</ins><sub>22c·1×</sub> **∣** <ins> into many pieces. Tim was very sad. He </ins><sub>40c·6×</sub> **∣** <ins>tried to fix the broken </ins><sub>24c·46×</sub> **∣** <ins>window, but it did not </ins><sub>23c·2×</sub> **∣** work. His mom sa<sub>16c·7×</sub> **∣** <ins>w him and came over. She saw the </ins><sub>33c·2×</sub> **∣** <ins>broken window and said, "</ins><sub>25c·3×</sub> **∣** Tim, you need to fi<sub>19c·5×</sub> **∣** x your hand.<sub>12c·1×</sub> **∣** <ins> You must be more careful next time</ins><sub>35c·2×</sub> **∣** <ins>." Tim nodded and promised to be more careful</ins><sub>45c·3×</sub> **∣**  with his toys.<sub>15c·3272×</sub>
 
-What the transcript and provenance map show directly:
+What the two runs and an unseen-split control check show directly:
 
-- **What 2.17M weights learn well:** Clean sentence syntax, quote pairing, pronoun/character tracking (`James`, `Tim`, `Tom`), and mid-word subword splicing (`jumped out of the s` **∣** `lide`, borrowing `slide` from earlier in the context window).
-- **Where 2.17M weights + 45 passes fall short:** Open-ended conversational questions (`"Who are you?"` without the exact `"Hello! Who are you?"` SFT greeting, or `"Can you tell me what's going on here?"` $\to$ `"That was the best part of him! The end."`) collapse back into story mode; local seams occasionally produce `"with his mom and his ∣ mom"`; and Turn 1 opens with an `81`-character stock TinyStories sentence (`2×` in train) before Turns 2–6 stay at `0%` $\ge 48$-char overlap (`90.3%–100.0%` novel 32-grams).
-- **Eliminating multi-epoch cycling:** Passing `--corpus train --max-mb 400` (~490k stories, ~2.5–3 passes/hour) or `--corpus full` (`TinyStoriesV2-GPT4-train.txt`, `2.23 GB`, ~2.7M stories, `< 0.5` passes/hour) streams rotating `8M`-token windows without cycling; typing `/trace` in the REPL prints the live verbatim factor breakdown of any reply.
+- **Memorization vs. low-entropy TinyStories templates:** At first glance, the `400 MB` (`2.41`-pass) replies contain `68`- and `70`-character matches against their `392M`-character training shard. Scoring those exact two replies against the **disjoint, unseen `21.5M`-character `valid` split** (never seen by the `400 MB` model) yields the **same `68`- and `63`-character matches** (`" little boy named Tim. He loved to play with his toy cars and trucks"` and `". But then, something unexpected happened! A big wind came and "`). At `0.42 nats/char` (`0.61 bpc`), the model is not replaying a memorized story from `1.8` pretraining passes over `487k` stories—GPT-4's TinyStories generator itself repeats 60-character stock clauses across independent splits, and a lower-loss model samples closer to that modal ridge while holding multi-sentence plot state (`ball -> broke a window -> tried to fix the broken window -> mom saw the broken window`).
+- **What `2.17M` weights still cannot do:** Even at `2.41` passes and `0.4235 nats/char`, open-ended conversational turns that do not match the synthetic Story-Chat SFT prompt templates (`"Hi I'm James."`, `"Are you alright little one?"`) still trigger third-person stories rather than free-form dialogue, and local splice seams still slip (`"Tim, you need to fi ∣ x your hand"` instead of `"window"`).
+- **Full single-pass option (`< 0.5x`):** Passing `--corpus full` (`TinyStoriesV2-GPT4-train.txt`, `2.23 GB`, ~2.7M stories) drops a 1-hour run under half an epoch; typing `/trace` in the REPL prints the live verbatim factor breakdown of any reply.
 
 ## Closing the loop: down to silicon, up Ladder A
 
