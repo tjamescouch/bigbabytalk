@@ -155,8 +155,9 @@ python -m bigbabytalk compile-metal --model taught --precision df64 --out artifa
 # 7. Reproduce the head-to-head TinyStories-297 empirical receipt (char vs. bpe)
 python -m bigbabytalk family-receipt --steps 850 --schedule-steps 850 --batch 24 --bpe-vocab 512
 
-# 8. Sweep unchunked sel2metal learning-rate, init, and architecture variations on Apple Silicon GPU
+# 8. Sweep unchunked sel2metal convergence variations on Apple Silicon GPU (Round 2 default; --round 1 for Round 1)
 python3 experiments/sweep_sel2metal.py --suite quick --verify-numpy
+python3 experiments/sweep_sel2metal.py --suite all --verify-numpy
 ```
 
 ## Native Apple Silicon Metal compilation target (`sel2metal`)
@@ -168,7 +169,7 @@ compiler (`$SEL2METAL` or sibling `../sel2metal/build/sel2metal`):
 
 - **`python -m bigbabytalk compile-metal`**: emits standalone Metal Shading Language compute shaders (`.metal`, in native `f32` or emulated double-float `df64`), pruned Ranked Tensor SSA IR (`.ir.txt`), companion `.data.npz` weight/input bundles, and a `.manifest.json` compilation receipt with kernel inventory and reproducible `sel2metal` commands.
 - **`--backend sel2metal`** (plus `sel2metal-f32`, `sel2metal-df64`, `sel2metal-cpu`): trains, resumes, benchmarks (`bench`), and cross-verifies (`verify --sel2metal`) checkpoints directly on `sel2metal`, preserving exact `Clen[y]` `nats/char` scoring and `< 10^{-10}` loss parity with `bigbabytalk/reference.py`.
-- **`python3 experiments/sweep_sel2metal.py`**: runs unchunked `sel2metal` Metal GPU (`metal-f32` / `metal-df64`) convergence sweeps across learning-rate schedules (including two-stage `>>` warmup-stable-cooldown), depth/$\mu$P-scaled initializations, and 1-page `.sel` FFN/attention variants ($\mathrm{ReLU}^2$, SiLU, QK-Norm), ranking all runs on held-out strided `tail_loss` (`nats/char` and `bits/char`).
+- **`python3 experiments/sweep_sel2metal.py`**: runs unchunked `sel2metal` Metal GPU (`metal-f32` / `metal-df64`) convergence sweeps (`--round 2` default, `--round 1` for Round 1, plus `--seeds 0,1,2` multi-seed aggregation) across multi-stage `>>` warmup-stable-cooldown schedules, cosine LR floors (`opt::min_lr_ratio`), and 1-page `.sel` variants (shift-invariant ALiBi attention, RMSNorm, $\mathrm{ReLU}^2$, iso-parameter SwiGLU, tied embeddings, and label-smoothed/Z-loss training objectives), cross-checking every architecture against float64 NumPy (`--verify-numpy`) on both strided `eval_windows` and 100% of the held-out split.
 
 ## Verified head-to-head empirical receipt (`models/char.sel` vs. `models/bpe.sel`)
 
