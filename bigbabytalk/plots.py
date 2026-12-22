@@ -116,7 +116,6 @@ def draw_family_comparison(
         if order in ngram_marks:
             val = ngram_marks[order]
             ax.axhline(val, color=palette[order], ls="--", lw=1.05, zorder=1)
-            # Place 4-gram label slightly below its line on the left where neither curve sits
             if order == 4:
                 ax.text(max_x * 0.04, val - 0.075, f"4-gram counts ({val:.2f})",
                         ha="left", fontsize=8, color="0.34")
@@ -231,17 +230,19 @@ def draw_prototyping_summary(
     char_readme_ref_nats: float = 1.336922,
     char_4gram_nats: float = 1.3529,
     title: str = (
-        "Preliminary: Algorithmic prototyping in Selection Calculus on Apple Silicon Metal "
+        "Preliminary: Prototyping published transformer variants in Selection Calculus on Metal "
         "(tiny BPE & char, seeds=0..2)"
     ),
     invariants: list[str] | None = None,
 ) -> Path:
     """Multi-panel summary figure for `docs/PROTOTYPING.md`:
-      - Left: ranked held-out full-split strided tail loss across BPE `.sel` & `via` variants.
-      - Top-right: factorial causal attribution from Round-1 control down to the 3-seed winner.
+      - Left: ranked held-out full-split strided tail loss across BPE `.sel` & `via` variants
+        (top cluster shown without single-winner highlighting where n=3 error bars overlap).
+      - Top-right: matched-schedule 3-seed BPE ablations anchored on WSD controls (separating
+        ~0.022 nats/c of architectural delta from schedule tuning and showing n=3 error bars).
       - Middle-right (when `char_transfer` is provided): 3-seed out-of-regime transfer onto
         raw character modeling (`models/char.sel`, V=65, 797 holdout windows).
-      - Bottom-right: exact 1-to-2-line `.sel` edits and compiler/referee invariants.
+      - Bottom-right: exact 1-to-2-line `.sel` edits, tooling invariants, and open caveats.
     """
     import matplotlib
     matplotlib.use("Agg")
@@ -277,7 +278,7 @@ def draw_prototyping_summary(
             figure=fig,
             width_ratios=[1.20, 1.06],
             height_ratios=[1.10, 0.98],
-            wspace=0.18,
+            wspace=0.22,
             hspace=0.35,
         )
         ax_rank = fig.add_subplot(gs[:, 0])
@@ -286,7 +287,6 @@ def draw_prototyping_summary(
         ax_code = fig.add_subplot(gs[1, 1])
 
     category_colors = {
-        "r2_winner": "#9e2a2b",
         "r2_arch": "#bc4749",
         "schedule": "#2a6f97",
         "r1_arch": "#5c8aa8",
@@ -301,7 +301,7 @@ def draw_prototyping_summary(
     labels = [str(r["label"]) for r in ordered]
 
     x_min = max(0.96, min(vals) - 0.065)
-    x_max = max(vals) + 0.086
+    x_max = max(vals) + 0.088
 
     ax_rank.barh(
         ys,
@@ -340,7 +340,7 @@ def draw_prototyping_summary(
     ax_rank.text(
         r1_winner_nats - 0.0022,
         -0.72,
-        f"R1 winner ({r1_winner_nats:.4f})",
+        f"WSD-2 ctrl ({r1_winner_nats:.4f})",
         fontsize=7.3,
         color="#1d4e6e",
         va="bottom",
@@ -355,8 +355,6 @@ def draw_prototyping_summary(
             txt = f"{val:.4f}±{std:.4f} ({bpc:.3f} bpc){suffix}"
         else:
             txt = f"{val:.4f} ({bpc:.3f} bpc){suffix}"
-        weight = "bold" if idx == 0 else "normal"
-        t_col = "#7a1c1d" if idx == 0 else "0.20"
         ax_rank.text(
             val + std + 0.003,
             idx,
@@ -364,8 +362,7 @@ def draw_prototyping_summary(
             va="center",
             ha="left",
             fontsize=7.35,
-            color=t_col,
-            weight=weight,
+            color="0.20",
             bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.74, "pad": 0.5},
             zorder=5,
         )
@@ -378,8 +375,8 @@ def draw_prototyping_summary(
     ax_rank.set_xlabel("BPE full 325-window held-out strided tail loss (nats/char, lower is better)", fontsize=8.7)
     ax_rank.spines[["top", "right"]].set_visible(False)
     ax_rank.set_title(
-        "ranked 1-page models/bpe.sel variants on identical held-out text",
-        fontsize=9.8,
+        "all BPE .sel & via runs on held-out split (top 1.066–1.071 cluster tied at n=3)",
+        fontsize=9.6,
         color="0.28",
         pad=8,
     )
@@ -388,7 +385,7 @@ def draw_prototyping_summary(
         mpatches.Patch(color="#bc4749", label="Round 2 .sel edits (ALiBi / RMSNorm / SwiGLU / RegXent / tied)"),
         mpatches.Patch(color="#2a6f97", label="Unmodified bpe.sel + WSD / floor schedules"),
         mpatches.Patch(color="#5c8aa8", label="Round 1 .sel edits on learned PosEnc"),
-        mpatches.Patch(color="#495057", label="Reference / Round-1 cosine baseline"),
+        mpatches.Patch(color="#495057", label="Reference / Round-1 cosine 3e-3 control"),
     ]
     ax_rank.legend(
         handles=legend_handles,
@@ -400,51 +397,58 @@ def draw_prototyping_summary(
         columnspacing=1.0,
     )
 
-    # Top-right: factorial causal staircase
+    # Top-right: matched-schedule 3-seed BPE ablations (zoomed to WSD scale, no 3e-3 strawman)
     sx = np.arange(len(staircase))
     sy = [float(s["loss"]) for s in staircase]
     s_stds = [float(s.get("std", 0.0) or 0.0) for s in staircase]
     s_labels = [str(s["step_label"]) for s in staircase]
+    s_cats = [str(s.get("category", "r2_arch")) for s in staircase]
 
-    ax_step.plot(sx, sy, "o-", color="#2a6f97", lw=2.1, ms=5.6, zorder=3)
-    ax_step.plot([sx[-1]], [sy[-1]], "o", color="#9e2a2b", ms=7.0, zorder=4)
-    for i, (yv, sv) in enumerate(zip(sy, s_stds)):
+    ax_step.plot(sx, sy, "-", color="0.55", lw=1.4, zorder=2)
+    for i, (yv, sv, cat) in enumerate(zip(sy, s_stds, s_cats)):
+        pt_col = category_colors.get(cat, "#bc4749")
+        ax_step.plot([i], [yv], "o", color=pt_col, ms=6.2, zorder=4)
         if sv > 0.0:
             ax_step.errorbar(
                 [i],
                 [yv],
                 yerr=[sv],
                 fmt="none",
-                ecolor="0.25",
-                elinewidth=1.05,
-                capsize=2.5,
-                zorder=4,
+                ecolor=pt_col,
+                elinewidth=1.25,
+                capsize=3.0,
+                zorder=3,
             )
 
     ax_step.axhline(readme_ref_nats, color="0.52", ls="--", lw=1.0, zorder=1)
     ax_step.text(
-        sx[-1] + 0.16,
-        readme_ref_nats + 0.0055,
+        sx[-1] + 0.22,
+        readme_ref_nats + 0.0022,
         f"README AdamW + clip ({readme_ref_nats:.4f})",
         ha="right",
         va="bottom",
-        fontsize=7.3,
+        fontsize=7.25,
         color="0.32",
     )
 
+    wsd_anchor = sy[1] if len(sy) > 1 else sy[0]
     for i, (pt, y_val, sv) in enumerate(zip(staircase, sy, s_stds)):
-        delta = (y_val - sy[i - 1]) if i > 0 else 0.0
-        tag = f"{y_val:.4f}" if i == 0 else f"{y_val:.4f}\n({delta:+.4f})"
-        dy = (0.011 + sv) if i == 0 else -(0.014 + sv)
-        va = "bottom" if dy > 0 else "top"
-        col = "#9e2a2b" if i == len(sy) - 1 else "0.20"
-        wt = "bold" if i == len(sy) - 1 else "normal"
-        ax_step.text(i, y_val + dy, tag, ha="center", va=va, fontsize=7.25, color=col, weight=wt)
+        delta = y_val - wsd_anchor
+        tag = f"{y_val:.4f}" if i <= 1 else f"{y_val:.4f}\n({delta:+.4f})"
+        if i % 2 == 0:
+            dy = sv + 0.0038
+            va = "bottom"
+        else:
+            dy = -(sv + 0.0042)
+            va = "top"
+        ax_step.text(i, y_val + dy, tag, ha="center", va=va, fontsize=7.05, color="0.18")
 
+    y_low = min(y - s for y, s in zip(sy, s_stds)) - 0.017
+    y_high = max(max(y + s for y, s in zip(sy, s_stds)) + 0.015, readme_ref_nats + 0.012)
     ax_step.set_xticks(sx)
-    ax_step.set_xticklabels(s_labels, fontsize=7.4, color="0.20")
-    ax_step.set_xlim(-0.38, len(sx) - 0.48)
-    ax_step.set_ylim(min(sy) - 0.068, max(sy) + 0.046)
+    ax_step.set_xticklabels(s_labels, fontsize=7.2, color="0.20")
+    ax_step.set_xlim(-0.45, len(sx) - 0.45)
+    ax_step.set_ylim(y_low, y_high)
     ax_step.set_ylabel("BPE holdout (nats/c)", fontsize=8.4)
     ax_step.spines[["top"]].set_visible(False)
 
@@ -455,9 +459,10 @@ def draw_prototyping_summary(
     ax_bpc.tick_params(axis="y", labelsize=7.6, colors="0.38")
     ax_bpc.spines[["top"]].set_visible(False)
 
+    arch_delta = sy[-1] - wsd_anchor
     ax_step.set_title(
-        f"3-seed BPE factorial attribution ({sy[-1] - sy[0]:+.4f} nats/c vs. control, −3,796 params)",
-        fontsize=9.4,
+        f"matched-schedule 3-seed BPE ablations ({arch_delta:+.4f} vs. WSD-3; ±1 std bars)",
+        fontsize=9.3,
         color="0.28",
         pad=7,
     )
@@ -529,8 +534,7 @@ def draw_prototyping_summary(
                 va="center",
                 ha="left",
                 fontsize=7.25,
-                color="#7a1c1d" if idx == 0 else "0.20",
-                weight="bold" if idx == 0 else "normal",
+                color="0.20",
                 bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.75, "pad": 0.4},
                 zorder=5,
             )
@@ -543,16 +547,16 @@ def draw_prototyping_summary(
         ax_char.set_xlabel("models/char.sel full 797-window holdout tail (nats/char, seeds=0..2)", fontsize=8.2)
         ax_char.spines[["top", "right"]].set_visible(False)
         ax_char.set_title(
-            "out-of-regime transfer: raw character baby (V=65, −0.0654 nats/c vs. WSD control)",
+            "out-of-regime transfer: raw character baby (V=65, −0.050 to −0.065 vs. WSD control)",
             fontsize=9.3,
             color="0.28",
             pad=7,
         )
 
-    # Bottom-right: declarative .sel edits + referee invariants
+    # Bottom-right: declarative .sel edits + tooling invariants & open caveats
     ax_code.set_axis_off()
     ax_code.set_title(
-        "declarative .sel edits & verification invariants (0 compiler lines touched)",
+        "declarative .sel edits, tooling invariants & methodological caveats",
         fontsize=9.3,
         color="0.28",
         pad=4,
@@ -567,9 +571,9 @@ def draw_prototyping_summary(
         "codec(v, dm, f)   ? Em[v, dm] = \\x. map(\\h. Em rms(h)) (f Em[x])"
     )
     box_patch = mpatches.FancyBboxPatch(
-        (0.0, 0.44),
+        (0.0, 0.45),
         0.995,
-        0.54,
+        0.53,
         boxstyle="round,pad=0.02,rounding_size=0.02",
         transform=ax_code.transAxes,
         facecolor="#f8f9fa",
@@ -591,24 +595,24 @@ def draw_prototyping_summary(
     )
 
     inv_lines = invariants or [
-        "• 0 sel / sel2metal lowering, VJP, or Metal codegen lines changed across 12 variants",
-        "• 55/55 Metal f32 GPU runs (BPE + char, seeds 0..2) verified vs. float64 NumPy (< 5.8e-7)",
-        "• Bit-exact deterministic Metal GPU trajectories across repeated runs; 3.3–4.1 s warm / run",
-        "• Preliminary scope: tiny rung complete (BPE + char); 1-pass Rung A0 (1.4M params) next",
+        "• Loop: 0 compiler lines changed across 12 literature variants; 3.3–4.1 s warm / 850-step run",
+        "• Referee: 55/55 GPU runs match float64 NumPy (< 5.8e-7); sel / CPU-f64 needs 0 per-variant code",
+        "• Signal (n=3): char gains (−0.050 to −0.065) are clean; top BPE variants (1.066–1.071) tie in noise",
+        "• Next on 1-pass A0: disjoint val/test split + per-variant peak-LR sweep (LR shifts ~0.007 across norms)",
     ]
     ax_code.text(
         0.0,
-        0.36,
+        0.37,
         "\n".join(inv_lines),
         transform=ax_code.transAxes,
         va="top",
         ha="left",
-        fontsize=7.25,
+        fontsize=7.1,
         color="0.22",
         linespacing=1.35,
     )
 
-    fig.suptitle(title, y=0.978, fontsize=11.1, weight="bold", color="0.14")
+    fig.suptitle(title, y=0.978, fontsize=11.0, weight="bold", color="0.14")
     fig.subplots_adjust(left=0.22, right=0.945, top=0.915, bottom=0.115)
 
     out_png = Path(out_png)
