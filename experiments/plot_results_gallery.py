@@ -168,9 +168,9 @@ def render_grpo_figure(out_png: Path) -> Path:
     ax2.plot(rho, 10.0 * beta * kl_tok, color="#7c3aed", lw=1.6, ls="-.", label="10x beta * Schulman KL >= 0")
 
     ax2.annotate(
-        "Live M3 Ultra REPL update (models/grpo.sel):\n"
+        "Mechanism smoke check (no RL effect claimed):\n"
         "step=27,830 | obj=0.3539 | kl=0.0013\n"
-        "val=1.3469 nats/c (rl=8, sft=8) -> ACCEPTED",
+        "val=1.347 nats/c (rl=8, sft=8) -> ACCEPTED",
         xy=(1.20, float(grpo_tok(np.array([1.20]), +1.2, True)[0])),
         xytext=(0.43, -0.35),
         fontsize=7.7,
@@ -194,8 +194,8 @@ def render_grpo_figure(out_png: Path) -> Path:
     ax2.legend(loc="upper right", fontsize=7.35, framealpha=0.95)
 
     fig.suptitle(
-        "Continual Predictive-Sentiment GRPO on Metal: contextual reaction reward & models/grpo.sel surrogate",
-        fontsize=10.6,
+        "Continual GRPO (mechanism only; no measured RL effect yet): contextual reaction & models/grpo.sel",
+        fontsize=10.3,
         fontweight="bold",
         y=0.985,
     )
@@ -385,27 +385,16 @@ def render_ladder_a2_prelim_figure(
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.6, 5.25), dpi=180)
     fig.patch.set_facecolor("white")
 
-    # Left panel: single-pass 2.20B-character trajectories
+    # Left panel: single-pass 2.20B-character trajectories (no general-English Shannon bound line)
     ax1.axhline(0.554228, color="#64748b", lw=1.0, ls="--", alpha=0.85)
     ax1.text(
         0.05,
         0.5570,
-        "A1 @ 110M c (0.5542)",
+        "A1 @ 110M c (0.554)",
         ha="left",
         va="bottom",
         fontsize=7.35,
         color="#475569",
-    )
-    shannon_nats = 0.60 * float(np.log(2.0))
-    ax1.axhline(shannon_nats, color="#b45309", lw=1.05, ls=":", alpha=0.9)
-    ax1.text(
-        2.28,
-        shannon_nats + 0.0032,
-        "Shannon ~0.60 bpc (0.4159)",
-        ha="right",
-        va="bottom",
-        fontsize=7.25,
-        color="#92400e",
     )
 
     ax1.plot(
@@ -585,8 +574,8 @@ def render_ladder_a2_prelim_figure(
     ax2.set_xlabel("Parameters N in models/bpe.sel (log scale, V = 4,096)", fontsize=8.9)
     ax2.set_ylabel("Full-holdout strided tail (nats / char)", fontsize=8.9)
     ax2.set_title(
-        "2. Data scaling (-0.427) & 1-pass size scaling across N",
-        fontsize=9.7,
+        "2. Two of four A2 sizes run (pre-run band; no 4-pt fit yet)",
+        fontsize=9.5,
         fontweight="bold",
         loc="left",
         pad=8,
@@ -601,8 +590,8 @@ def render_ladder_a2_prelim_figure(
     ax2_bpc.tick_params(axis="y", labelsize=7.8, colors="#475569")
 
     fig.suptitle(
-        "Preliminary Ladder A · Rung A2 on 2.23 GB TinyStories: single-pass 2.20B-char descent & scaling envelope",
-        fontsize=10.5,
+        "Ladder A · Rung A2 on 2.23 GB TinyStories: 2 of 4 sizes complete (single runs; no floor fit yet)",
+        fontsize=10.4,
         fontweight="bold",
         y=0.985,
     )

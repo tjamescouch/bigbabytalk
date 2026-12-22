@@ -1,11 +1,12 @@
-# Repetition vs. fresh prose, and why `0.61 bpc` is not memorization
+# Repetition vs. fresh prose on TinyStories (`2,167,552` weights, single runs)
 
-Training the exact same `2,171,712`-weight `r2_08` (`ALiBi + RMSNorm + SwiGLU`)
-model for **one hour on Apple M3 Ultra `metal-f32`** under two data regimes —
-`45.2` passes over the `22.5 MB` TinyStories `valid` slice versus `2.41` passes
-over a `400 MB` `train` slice — isolates multi-epoch saturation and tests
-whether `0.4235 nats/char` (`0.611 bpc`) comes from memorizing training stories
-or learning GPT-4's stock TinyStories distribution.
+Training the same `2,167,552`-weight `r2_08` (`ALiBi + RMSNorm + SwiGLU`,
+`preset=medium`: $L = 192, d_m = 192, N_H = 4, N_L = 4, d_{hg} = 512, V = 1024$)
+model for one hour on Apple M3 Ultra `metal-f32` under two data budgets — `45.2`
+passes over the `22.5 MB` TinyStories `valid` slice versus `2.41` passes over a
+`400 MB` `train` slice (one run each, `seed = 0`) — compares multi-epoch
+repetition against fresh stories and checks two generated replies against an
+unseen split (`bigbabytalk.provenance.trace_text_provenance`).
 
 ```math
 s \;=\; f_1 \;\mid\; f_2 \;\mid\; \dots \;\mid\; f_m,
@@ -21,39 +22,46 @@ python3 experiments/trace_provenance.py
 
 <img src="epochs.png" width="880" alt="1-hour M3 Ultra training curves comparing 45.2 passes on 22.5 MB against 2.41 passes on 400 MB TinyStories">
 
-## 1. Fresh text beats 45 epochs by `-0.0558 nats/char`
+## 1. `2.41` passes on `400 MB` vs. `45.2` passes on `22.5 MB` (single runs)
 
-Both runs track one another almost identically for the first `14` minutes
-(`~10x` passes on `22.5 MB` vs. `~0.6x` passes on `400 MB`). Once the `22.5 MB`
-run crosses `~10` passes, held-out progress stalls at **`0.4793 nats/char`**
-(`0.691 bpc`), whereas `2.41` passes of fresh stories carry the identical
-`2.17M` weights down to **`0.4235 nats/char`** (`0.611 bpc`).
+Both single-seed runs follow nearly the same trajectory for the first `14`
+minutes (`~10x` passes on `22.5 MB` vs. `~0.6x` passes on `400 MB`). Past `~10`
+passes, the `22.5 MB` run flattens at pre-cooldown `val = 0.479 nats/char`
+(`0.691 bpc`), whereas `2.41` passes of fresh stories reach `val = 0.424 nats/char`
+(`0.611 bpc`).
 
-*(Note: these early experiments included a final-12-minute synthetic prompt
-cooldown before `train_and_chat.py` was restricted to 100%-raw prose pretraining
-on TinyStories; pre-cooldown held-out `val` measures pure prose generalization.)*
+*(Note: both checkpoints come from an earlier harness revision that ran a final
+12-minute synthetic prompt cooldown, raising terminal prose `val` to `0.551`
+`[0.541, 0.561]` / `test = 0.557` `[0.547, 0.566]` on the `22.5 MB` run and
+`val = 0.493` `[0.484, 0.501]` / `test = 0.507` `[0.498, 0.515]` on the `400 MB`
+run when scored over all strided windows in `float64`; `train_and_chat.py` has
+since removed synthetic prompt wrapping on plain prose corpora.)*
 
 ---
 
-## 2. Unseen-split LZ77 control (`400 MB`, `2.41x` passes)
+## 2. Unseen-split LZ77 evidence from two replies (`400 MB`, `2.41x` passes)
 
-At `0.611 bpc`, generated TinyStories passages occasionally share `50–70`-character
-substrings with `train.u16.bin`. Scoring the exact same generated replies
-against both the **seen `392.0M`-character `train` split** and the **disjoint,
-unseen `21.5M`-character `valid` split** (`0.00x` passes) resolves why:
+Generated TinyStories passages from the `400 MB` run contain `50–70`-character
+substrings that match `train.u16.bin`. Scoring the two REPL replies below with
+`bigbabytalk.provenance.trace_text_provenance` against both the **seen
+`392.0M`-character `train` split** and the **disjoint, unseen `21.5M`-character
+`valid` split** (`0.00x` passes) provides evidence from two replies that these
+long spans are stock GPT-4 TinyStories templates rather than memorized training
+stories:
 
 <img src="train400_provenance.png" width="880" alt="400 MB train slice (2.41 passes) REPL session shaded by verbatim training-data span length">
 
 | Turn | Prompt | Against seen `392.0M` `train` (`2.41x` passes) | Against **unseen** `21.5M` `valid` (`0.00x` passes) |
 | ---: | --- | --- | --- |
-| 1 | `Hi I'm James.` (`677` chars, `23` factors) | Max LCS = **68c**, `>= 48c` = 33%, novel 32-grams = 56.2% | Max LCS = **68c** *(identical substring)*, `>= 48c` = 24%, novel 32-grams = 73.8% |
-| 2 | `Are you alright little one?` (`469` chars, `18` factors) | Max LCS = **70c**, `>= 48c` = 16%, novel 32-grams = 76.9% | Max LCS = **63c** *(same clause)*, `>= 48c` = 16%, novel 32-grams = 85.8% |
+| 1 | `Hi I'm James.` (`677` chars, `23` factors) | Max LCS = `68c`, `>= 48c` = 33%, novel 32-grams = 56.2% | Max LCS = `68c` *(same substring)*, `>= 48c` = 24%, novel 32-grams = 73.8% |
+| 2 | `Are you alright little one?` (`469` chars, `18` factors) | Max LCS = `70c`, `>= 48c` = 16%, novel 32-grams = 76.9% | Max LCS = `63c` *(same clause)*, `>= 48c` = 16%, novel 32-grams = 85.8% |
 
 The `68`-character match (`"Once upon a time, there was an adorable little boy named Tim. He loved"`)
 and `63`-character match (`"sun. But then, something unexpected happened! A big wind came "`)
-appear **verbatim in the unseen `valid` split as well** — GPT-4 repeats stock
-opening and transition templates thousands of times across TinyStories, and the
-model stitches `18–23` distinct fragments per story across novel seams (`∣`):
+also occur verbatim in the unseen `valid` split. *(Scope limitation: two
+interactive replies are illustrative evidence, not a distributional baseline;
+measuring the same LZ77 span statistics across `400` real held-out stories and
+all `50` fixed prompts in `prompts/blind_50.txt` is scheduled for Phase 2.)*
 
 **Turn 1 (`400 MB`, `step 48,899`) — `Hi I'm James.`**
 
@@ -65,29 +73,28 @@ Here he <sub>8c·8×</sub> **∣** <ins>woke up in the morning. T</ins><sub>25c�
 
 ---
 
-## 3. Even after `45.2x` passes (`22.5 MB` `valid`), Turns 2–6 hit `0% >= 48c`
+## 3. Six-turn REPL session after `45.2x` passes (`22.5 MB` `valid`)
 
 <img src="valid_provenance.png" width="880" alt="22.5 MB valid split (45.2 passes) unedited REPL session shaded by verbatim training-data span length">
 
-At step `50,049` (`weights_sha256 = d01487275333171e33ea0a1d3209d463269fc3bd843551feb6d604319dc5b810`,
-untouched `test = 0.5538 nats/char`), decomposing all 6 unedited turns against
-the `21,485,036` training characters shows only the `"Once upon a time..."`
-stock opener in Turn 1 exceeding `46` characters:
+At step `50,049` (`weights_sha256 = d01487275333171e33ea0a1d3209d463269fc3bd843551feb6d604319dc5b810`),
+decomposing the 6 REPL turns against the `21,485,036` training characters gives:
 
 | Turn | Prompt | Reply chars | Greedy LZ factors | Max verbatim LCS (chars) | Chars in `>= 48c` spans | Novel 16-grams | Novel 32-grams |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | `Hi` | 623 | 28 | **81** | 17% (`107 / 623`) | 20.7% | 73.8% |
-| 2 | `Who are you?` | 451 | 26 | **32** | 0% (`0 / 451`) | 28.7% | 99.8% |
-| 3 | `My name is James` | 288 | 20 | **44** | 0% (`0 / 288`) | 58.2% | 93.4% |
-| 4 | `Can you tell me what's going on here?` | 39 | 3 | **23** | 0% (`0 / 39`) | 50.0% | 100.0% |
-| 5 | `You're very funny.` | 243 | 15 | **34** | 0% (`0 / 243`) | 44.7% | 98.1% |
-| 6 | `This has been real` | 771 | 40 | **46** | 0% (`0 / 771`) | 31.5% | 90.3% |
+| 1 | `Hi` | 623 | 28 | `81` | 17% (`107 / 623`) | 20.7% | 73.8% |
+| 2 | `Who are you?` | 451 | 26 | `32` | 0% (`0 / 451`) | 28.7% | 99.8% |
+| 3 | `My name is James` | 288 | 20 | `44` | 0% (`0 / 288`) | 58.2% | 93.4% |
+| 4 | `Can you tell me what's going on here?` | 39 | 3 | `23` | 0% (`0 / 39`) | 50.0% | 100.0% |
+| 5 | `You're very funny.` | 243 | 15 | `34` | 0% (`0 / 243`) | 44.7% | 98.1% |
+| 6 | `This has been real` | 771 | 40 | `46` | 0% (`0 / 771`) | 31.5% | 90.3% |
 
 ## The checks
 
-- **Linear-monotonic two-pointer witness scan:** [`bigbabytalk/provenance.py`](../../bigbabytalk/provenance.py)
-  computes exact maximal verbatim prefixes at every character offset $i$ with
-  zero suffix-array approximation; every **`∣`** marks a character offset where
-  **zero** training stories continue the preceding span.
-- **Unseen-split control:** scoring against a disjoint `0.00x`-pass shard
-  distinguishes dataset template repetition from training-set memorization.
+- **Two-pointer verbatim witness scan (`bigbabytalk.provenance.exact_max_matches`,
+  `trace_text_provenance`):** computes maximal verbatim prefixes at every
+  character offset $i$; each **`∣`** marks an offset where no training story
+  continues the preceding factor.
+- **Unseen-split comparison:** scoring against a disjoint `0.00x`-pass shard
+  separates stock corpus phrases from training-split-specific strings on the
+  sampled turns.

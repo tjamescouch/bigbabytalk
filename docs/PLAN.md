@@ -1,6 +1,9 @@
 # bigbabytalk: a plan
 
-Status: proposal, 2026-12-19. Nothing here is built.
+Status: proposal written 2026-12-19; status note added 2026-12-22.
+- **Built so far:** `sel2metal` Apple Silicon GPU execution, checkpoint save/resume, 64-bit (`> 2^31`) streaming shards, Ladder A Rungs `A0` and `A1`, and `2` of `4` `A2` sizes (`A2_1M4` at `2.93M` weights and `A2_5M` at `6.86M` weights on `models/bpe.sel`).
+- **Still open in Ladder A:** `A2_20M`, `A2_80M`, the 4-point floor fit, `A3`, `A4`, and matched framework speed baselines.
+- **Outside Ladder A:** `models/taught.sel` distillation (`results/silicon/`), dialogue runs (`results/plays/`, `results/oasst2/`), and the continual GRPO mechanism (`models/grpo.sel`, `results/grpo/`) were added in separate tracks and do not alter Ladder A's `models/char.sel` / `models/bpe.sel` progression.
 
 babytalk's `talk` has one layer, 16 characters of context and 255 KB of
 stories. It scores 1.497 nats per character. This plan asks how far the same
@@ -144,10 +147,14 @@ survives scaling, though retraining on every push does not.
 
 ## Not in this plan
 
-Chat tuning, safety tuning, or a released assistant. Other languages. Putting
-the big model on the chip: [`synth/`](../synth/) generates hardware for today's
-one-layer model, and nothing here makes that hardware bigger. Silicon wants a
-small model taught by the big one, which is a separate plan.
+Chat tuning, safety tuning, or a released assistant (separate dialogue and
+continual-GRPO experiments live outside Ladder A under `experiments/train_and_chat.py`
+and `results/`). Other languages. Putting the big model on the chip:
+[`babytalk/synth/`](https://github.com/tjamescouch/babytalk/tree/main/synth)
+generates hardware for `babytalk`'s one-layer model, and nothing here makes that
+hardware bigger. Silicon wants a small model taught by a larger one
+([`models/taught.sel`](../models/taught.sel), [`results/silicon/`](../results/silicon/README.md)),
+which is tracked separately from Ladder A.
 
 ## Decisions needed
 

@@ -1,18 +1,20 @@
 # The `bigbabytalk` results gallery
 
-Every model in [`bigbabytalk`](../README.md) is a single page of
-[Selection Calculus (`sel`)](https://github.com/tjamescouch/sel), compiled
-straight to Apple Silicon Metal compute shaders by
-[`sel2metal`](https://github.com/tjamescouch/sel2metal) and scored on one
-honest yardstick: **held-out nats per character** ($\mathrm{bpc} = \ell / \ln 2$),
-re-verified in an independent `float64` NumPy forward pass
+Every model in [`bigbabytalk`](../README.md) is a one-page
+[Selection Calculus (`sel`)](https://github.com/tjamescouch/sel) program compiled
+to Apple Silicon Metal compute shaders by
+[`sel2metal`](https://github.com/tjamescouch/sel2metal) and scored in **held-out
+nats per character** ($\mathrm{bpc} = \ell / \ln 2$; `bigbabytalk.reference.char_tail_loss`),
+re-evaluated in a `float64` NumPy forward pass
 ([`bigbabytalk/reference.py`](../bigbabytalk/reference.py)).
 
-Each folder below is self-contained — its `.sel` formulation, reproduction
-command, co-located figure(s), independent checks, and full quantitative
-tables. Synthetic children's prose ([TinyStories](https://arxiv.org/abs/2305.07759))
-and 100%-human dialogue (`Standard Ebooks` CC0 plays, `OpenAssistant/oasst2`,
-`SimpleWiki` + `Dolly-15k`) are kept on strictly separate tracks.
+Each folder below holds its `.sel` formulation, reproduction command, co-located
+figure(s), named reference functions, and scope limitations. Unless a row
+explicitly states `3 seeds (mean ± std)`, numbers are **single runs** (`seed = 0`)
+reported to three decimal places. Synthetic children's prose
+([TinyStories](https://arxiv.org/abs/2305.07759)) and dialogue corpora
+(`Standard Ebooks` CC0 plays, `OpenAssistant/oasst2`, `SimpleWiki + Dolly-15k`)
+are kept on separate tracks.
 
 ```sh
 python3 experiments/plot_results_gallery.py --all
@@ -20,9 +22,8 @@ python3 experiments/plot_results_gallery.py --all
 
 ## At a glance
 
-Eight empirical studies from `255 KB` character tokenization up to `2.20B`-character
-scaling, 100%-human theatrical and assistant dialogue, live continual GRPO, and
-Q5.11 Verilog distillation. Click any tile for the math, receipts, and story.
+Eight study and mechanism folders. Click any tile for the math, code references,
+and caveats.
 
 <table>
 <tr>
@@ -33,47 +34,53 @@ Q5.11 Verilog distillation. Click any tile for the math, receipts, and story.
 </tr>
 <tr>
 <td align="center" width="210"><a href="plays/README.md"><img src="plays/plays.png" width="195"><br><sub><b>plays</b> · 113 CC0 drama plays</sub></a></td>
-<td align="center" width="210"><a href="oasst2/README.md"><img src="oasst2/oasst2.png" width="195"><br><sub><b>oasst2</b> · human trees &amp; 70M max</sub></a></td>
-<td align="center" width="210"><a href="grpo/README.md"><img src="grpo/grpo.png" width="195"><br><sub><b>grpo</b> · continual live-chat RL</sub></a></td>
+<td align="center" width="210"><a href="oasst2/README.md"><img src="oasst2/oasst2.png" width="195"><br><sub><b>oasst2</b> · OASST2 &amp; 70M throughput</sub></a></td>
+<td align="center" width="210"><a href="grpo/README.md"><img src="grpo/grpo.png" width="195"><br><sub><b>grpo</b> · mechanism only</sub></a></td>
 <td align="center" width="210"><a href="silicon/README.md"><img src="silicon/silicon.png" width="195"><br><sub><b>silicon</b> · taught.sel to talk_lm.v</sub></a></td>
 </tr>
 </table>
 
 Jump to:
 [Synthetic prose & architecture](#synthetic-prose-and-architecture) ·
-[100%-human dialogue & continual RL](#100-human-dialogue-and-continual-rl) ·
+[Dialogue corpora & continual RL mechanism](#dialogue-corpora-and-continual-rl-mechanism) ·
 [Down to silicon](#down-to-silicon)
 
 ---
 
 ## Synthetic prose and architecture
 
-| Study | Model & scale | Headline result (`float64` referee) | What it tests |
-| --- | --- | --- | --- |
-| [`tokenizer/`](tokenizer/README.md) | [`models/char.sel`](../models/char.sel) vs. [`models/bpe.sel`](../models/bpe.sel) | `1.3369 -> 1.1288 nats/c` (`tiny`); `0.7170 -> 0.5542 nats/c` (`A1`) | Packing `2.41–3.94` chars/token eliminates the spelling tax and looks ~4x farther back at equal attention FLOPs |
-| [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M`–`84.3M` weights, `L=128`) | **`0.3599 nats/c` (`0.5193 bpc`)** across `2.20B` chars (`A2_5M`; `A2_20M` & `A2_80M` live) | Leak-filtered `2.23 GB` TinyStories single-pass scaling past `1..4`-gram tables and Shannon's `0.60 bpc` general-English bound |
-| [`prototyping/`](prototyping/README.md) | 12 `.sel` variants (`55` M3 Ultra GPU runs) | `-0.1930 nats/c` from `>>` WSD; **`-0.0650 nats/c`** on `char.sel` from `r2_08` | 1-to-3-line `.sel` edits (`ALiBi`, `RMSNorm`, `ReLU^2`, `SwiGLU`, `codec`) lowered to Metal with zero C++ compiler changes |
-| [`epochs/`](epochs/README.md) | `r2_08` (`2.17M` weights, `1 hr` on M3 Ultra) | `0.4793 nats/c` (`45.2x` on `22.5 MB`) vs. **`0.4235 nats/c`** (`2.41x` on `400 MB`) | Why fresh data beats 45 epochs, and unseen-split greedy LZ77 proof that `0.61 bpc` samples stock GPT-4 clauses rather than memorized stories |
+TinyStories was generated by GPT-3.5/GPT-4 with a restricted vocabulary; its
+per-character entropy floor is unknown and is what Ladder A is designed to
+measure.
+
+| Study | Model & scale | Seeds | Result (`float64` referee) | Scope & controls |
+| --- | --- | --- | --- | --- |
+| [`tokenizer/`](tokenizer/README.md) | [`models/char.sel`](../models/char.sel) vs. [`models/bpe.sel`](../models/bpe.sel) | single run | `1.337 -> 1.129 nats/c` (`tiny`); `0.717 -> 0.554 nats/c` (`A1`) | Matched optimizer steps and sequence length `L`; equal-weight and equal-character-context controls pending |
+| [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M` & `6.86M` weights, `L=128`) | single run | `0.406 nats/c` (`A2_1M4`), `0.360 nats/c` (`A2_5M`) | `A0` & `A1` complete; `2` of `4` `A2` sizes run across `2.20B` chars (no scaling-law fit yet) |
+| [`prototyping/`](prototyping/README.md) | 12 `.sel` variants (`55` M3 Ultra GPU runs) | `3 seeds` (key rows) | `1.317 ± 0.014 -> 1.252 ± 0.005 nats/c` on `char.sel` (`r2_08`) | Preliminary `tiny` multi-pass sweeps; single-pass `A0` validation/test gate pending |
+| [`epochs/`](epochs/README.md) | `r2_08` (`2,167,552` weights, `1 hr` M3 Ultra) | single run | `0.479 nats/c` (`45.2x` on `22.5 MB`) vs. `0.424 nats/c` (`2.41x` on `400 MB`) | Multi-epoch saturation curve plus unseen-split greedy LZ77 evidence from two replies |
 
 ---
 
-## 100%-human dialogue and continual RL
+## Dialogue corpora and continual RL mechanism
 
-Real human dialogue carries more than twice the per-character entropy of
-synthetic TinyStories (`~1.0–1.2 nats/char` vs. `0.36–0.42 nats/char`). All
-LLM-distilled datasets (`allenai/soda`, `smoltalk`) and `NC`-restricted drama
+These datasets are **human-authored according to each dataset's card** (pre-1929
+US public-domain plays for Standard Ebooks; crowdworker-submitted turns marked
+`synthetic == False` for `OpenAssistant/oasst2` and employee-written rows for
+`Dolly-15k`, neither independently audited for pasted LLM text). Known
+LLM-distilled corpora (`allenai/soda`, `smoltalk`) and `NC`-restricted drama
 corpora (`DraCor` `CC BY-NC`) are excluded.
 
-| Study | Model & corpus | Headline result (`float64` referee) | What it tests |
-| --- | --- | --- | --- |
-| [`plays/`](plays/README.md) | `r2_08` `large` (`4.20M` weights) on `113` CC0 plays | **`val = 1.1647 nats/c` (`1.680 bpc`)** @ `2.71x` passes (`03:48`); `0% >= 48c` verbatim | Programmatically verified `CC0-1.0` Standard Ebooks Drama (`41,717` dialogue blocks): expressive theatrical dialogue with zero RLHF boilerplate and `100%` novel 32-grams |
-| [`oasst2/`](oasst2/README.md) | `r2_08` `large` (`4.20M`) & `max` (`70.04M` weights) | **`val = 1.0049 nats/c`** (`oasst2` @ `8.1x`); **`val = 0.9889` / `test = 1.0283`** (`70M` `simplewiki`) | Multi-epoch generalization elbow (`8.1x` vs. `45.2x` passes) on `4,768` human conversation trees + single-pass `70M`-weight scaling |
-| [`grpo/`](grpo/README.md) | [`models/grpo.sel`](../models/grpo.sel) on `r2_08` (`4.20M` weights) | Live GPU update `kl = 0.0013`, validation-gated rollback, contextual `(u_t, a_t, u_{t+1})` probe | Continual critic-free clipped GRPO + Schulman reverse-KL + SFT anchor replay driven by user-prediction F1 and contextual human reaction dynamics |
+| Study | Model & corpus | Seeds | Result (`float64` referee) | Scope & controls |
+| --- | --- | --- | --- | --- |
+| [`plays/`](plays/README.md) | `r2_08` `large` (`4.20M` weights) on `113` CC0 plays | single run | `val = 1.165 nats/c` @ `2.71x` passes (`03:48`); `1.351` @ `14.8x` (`test = 1.270`) | `CC0-1.0`-verified Standard Ebooks Drama (`41,717` dialogue blocks) and greedy LZ77 splice breakdown of 3 REPL turns |
+| [`oasst2/`](oasst2/README.md) | `r2_08` `large` (`4.20M`) on `oasst2`; `max` (`70.04M`) on `simplewiki` | single run | `oasst2` `val = 1.005` @ `8.1x`; `simplewiki` `0.20`-pass `val = 0.989`, `test = 1.028` | `oasst2` multi-epoch curve (`4,768` trees) plus a separate `0.20`-pass `70.04M` throughput run on a different corpus |
+| [`grpo/`](grpo/README.md) | [`models/grpo.sel`](../models/grpo.sel) on `r2_08` (`4.20M` weights) | mechanism only | **Implemented; no measured policy-improvement effect yet** | Dual-group advantage specification (`bigbabytalk/grpo.py`), contextual reaction scorer, and differential unit tests; shuffled-reward control pending |
 
 ---
 
 ## Down to silicon
 
-| Study | Student & target | Headline result | What it tests |
-| --- | --- | --- | --- |
-| [`silicon/`](silicon/README.md) | [`models/taught.sel`](../models/taught.sel) (`34,112` weights, `L=16`) | **`1.483 -> 1.430 nats/c`** in both `float64` & `Q5.11` (`97.0%` top-1 parity, `26/28` ECP5 DSPs) | `0.5 xent + 0.5 soft_xent` distillation exported to Q5.11 hex and verified byte-for-byte on unmodified `talk_lm.v` across `qref.py`, Icarus Verilog, and [`owaveform`](https://github.com/tjamescouch/owaveform) |
+| Study | Student & target | Seeds | Result | Scope & controls |
+| --- | --- | --- | --- | --- |
+| [`silicon/`](silicon/README.md) | [`models/taught.sel`](../models/taught.sel) (`34,112` weights, `L=16`) | single run | `1.483 -> 1.430 nats/c` in `float64` & `Q5.11` (`97.0%` top-1 agreement) | Soft distillation from a 2-layer `char.sel` teacher into unmodified `talk_lm.v`, checked byte-for-byte in `qref.py`, Icarus Verilog, and [`owaveform`](https://github.com/tjamescouch/owaveform) |

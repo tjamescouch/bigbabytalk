@@ -503,7 +503,7 @@ def render_oasst2_curve(ckpt_oasst2_dir: Path, out_png: Path) -> Path:
     ax1.set_xlim(0.0, 60.5)
     ax1.set_ylabel("Cross-entropy (nats / char)", fontsize=9.8)
     ax1.set_title(
-        "1-hour M3 Ultra metal-f32 on 100% human OpenAssistant OASST2: r2_08 large (4,201,816 weights, L=256, V=2048)",
+        "1-hour M3 Ultra metal-f32 on OpenAssistant OASST2: r2_08 large (4,201,816 weights, L=256, V=2048)",
         fontsize=10.1,
         fontweight="bold",
         loc="left",
@@ -1160,10 +1160,10 @@ def main(argv: list[str] | None = None) -> int:
         po_png = render_provenance_figure(
             session_oasst2,
             Path(args.prov_oasst2_out),
-            title="OpenAssistant OASST2 (100% human dialogue, 4.20M weights, 45.2x passes) — verbatim spans & splice seams",
+            title="OpenAssistant OASST2 (card-labeled human trees, 4.20M weights, 45.2x passes) — verbatim spans & splice seams",
             subtitle=(
-                "Shaded against all 15,373,734 human training chars (4,768 English trees, Apache-2.0). Despite 45.2 passes (val 1.0049 -> 1.2484),\n"
-                "0% of reply chars hit >= 48c verbatim runs (max = 38c) and 97.0%-100% of 32-grams are novel; high-entropy Q&A splices every 4-15 chars."
+                "Shaded against all 15,373,734 training chars (4,768 English trees, Apache-2.0). At 45.2 passes (val 1.005 -> 1.248),\n"
+                "0% of reply chars hit >= 48c verbatim runs (max = 38c) and 97.0%-100% of 32-grams are novel across these 5 turns."
             ),
             amber_legend="32-47 chars (boilerplate phrase; max = 38c)",
             red_legend=">= 48 chars (0% across all 5 turns)",
