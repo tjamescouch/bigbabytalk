@@ -602,11 +602,146 @@ def render_ladder_a2_prelim_figure(
     return out_png
 
 
+def render_epochs_control_figure(out_png: Path) -> Path:
+    """Render `results/epochs/blind50_control.png`:
+      Left : Max verbatim LCS (`mean ± std`) across `400` held-out TinyStories
+             stories (full and length-matched ~295-char continuations) beside
+             `prompts/blind_50.txt` greedy and 3-seed sampled continuations against
+             both `T_train400` (`392.0M` c) and `T_valid` (`21.5M` c).
+      Right: Fraction of passages with `LCS >= 48` chars and mean novel 32-gram %
+             comparing seen vs. unseen models and untouched held-out stories.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 5.25), dpi=180)
+    fig.patch.set_facecolor("white")
+
+    groups = [
+        "400 held-out stories\n(full, ~800c, unseen)",
+        "400 held-out stories\n(len-matched, ~290c, unseen)",
+        "train400 (2.41x passes)\nblind_50 greedy (n=50)",
+        "train400 (2.41x passes)\nblind_50 sampled (3x50)",
+        "valid (45.2x passes)\nblind_50 greedy (n=50)",
+        "valid (45.2x passes)\nblind_50 sampled (3x50)",
+    ]
+    # Against T_train400 (392.0M chars): train400 is SEEN, valid is UNSEEN
+    lcs_392 = [73.7, 53.5, 52.4, 48.8, 55.3, 49.6]
+    std_392 = [23.1, 16.3, 15.3, 15.1, 18.0, 15.3]
+    # Against T_valid (21.5M chars): valid is SEEN, train400 is UNSEEN
+    lcs_21 = [59.5, 41.9, 45.6, 41.1, 49.0, 43.1]
+    std_21 = [17.5, 13.3, 13.5, 12.0, 16.3, 13.5]
+
+    y = np.arange(len(groups))[::-1]
+    h = 0.34
+    ax1.axvline(48.0, color="#dc2626", lw=1.1, ls="--", zorder=2, label="PLAN.md 48-char LCS threshold")
+    ax1.barh(
+        y + h * 0.52,
+        lcs_392,
+        xerr=std_392,
+        height=h,
+        color="#0f766e",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        error_kw={"ecolor": "#115e59", "elinewidth": 1.0, "capsize": 2.6},
+        label="Against 392.0M-char train400 split",
+        zorder=4,
+    )
+    ax1.barh(
+        y - h * 0.52,
+        lcs_21,
+        xerr=std_21,
+        height=h,
+        color="#3b82f6",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        error_kw={"ecolor": "#1e3a8a", "elinewidth": 1.0, "capsize": 2.6},
+        label="Against 21.5M-char valid split",
+        zorder=3,
+    )
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(groups, fontsize=8.0, color="#0f172a")
+    ax1.set_xlim(0.0, 112.0)
+    ax1.set_xlabel("Max verbatim substring length LCS (chars, mean ± across-passage std)", fontsize=8.7)
+    ax1.set_title(
+        "1. Max verbatim LCS: held-out stories vs. 50 blind prompts",
+        fontsize=9.1,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax1.grid(True, axis="x", alpha=0.25)
+    ax1.legend(loc="lower right", fontsize=7.3, framealpha=0.95)
+
+    # Right panel: % passages >= 48c (against 392.0M vs 21.5M) on length-matched ~290c passages
+    short_labels = [
+        "400 held-out\n(len-matched)",
+        "train400 (2.4x)\nsampled (3x50)",
+        "valid (45.2x)\nsampled (3x50)",
+        "train400 (2.4x)\ngreedy (n=50)",
+        "valid (45.2x)\ngreedy (n=50)",
+    ]
+    ge48_392 = [60.5, 48.0, 50.0, 70.0, 62.0]  # train400 seen, valid unseen
+    ge48_21 = [27.8, 24.7, 33.3, 46.0, 48.0]   # valid seen, train400 unseen
+    x = np.arange(len(short_labels))
+    w = 0.35
+    b1 = ax2.bar(
+        x - w * 0.52,
+        ge48_392,
+        width=w,
+        color="#0f766e",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        label="Against 392.0M-char train400 (60.5% of held-out >= 48c)",
+    )
+    b2 = ax2.bar(
+        x + w * 0.52,
+        ge48_21,
+        width=w,
+        color="#3b82f6",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        label="Against 21.5M-char valid (27.8% of held-out >= 48c)",
+    )
+    for bar, pct in zip(b1, ge48_392):
+        ax2.text(bar.get_x() + bar.get_width() * 0.5, pct + 1.4, f"{pct:.0f}%", ha="center", va="bottom", fontsize=7.5, color="#115e59", fontweight="bold")
+    for bar, pct in zip(b2, ge48_21):
+        ax2.text(bar.get_x() + bar.get_width() * 0.5, pct + 1.4, f"{pct:.0f}%", ha="center", va="bottom", fontsize=7.5, color="#1e3a8a", fontweight="bold")
+
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(short_labels, fontsize=7.9, color="#0f172a")
+    ax2.set_ylim(0.0, 88.0)
+    ax2.set_ylabel("Passages with max verbatim LCS >= 48 chars (%)", fontsize=8.8)
+    ax2.set_title(
+        "2. Passages with LCS >= 48 chars (% on ~290c slices)",
+        fontsize=9.1,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax2.grid(True, axis="y", alpha=0.25)
+    ax2.legend(loc="upper left", fontsize=7.3, framealpha=0.95)
+
+    fig.suptitle(
+        "Phase 2 control (results/epochs/): 400 untouched held-out stories vs. 50 blind prompts (greedy & 3-seed sampled)",
+        fontsize=10.2,
+        fontweight="bold",
+        y=0.985,
+    )
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.945])
+    fig.savefig(out_png)
+    plt.close(fig)
+    return out_png
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Render results/ gallery figures")
     ap.add_argument("--a2-out", default=str(REPO_ROOT / "results" / "ladder" / "a2_prelim.png"))
     ap.add_argument("--grpo-out", default=str(REPO_ROOT / "results" / "grpo" / "grpo.png"))
     ap.add_argument("--silicon-out", default=str(REPO_ROOT / "results" / "silicon" / "silicon.png"))
+    ap.add_argument("--epochs-control-out", default=str(REPO_ROOT / "results" / "epochs" / "blind50_control.png"))
     ap.add_argument(
         "--live-checkpoints",
         action="store_true",
@@ -619,9 +754,11 @@ def main(argv: list[str] | None = None) -> int:
     a2_png = render_ladder_a2_prelim_figure(Path(args.a2_out), live_ckpt_root=ckpt_root)
     g_png = render_grpo_figure(Path(args.grpo_out))
     s_png = render_silicon_figure(Path(args.silicon_out))
+    e_png = render_epochs_control_figure(Path(args.epochs_control_out))
     print(f"Wrote Ladder A2 fig  -> {a2_png}")
     print(f"Wrote GRPO figure    -> {g_png}")
     print(f"Wrote Silicon figure -> {s_png}")
+    print(f"Wrote Epochs control -> {e_png}")
 
     if args.all:
         from experiments import plot_prototyping, trace_provenance
