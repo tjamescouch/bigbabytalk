@@ -158,6 +158,13 @@ python -m bigbabytalk family-receipt --steps 850 --schedule-steps 850 --batch 24
 # 8. Sweep unchunked sel2metal convergence variations on Apple Silicon GPU (Round 2 default; --round 1 for Round 1)
 python3 experiments/sweep_sel2metal.py --suite quick --verify-numpy
 python3 experiments/sweep_sel2metal.py --suite all --verify-numpy
+
+# 9. Train r2_08 (ALiBi + RMSNorm + SwiGLU) for 1 wall-clock hour + drop into interactive streaming chat
+python3 experiments/train_and_chat.py --minutes 60
+python3 experiments/fetch_tinystories.py --max-mb 400
+python3 experiments/train_and_chat.py --corpus train --max-mb 400 --minutes 60
+python3 experiments/train_and_chat.py --corpus full --minutes 60
+python3 experiments/train_and_chat.py --chat-only --ckpt checkpoints/chat_r2_08
 ```
 
 ## Native Apple Silicon Metal compilation target (`sel2metal`)

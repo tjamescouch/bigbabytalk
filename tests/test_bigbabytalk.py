@@ -952,6 +952,87 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
             self.assertIn("[chat history cleared]", transcript)
             self.assertIn("Bye!", transcript)
 
+    def test_large_corpus_streaming_and_fetch_script(self) -> None:
+        from bigbabytalk.chat import (
+            CORPUS_TIERS,
+            TINYSTORIES_TRAIN_EXPECTED_BYTES,
+            TINYSTORIES_TRAIN_SHA256,
+            _iter_clean_stories_streaming,
+            _resolve_shards_subdir,
+            normalize_corpus_tier,
+        )
+        from bigbabytalk.corpus import story_sha256
+        from experiments import fetch_tinystories, train_and_chat
+
+        self.assertEqual(normalize_corpus_tier("full"), "train")
+        self.assertEqual(normalize_corpus_tier("train"), "train")
+        self.assertEqual(normalize_corpus_tier("valid"), "valid")
+        self.assertEqual(CORPUS_TIERS["train"]["sha256"], TINYSTORIES_TRAIN_SHA256)
+        self.assertEqual(CORPUS_TIERS["train"]["bytes"], TINYSTORIES_TRAIN_EXPECTED_BYTES)
+
+        base_work = Path("/tmp/mock_work")
+        self.assertEqual(
+            _resolve_shards_subdir(base_work, vocab_size=1024, corpus_tier="valid", max_mb=None, explicit_input=None),
+            base_work / "shards_v1024",
+        )
+        self.assertEqual(
+            _resolve_shards_subdir(base_work, vocab_size=1024, corpus_tier="train", max_mb=None, explicit_input=None),
+            base_work / "shards_train_v1024",
+        )
+        self.assertEqual(
+            _resolve_shards_subdir(base_work, vocab_size=1024, corpus_tier="train", max_mb=400.0, explicit_input=None),
+            base_work / "shards_train_400mb_v1024",
+        )
+        self.assertEqual(
+            train_and_chat.resolve_default_ckpt(None, "full").name,
+            "chat_r2_08_train",
+        )
+        self.assertEqual(
+            train_and_chat.resolve_default_ckpt(None, "valid").name,
+            "chat_r2_08",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            eot_file = td_p / "stream_stories.txt"
+            raw_stories = [
+                f"Once upon a time, little squirrel {k} gathered shiny acorns in the sunny meadow and shared them."
+                for k in range(80)
+            ]
+            eot_file.write_text("\n<|endoftext|>\n".join(raw_stories) + "\n<|endoftext|>\n", encoding="utf-8")
+            leak_set = {story_sha256(raw_stories[3]), story_sha256(raw_stories[11])}
+
+            streamed_all = list(
+                _iter_clean_stories_streaming(eot_file, leak_set, max_bytes=None, chunk_bytes=257)
+            )
+            self.assertEqual(streamed_all.count(None), 2)
+            kept_all = [s for s in streamed_all if s is not None]
+            self.assertEqual(len(kept_all), 78)
+
+            # Truncating mid-story via max_bytes drops any incomplete trailing fragment cleanly
+            cap_bytes = len(("\n<|endoftext|>\n".join(raw_stories[:20])).encode("utf-8")) + 25
+            streamed_cap = [
+                s for s in _iter_clean_stories_streaming(eot_file, set(), max_bytes=cap_bytes, chunk_bytes=199)
+                if s is not None
+            ]
+            self.assertEqual(streamed_cap, raw_stories[:20])
+
+            # Offline end-to-end check of experiments/fetch_tinystories.py (--input + --ladder-shards)
+            rc = fetch_tinystories.main(
+                [
+                    "--input",
+                    str(eot_file),
+                    "--vocab-size",
+                    "300",
+                    "--work-dir",
+                    str(td_p / "chat_work"),
+                    "--ladder-shards",
+                    str(td_p / "ladder_shards"),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((td_p / "ladder_shards" / "corpus.meta.json").exists())
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal

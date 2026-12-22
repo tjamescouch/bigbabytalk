@@ -3,15 +3,19 @@
 for a wall-clock budget (`--minutes 60` default) and drop directly into an
 interactive streaming chat REPL.
 
-Works seamlessly across:
-  - Apple Silicon Metal GPUs (`sel2metal --backend metal-f32`, auto-detected)
-  - Linux / CUDA GPUs (e.g., an external `inference` GPU box via PyTorch or JAX, auto-detected)
-  - CPU fallback (`sel2metal --backend cpu`, PyTorch CPU, or JAX CPU)
+Corpus scale options:
+  - `--corpus valid` (default): 22.5 MB `TinyStoriesV2-GPT4-valid.txt` (~27.6k stories)
+  - `--corpus train --max-mb 400`: streams first 400 MB of `TinyStoriesV2-GPT4-train.txt`
+    (~490k stories, ~2.5-3 passes in 1 hour on M3 Ultra Metal)
+  - `--corpus train` (or `--corpus full`): full 2.23 GB `TinyStoriesV2-GPT4-train.txt`
+    (~2.7M stories, strictly < 1 single pass in 1 hour)
+  - `--input /path/to/text.txt`: any custom local text corpus
 
 Examples:
   python3 experiments/train_and_chat.py --minutes 60
+  python3 experiments/train_and_chat.py --corpus train --max-mb 400 --minutes 60
+  python3 experiments/train_and_chat.py --corpus full --minutes 60
   python3 experiments/train_and_chat.py --chat-only --ckpt checkpoints/chat_r2_08
-  python3 experiments/train_and_chat.py --preset tiny --minutes 1
 """
 from __future__ import annotations
 
@@ -26,6 +30,7 @@ if str(REPO_ROOT) not in sys.path:
 from bigbabytalk.chat import (  # noqa: E402
     CHAT_PRESETS,
     load_chat_bundle,
+    normalize_corpus_tier,
     run_chat_repl,
     train_r2_08_for_chat,
 )
@@ -40,7 +45,19 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
         "--preset",
         choices=tuple(CHAT_PRESETS.keys()),
         default="medium",
-        help="Model size preset: medium (default, 2.17M params, L=192), a0 (1.72M, L=128), large (4.20M, L=256), or tiny (165K)",
+        help="Model size preset: medium (default, 2.17M params, L=192), a0 (1.72M, L=128), large (4.20M, L=256), xlarge (10.9M, L=256), or tiny (165K)",
+    )
+    ap.add_argument(
+        "--corpus",
+        choices=("valid", "train", "full"),
+        default="valid",
+        help="TinyStories split: 'valid' (22.5 MB, fast default) or 'train'/'full' (2.23 GB single-pass GPT-4 train split)",
+    )
+    ap.add_argument(
+        "--max-mb",
+        type=float,
+        default=None,
+        help="Optional size cap in MB (e.g. '--corpus train --max-mb 400' streams 400 MB via HTTP Range for ~3 passes/hr)",
     )
     ap.add_argument(
         "--minutes",
@@ -62,7 +79,7 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
     ap.add_argument(
         "--input",
         default=None,
-        help="Optional path to TinyStories text corpus (auto-downloads & SHA-256 verifies 22.5 MB TinyStories if omitted)",
+        help="Optional path to custom local text corpus (overrides --corpus)",
     )
     ap.add_argument(
         "--work-dir",
@@ -71,8 +88,8 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--ckpt",
-        default=str(REPO_ROOT / "checkpoints" / "chat_r2_08"),
-        help="Checkpoint directory for atomic save/resume and chat weights",
+        default=None,
+        help="Checkpoint directory (defaults to checkpoints/chat_r2_08 for valid, checkpoints/chat_r2_08_train for train/full)",
     )
     ap.add_argument("--vocab-size", type=int, default=None, help="Override BPE vocabulary size")
     ap.add_argument("--context", type=int, default=None, help="Override context window L (in BPE tokens)")
@@ -105,8 +122,17 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
     return ap
 
 
+def resolve_default_ckpt(ckpt_arg: str | None, corpus_arg: str) -> Path:
+    if ckpt_arg is not None:
+        return Path(ckpt_arg)
+    tier = normalize_corpus_tier(corpus_arg)
+    if tier == "train":
+        return REPO_ROOT / "checkpoints" / "chat_r2_08_train"
+    return REPO_ROOT / "checkpoints" / "chat_r2_08"
+
+
 def run_from_args(args: argparse.Namespace) -> int:
-    ckpt_dir = Path(args.ckpt)
+    ckpt_dir = resolve_default_ckpt(args.ckpt, args.corpus)
     if args.chat_only:
         params, bpe, meta = load_chat_bundle(
             ckpt_dir,
@@ -132,6 +158,8 @@ def run_from_args(args: argparse.Namespace) -> int:
         ckpt_dir=ckpt_dir,
         work_dir=Path(args.work_dir),
         explicit_input=args.input,
+        corpus_tier=args.corpus,
+        max_mb=args.max_mb,
         backend=args.backend,
         sel2metal_bin=args.sel2metal,
         vocab_override=args.vocab_size,

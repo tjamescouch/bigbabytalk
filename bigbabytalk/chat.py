@@ -60,13 +60,39 @@ from .metal import (
 )
 from .rungs import RungSpec, nats_to_bpc, param_shapes
 
-# Pinned TinyStories 22.5 MB corpus (identical URL & SHA-256 to sel/src/sel/data.py)
+# Pinned TinyStories corpora at revision f54c09fd23315a6f9c86f9dc80f725de7d8f9c64:
+#   - 'valid': 22.5 MB (27,630 stories, identical to sel/src/sel/data.py)
+#   - 'train' / 'full': 2.23 GB (2,227,753,162 bytes, ~2.7M GPT-4 stories for single-pass runs)
 TINYSTORIES_URL = (
     "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/"
     "f54c09fd23315a6f9c86f9dc80f725de7d8f9c64/TinyStoriesV2-GPT4-valid.txt"
 )
 TINYSTORIES_SHA256 = "6874bae9a4c1a4e7edcf0e53b86c17817e9cf881fc75ff2368da457b80c0585d"
 TINYSTORIES_EXPECTED_BYTES = 22_502_601
+
+TINYSTORIES_TRAIN_URL = (
+    "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/"
+    "f54c09fd23315a6f9c86f9dc80f725de7d8f9c64/TinyStoriesV2-GPT4-train.txt"
+)
+TINYSTORIES_TRAIN_SHA256 = "6418d412de72888f52b5142c761ac21a582f7d1166f0bfbdb5f03ccfdec90443"
+TINYSTORIES_TRAIN_EXPECTED_BYTES = 2_227_753_162
+
+CORPUS_TIERS: dict[str, dict] = {
+    "valid": {
+        "filename": "tinystories.txt",
+        "url": TINYSTORIES_URL,
+        "sha256": TINYSTORIES_SHA256,
+        "bytes": TINYSTORIES_EXPECTED_BYTES,
+        "label": "TinyStoriesV2-GPT4-valid (22.5 MB, ~27.6k stories)",
+    },
+    "train": {
+        "filename": "tinystories_train.txt",
+        "url": TINYSTORIES_TRAIN_URL,
+        "sha256": TINYSTORIES_TRAIN_SHA256,
+        "bytes": TINYSTORIES_TRAIN_EXPECTED_BYTES,
+        "label": "TinyStoriesV2-GPT4-train (2.23 GB, ~2.7M stories)",
+    },
+}
 
 CHAT_END_TAG = "<|end|>"
 STOP_STRINGS: tuple[str, ...] = (CHAT_END_TAG, "\nUser:", "\nYou:")
@@ -330,64 +356,150 @@ def init_r2_08_params(spec: RungSpec, vocab_size: int, seed: int = 0) -> dict[st
 
 # ------------------------------------------------------------------ Corpus download & Story-Chat SFT synthesis
 
+def normalize_corpus_tier(corpus_tier: str = "valid") -> str:
+    key = (corpus_tier or "valid").strip().lower()
+    if key == "full":
+        return "train"
+    if key not in CORPUS_TIERS:
+        raise ValueError(f"Unknown --corpus {corpus_tier!r}; expected 'valid', 'train', or 'full'")
+    return key
+
+
 def ensure_tinystories_file(
     explicit_input: str | Path | None = None,
     cache_path: Path | None = None,
+    *,
+    corpus_tier: str = "valid",
+    max_mb: float | None = None,
 ) -> Path:
-    """Locate or auto-download `TinyStoriesV2-GPT4-valid.txt` with SHA-256 verification."""
+    """Locate or auto-download TinyStories (`valid` 22.5 MB or `train` 2.23 GB).
+
+    When `max_mb` is set on `train` and the full 2.23 GB file is not yet cached,
+    streams only the first `max_mb` megabytes via HTTP `Range` and trims cleanly
+    at the last `<|endoftext|>` boundary so single-pass 1-hour runs start in seconds.
+    """
     if explicit_input is not None:
         p = Path(explicit_input).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"--input corpus not found: {p}")
         return p
 
-    default_cache = Path(
-        os.environ.get("SEL_DATA_DIR", str(Path.home() / ".cache" / "sel"))
-    ).expanduser() / "tinystories.txt"
-    target = Path(cache_path).expanduser() if cache_path is not None else default_cache
+    tier = normalize_corpus_tier(corpus_tier)
+    spec = CORPUS_TIERS[tier]
+    cache_root = Path(os.environ.get("SEL_DATA_DIR", str(Path.home() / ".cache" / "sel"))).expanduser()
+    full_cache = cache_root / spec["filename"]
 
-    for cand in (target, default_cache, PACKAGE_ROOT / "artifacts" / "chat_r2_08" / "tinystories.txt"):
-        if cand.exists() and cand.stat().st_size > 1_000_000:
+    max_bytes = int(round(float(max_mb) * 1_000_000)) if (max_mb is not None and float(max_mb) > 0) else None
+    if max_bytes is not None and max_bytes >= int(spec["bytes"]):
+        max_bytes = None
+
+    # If the full file is already on disk, return it directly (sharding will cap at max_bytes).
+    if cache_path is None and full_cache.exists() and full_cache.stat().st_size >= int(spec["bytes"]) - 1024:
+        return full_cache
+
+    if max_bytes is not None:
+        mb_tag = int(round(max_bytes / 1_000_000))
+        stem = Path(spec["filename"]).stem
+        default_target = cache_root / f"{stem}_{mb_tag}mb.txt"
+        target = Path(cache_path).expanduser() if cache_path is not None else default_target
+        if target.exists() and target.stat().st_size >= int(max_bytes * 0.90):
+            return target
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(".part")
+        print(
+            f"[corpus] streaming first {max_bytes / 1e6:.1f} MB of {spec['label']} -> {target}",
+            flush=True,
+        )
+        headers = {
+            "User-Agent": "bigbabytalk/0.1 (Selection Calculus chat trainer)",
+            "Range": f"bytes=0-{max_bytes - 1}",
+        }
+        req = urllib.request.Request(spec["url"], headers=headers)
+        downloaded = 0
+        last_print = 0.0
+        t0 = time.time()
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out_f:
+            while downloaded < max_bytes:
+                want = min(256 * 1024, max_bytes - downloaded)
+                chunk = resp.read(want)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                downloaded += len(chunk)
+                now = time.time()
+                if now - last_print >= 1.0:
+                    pct = 100.0 * downloaded / max(1, max_bytes)
+                    mb_s = (downloaded / 1e6) / max(1e-3, now - t0)
+                    print(
+                        f"         {downloaded / 1e6:6.1f} / {max_bytes / 1e6:.1f} MB ({pct:4.1f}%, {mb_s:.1f} MB/s)",
+                        flush=True,
+                    )
+                    last_print = now
+
+        # Trim incomplete trailing story cleanly at the last <|endoftext|> marker
+        with open(tmp_path, "rb+") as fh:
+            fh.seek(max(0, downloaded - 65536))
+            tail_start = fh.tell()
+            tail_bytes = fh.read()
+            marker = b"<|endoftext|>"
+            cut = tail_bytes.rfind(marker)
+            if cut != -1:
+                fh.truncate(tail_start + cut + len(marker))
+        os.replace(tmp_path, target)
+        print(
+            f"[corpus] saved story-aligned slice ({target.stat().st_size / 1e6:.1f} MB) in {time.time() - t0:.1f}s",
+            flush=True,
+        )
+        return target
+
+    target = Path(cache_path).expanduser() if cache_path is not None else full_cache
+    candidates = [target, full_cache]
+    if tier == "valid":
+        candidates.append(PACKAGE_ROOT / "artifacts" / "chat_r2_08" / "tinystories.txt")
+    for cand in candidates:
+        if cand.exists() and cand.stat().st_size >= int(spec["bytes"]) - 1024:
             return cand
 
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_suffix(".part")
+    exp_bytes = int(spec["bytes"])
     print(
-        f"[corpus] downloading TinyStories ({TINYSTORIES_EXPECTED_BYTES / 1e6:.1f} MB) -> {target}",
+        f"[corpus] downloading {spec['label']} ({exp_bytes / 1e6:.1f} MB) -> {target}",
         flush=True,
     )
     req = urllib.request.Request(
-        TINYSTORIES_URL,
+        spec["url"],
         headers={"User-Agent": "bigbabytalk/0.1 (Selection Calculus chat trainer)"},
     )
     hasher = hashlib.sha256()
     downloaded = 0
     last_print = 0.0
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as out_f:
-        total_hdr = int(resp.headers.get("Content-Length") or TINYSTORIES_EXPECTED_BYTES)
+    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out_f:
+        total_hdr = int(resp.headers.get("Content-Length") or exp_bytes)
         while True:
-            chunk = resp.read(256 * 1024)
+            chunk = resp.read(512 * 1024)
             if not chunk:
                 break
             out_f.write(chunk)
             hasher.update(chunk)
             downloaded += len(chunk)
             now = time.time()
-            if now - last_print >= 1.0:
+            if now - last_print >= 1.5:
                 pct = 100.0 * downloaded / max(1, total_hdr)
                 mb_s = (downloaded / 1e6) / max(1e-3, now - t0)
                 print(
-                    f"         {downloaded / 1e6:5.1f} / {total_hdr / 1e6:.1f} MB ({pct:4.1f}%, {mb_s:.1f} MB/s)",
+                    f"         {downloaded / 1e6:6.1f} / {total_hdr / 1e6:.1f} MB ({pct:4.1f}%, {mb_s:.1f} MB/s)",
                     flush=True,
                 )
                 last_print = now
 
     digest = hasher.hexdigest()
-    if digest != TINYSTORIES_SHA256:
+    if digest != spec["sha256"]:
         tmp_path.unlink(missing_ok=True)
         raise ValueError(
-            f"SHA-256 mismatch on downloaded TinyStories: expected {TINYSTORIES_SHA256}, got {digest}"
+            f"SHA-256 mismatch on downloaded {tier} TinyStories: expected {spec['sha256']}, got {digest}"
         )
     os.replace(tmp_path, target)
     print(f"[corpus] verified SHA-256 ({digest[:16]}...) in {time.time() - t0:.1f}s", flush=True)
@@ -620,18 +732,105 @@ class PreparedChatWorkspace:
         return np.memmap(path, dtype=np.uint16, mode="r", shape=(int(n_tokens),))
 
 
+def _iter_clean_stories_streaming(
+    src_path: Path,
+    excluded_hashes: set[str],
+    *,
+    max_bytes: int | None = None,
+    apply_leak_filter: bool = True,
+    chunk_bytes: int = 8 * 1024 * 1024,
+):
+    """Stream normalized, deduplicated stories from arbitrarily large (2.23 GB+) files in O(1) RAM."""
+    from .corpus import FOLD
+
+    bytes_read = 0
+    carry = ""
+    saw_eot = False
+    with open(src_path, "rb") as fh:
+        while True:
+            if max_bytes is not None and bytes_read >= max_bytes:
+                break
+            to_read = chunk_bytes if max_bytes is None else min(chunk_bytes, max_bytes - bytes_read)
+            raw_b = fh.read(to_read)
+            if not raw_b:
+                break
+            bytes_read += len(raw_b)
+            txt = carry + raw_b.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            for a, b in FOLD.items():
+                if a in txt:
+                    txt = txt.replace(a, b)
+            if "<|endoftext|>" in txt:
+                saw_eot = True
+                parts = txt.split("<|endoftext|>")
+            elif not saw_eot:
+                parts = re.split(r"\n\s*\n", txt)
+            else:
+                carry = txt
+                continue
+            carry = parts[-1]
+            for piece in parts[:-1]:
+                st = piece.strip()
+                if not st:
+                    continue
+                if apply_leak_filter and excluded_hashes and story_sha256(st) in excluded_hashes:
+                    yield None
+                else:
+                    yield st
+
+    # Flush final trailing story only when reading to physical EOF (never half-cut max_bytes tail)
+    if carry.strip() and (max_bytes is None or bytes_read < max_bytes):
+        st = carry.strip()
+        if apply_leak_filter and excluded_hashes and story_sha256(st) in excluded_hashes:
+            yield None
+        else:
+            yield st
+
+
+def _resolve_shards_subdir(
+    work_dir: Path,
+    *,
+    vocab_size: int,
+    corpus_tier: str,
+    max_mb: float | None,
+    explicit_input: str | Path | None,
+) -> Path:
+    """Choose a collision-free shard directory (preserving `shards_v{V}` for default `valid`)."""
+    tier = normalize_corpus_tier(corpus_tier)
+    mb_suffix = f"_{int(round(float(max_mb)))}mb" if (max_mb is not None and float(max_mb) > 0) else ""
+    if explicit_input is not None:
+        p = Path(explicit_input).expanduser().resolve()
+        h8 = hashlib.sha256(str(p).encode("utf-8")).hexdigest()[:8]
+        return work_dir / f"shards_{p.stem[:16]}_{h8}{mb_suffix}_v{int(vocab_size)}"
+    if tier == "valid" and not mb_suffix:
+        return work_dir / f"shards_v{int(vocab_size)}"
+    return work_dir / f"shards_{tier}{mb_suffix}_v{int(vocab_size)}"
+
+
 def prepare_chat_workspace(
     *,
     work_dir: Path,
     vocab_size: int = 1024,
     explicit_input: str | Path | None = None,
+    corpus_tier: str = "valid",
+    max_mb: float | None = None,
     val_stories_target: int = 400,
     test_stories_target: int = 400,
     seed: int = 0,
 ) -> PreparedChatWorkspace:
-    """Prepare or reload cached leak-free `train`, `val`, `test`, and `chat_sft` uint16 shards."""
+    """Prepare or reload cached leak-free `train`, `val`, `test`, and `chat_sft` uint16 shards.
+
+    Automatically switches to a two-pass O(1)-memory streaming encoder for large
+    corpora (`> 64 MB`, such as `--corpus train` up to 2.23 GB).
+    """
     work_dir = Path(work_dir)
-    shards_dir = work_dir / f"shards_v{int(vocab_size)}"
+    tier = normalize_corpus_tier(corpus_tier)
+    shards_dir = _resolve_shards_subdir(
+        work_dir,
+        vocab_size=vocab_size,
+        corpus_tier=tier,
+        max_mb=max_mb,
+        explicit_input=explicit_input,
+    )
     meta_path = shards_dir / "workspace.meta.json"
     bpe_path = shards_dir / "bpe.json"
 
@@ -667,11 +866,181 @@ def prepare_chat_workspace(
                 dropped_leaks=int(meta["dropped_leaks"]),
             )
 
-    src_path = ensure_tinystories_file(explicit_input)
+    src_path = ensure_tinystories_file(explicit_input, corpus_tier=tier, max_mb=max_mb)
+    max_bytes = int(round(float(max_mb) * 1_000_000)) if (max_mb is not None and float(max_mb) > 0) else None
+    eff_bytes = min(src_path.stat().st_size, max_bytes) if max_bytes is not None else src_path.stat().st_size
+
     t0 = time.time()
-    print(f"[prep] reading and filtering leaks from {src_path} ...", flush=True)
     excluded = load_excluded_hashes()
-    raw_text = src_path.read_text(encoding="utf-8", errors="replace")
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    train_bin = shards_dir / "train.u16.bin"
+    val_bin = shards_dir / "val.u16.bin"
+    test_bin = shards_dir / "test.u16.bin"
+    chat_train_bin = shards_dir / "chat_train.u16.bin"
+    chat_val_bin = shards_dir / "chat_val.u16.bin"
+
+    # Fast streaming O(1)-RAM path for large corpora (> 64 MB, e.g. 2.23 GB TinyStories train)
+    if eff_bytes > 64_000_000:
+        from collections import deque
+
+        print(
+            f"[prep] streaming {eff_bytes / 1e6:.1f} MB from {src_path} (pass 1/2: leak filter & BPE sample) ...",
+            flush=True,
+        )
+        hold_total = val_stories_target + test_stories_target
+        tail_ring: deque[str] = deque(maxlen=hold_total)
+        bpe_sample_stories: list[str] = []
+        bpe_sample_chars = 0
+        bpe_char_cap = 10_000_000
+        sample_every = max(1, int(eff_bytes // max(1, bpe_char_cap)))
+        kept_count = 0
+        dropped = 0
+        for item in _iter_clean_stories_streaming(src_path, excluded, max_bytes=max_bytes, apply_leak_filter=True):
+            if item is None:
+                dropped += 1
+                continue
+            if len(tail_ring) == hold_total:
+                evicted = tail_ring.popleft()
+                if bpe_sample_chars < bpe_char_cap and (kept_count % sample_every == 0):
+                    bpe_sample_stories.append(evicted)
+                    bpe_sample_chars += len(evicted) + 2
+            tail_ring.append(item)
+            kept_count += 1
+
+        if kept_count < hold_total + 30:
+            raise ValueError(f"Corpus slice has too few stories ({kept_count}) for holdout={hold_total}")
+
+        n_train_stories = kept_count - hold_total
+        tail_list = list(tail_ring)
+        val_stories = tail_list[:val_stories_target]
+        test_stories = tail_list[val_stories_target:]
+        val_text = "\n\n".join(val_stories)
+        test_text = "\n\n".join(test_stories)
+
+        print(
+            f"[prep] learning byte-level BPE (V={vocab_size}) on {bpe_sample_chars:,}-char strided train sample ...",
+            flush=True,
+        )
+        sample_chat = synthesize_story_chat_blocks(bpe_sample_stories[:1500], seed=seed)
+        bpe_sample_txt = "\n\n".join(bpe_sample_stories) + "\n\n" + "\n\n".join(sample_chat[:1500])
+        bpe = BPETokenizer.train(bpe_sample_txt, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
+        bpe.save(bpe_path)
+
+        print(
+            f"[prep] pass 2/2: streaming {n_train_stories:,} train stories -> uint16 pretrain & Story-Chat SFT shards ...",
+            flush=True,
+        )
+        n_tr_tok = 0
+        n_ctr_tok = 0
+        n_tr_chars = 0
+        batch_stories: list[str] = []
+        seen_kept = 0
+        batch_idx = 0
+        last_log = time.time()
+        with open(train_bin, "wb") as f_tr, open(chat_train_bin, "wb") as f_ctr:
+            for item in _iter_clean_stories_streaming(src_path, excluded, max_bytes=max_bytes, apply_leak_filter=True):
+                if item is None:
+                    continue
+                if seen_kept >= n_train_stories:
+                    break
+                seen_kept += 1
+                batch_stories.append(item)
+                if len(batch_stories) >= 2500:
+                    raw_chunk = "\n\n".join(batch_stories) + "\n\n"
+                    n_tr_chars += len(raw_chunk)
+                    tr_ids = bpe.encode(raw_chunk).astype(np.uint16)
+                    f_tr.write(tr_ids.tobytes())
+                    n_tr_tok += int(tr_ids.shape[0])
+
+                    c_blocks = synthesize_story_chat_blocks(batch_stories, seed=seed + batch_idx)
+                    c_chunk = "\n\n".join(c_blocks) + "\n\n"
+                    ctr_ids = bpe.encode(c_chunk).astype(np.uint16)
+                    f_ctr.write(ctr_ids.tobytes())
+                    n_ctr_tok += int(ctr_ids.shape[0])
+                    batch_stories.clear()
+                    batch_idx += 1
+                    now = time.time()
+                    if now - last_log >= 2.5:
+                        pct = 100.0 * seen_kept / max(1, n_train_stories)
+                        print(
+                            f"         encoded {seen_kept:>9,} / {n_train_stories:,} stories ({pct:4.1f}%, {n_tr_tok / 1e6:.1f}M tok)",
+                            flush=True,
+                        )
+                        last_log = now
+
+            if batch_stories:
+                raw_chunk = "\n\n".join(batch_stories)
+                n_tr_chars += len(raw_chunk)
+                tr_ids = bpe.encode(raw_chunk).astype(np.uint16)
+                f_tr.write(tr_ids.tobytes())
+                n_tr_tok += int(tr_ids.shape[0])
+                c_blocks = synthesize_story_chat_blocks(batch_stories, seed=seed + batch_idx)
+                ctr_ids = bpe.encode("\n\n".join(c_blocks)).astype(np.uint16)
+                f_ctr.write(ctr_ids.tobytes())
+                n_ctr_tok += int(ctr_ids.shape[0])
+                batch_stories.clear()
+
+        chat_val_text = "\n\n".join(synthesize_story_chat_blocks(val_stories, seed=seed + 1))
+        n_va_tok = bpe.encode_to_memmap(val_text, val_bin)
+        n_te_tok = bpe.encode_to_memmap(test_text, test_bin)
+        n_cva_tok = bpe.encode_to_memmap(chat_val_text, chat_val_bin)
+        cpt = float(n_tr_chars) / max(1.0, float(n_tr_tok))
+        meta = {
+            "corpus_tier": tier,
+            "max_mb": max_mb,
+            "vocab_size": bpe.vocab_size,
+            "train_stories": n_train_stories,
+            "val_stories": len(val_stories),
+            "test_stories": len(test_stories),
+            "kept_stories": kept_count,
+            "dropped_leaks": dropped,
+            "train_chars": n_tr_chars,
+            "val_chars": len(val_text),
+            "test_chars": len(test_text),
+            "train_tokens": n_tr_tok,
+            "val_tokens": n_va_tok,
+            "test_tokens": n_te_tok,
+            "chat_train_tokens": n_ctr_tok,
+            "chat_val_tokens": n_cva_tok,
+            "chars_per_token": cpt,
+            "source_file": str(src_path),
+        }
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"[prep] ready in {time.time() - t0:.1f}s: {n_train_stories:,} train / {len(val_stories):,} val / "
+            f"{len(test_stories):,} test stories (dropped {dropped} babytalk leaks), "
+            f"V={bpe.vocab_size} ({cpt:.2f} chars/tok), {n_tr_tok:,} pretrain + {n_ctr_tok:,} chat-SFT tokens",
+            flush=True,
+        )
+        return PreparedChatWorkspace(
+            work_dir=shards_dir,
+            bpe=bpe,
+            train_bin=train_bin,
+            val_bin=val_bin,
+            test_bin=test_bin,
+            chat_train_bin=chat_train_bin,
+            chat_val_bin=chat_val_bin,
+            train_tokens=n_tr_tok,
+            val_tokens=n_va_tok,
+            test_tokens=n_te_tok,
+            chat_train_tokens=n_ctr_tok,
+            chat_val_tokens=n_cva_tok,
+            train_chars=n_tr_chars,
+            val_chars=len(val_text),
+            test_chars=len(test_text),
+            chars_per_token=cpt,
+            kept_stories=kept_count,
+            dropped_leaks=dropped,
+        )
+
+    print(f"[prep] reading and filtering leaks from {src_path} ...", flush=True)
+    with open(src_path, "rb") as fh:
+        raw_bytes = fh.read(max_bytes) if max_bytes is not None else fh.read()
+    if max_bytes is not None and len(raw_bytes) == max_bytes:
+        cut = raw_bytes.rfind(b"<|endoftext|>")
+        if cut != -1:
+            raw_bytes = raw_bytes[:cut]
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
     all_stories = split_stories(normalize_text(raw_text))
     # Only drop frozen babytalk stories when training on an external corpus (not babytalk itself)
     kept: list[str] = []
@@ -707,24 +1076,15 @@ def prepare_chat_workspace(
     chat_train_text = "\n\n".join(chat_train_blocks)
     chat_val_text = "\n\n".join(chat_val_blocks)
 
-    shards_dir.mkdir(parents=True, exist_ok=True)
     print(
         f"[prep] learning byte-level BPE (V={vocab_size}) strictly on train split ({len(train_text):,} chars) ...",
         flush=True,
     )
-    # Include a small slice of synthesized chat formatting in BPE training (strictly from train_stories!)
-    # so `User:`, `Baby:`, and `<|end|>` merge into crisp multi-char tokens without touching val/test.
     bpe_train_sample = train_text + "\n\n" + "\n\n".join(chat_train_blocks[: min(1500, len(chat_train_blocks))])
     bpe = BPETokenizer.train(bpe_train_sample, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
     bpe.save(bpe_path)
 
     print("[prep] encoding memory-mapped uint16 token shards ...", flush=True)
-    train_bin = shards_dir / "train.u16.bin"
-    val_bin = shards_dir / "val.u16.bin"
-    test_bin = shards_dir / "test.u16.bin"
-    chat_train_bin = shards_dir / "chat_train.u16.bin"
-    chat_val_bin = shards_dir / "chat_val.u16.bin"
-
     n_tr_tok = bpe.encode_to_memmap(train_text, train_bin)
     n_va_tok = bpe.encode_to_memmap(val_text, val_bin)
     n_te_tok = bpe.encode_to_memmap(test_text, test_bin)
@@ -733,6 +1093,8 @@ def prepare_chat_workspace(
 
     cpt = float(len(train_text)) / max(1.0, float(n_tr_tok))
     meta = {
+        "corpus_tier": tier,
+        "max_mb": max_mb,
         "vocab_size": bpe.vocab_size,
         "train_stories": len(train_stories),
         "val_stories": len(val_stories),
@@ -1299,14 +1661,29 @@ class _Sel2MetalChunkRunner:
         # Cap step_offset at 36,000 (where 1 - 0.999^g_step == 1.0 in IEEE-754 double)
         # and vary chunk seed deterministically so RNG skip-ahead stays O(1) over 100k+ steps.
         eff_opt_step = min(self.cur_step, 36_000)
-        chunk_seed = (self.seed * 100_003) + self.chunk_idx + (self.cur_step % 997)
+        slice_idx = self.chunk_idx
+        chunk_seed = (self.seed * 100_003) + slice_idx + (self.cur_step % 997)
         self.chunk_idx += 1
+
+        # Rotate an 8M-token (~25 MB text) window across arbitrarily large memmap shards
+        # (up to 705M+ tokens on 2.23 GB TinyStories) so chunk I/O stays < 40 ms while
+        # sweeping 100% of the corpus without cycling.
+        window_cap = 8_000_000
+        n_stream = int(stream.shape[0])
+        if n_stream > window_cap:
+            stride = 6_000_000
+            max_start = n_stream - window_cap
+            n_windows = max(1, (max_start // stride) + 1)
+            win_start = min(max_start, ((slice_idx % n_windows) * stride))
+            stream_slice = np.asarray(stream[win_start : win_start + window_cap])
+        else:
+            stream_slice = stream
 
         payload = build_sel2metal_data(
             model="bpe",
             spec=self.spec,
             vocab_size=self.vocab_size,
-            stream=stream,
+            stream=stream_slice,
             Xte=self.X_val,
             Yte=self.Y_val,
             clen=self.clen,
@@ -1314,7 +1691,7 @@ class _Sel2MetalChunkRunner:
             opt_m=self.opt_m,
             opt_v=self.opt_v,
             opt_step=eff_opt_step,
-            max_stream_tokens=20_000_000,
+            max_stream_tokens=window_cap,
             eval_windows=len(self.X_val),
         )
         payload["DHG"] = np.asarray(self.dhg, dtype=np.float64)
@@ -1787,6 +2164,8 @@ def train_r2_08_for_chat(
     ckpt_dir: Path,
     work_dir: Path,
     explicit_input: str | Path | None = None,
+    corpus_tier: str = "valid",
+    max_mb: float | None = None,
     backend: str = "auto",
     sel2metal_bin: str | None = None,
     vocab_override: int | None = None,
@@ -1817,6 +2196,8 @@ def train_r2_08_for_chat(
         work_dir=work_dir,
         vocab_size=vocab_target,
         explicit_input=explicit_input,
+        corpus_tier=corpus_tier,
+        max_mb=max_mb,
         seed=seed,
     )
     vocab_size = ws.bpe.vocab_size
@@ -2110,10 +2491,11 @@ def train_r2_08_for_chat(
                 clock_str = f"{_fmt_mmss(total_elapsed)} / {_fmt_mmss(target_s)} | ETA {_fmt_mmss(eta_s)}"
 
             cval_str = f" | chat_val={chat_val_tail:.4f}" if not math.isnan(chat_val_tail) else ""
+            passes_done = float(chars_seen) / max(1.0, float(ws.train_chars))
             print(
                 f"[{clock_str}] step {runner.cur_step:>7,} | {stage_label:<11} lr={lr_now:.2e} | "
                 f"train={tr_loss:.4f} | val={val_tail:.4f} nats/c ({nats_to_bpc(val_tail):.3f} bpc)"
-                f"{cval_str} | {chars_seen / 1e6:5.1f}M ch | {rec['ms_per_step']:.1f} ms/st",
+                f"{cval_str} | {chars_seen / 1e6:5.1f}M ch ({passes_done:.2f}x) | {rec['ms_per_step']:.1f} ms/st",
                 flush=True,
             )
 
