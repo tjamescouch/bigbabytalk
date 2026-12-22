@@ -155,8 +155,9 @@ python -m bigbabytalk compile-metal --model taught --precision df64 --out artifa
 # 7. Reproduce the head-to-head TinyStories-297 empirical receipt (char vs. bpe)
 python -m bigbabytalk family-receipt --steps 850 --schedule-steps 850 --batch 24 --bpe-vocab 512
 
-# 8. Sweep unchunked sel2metal learning-rate, init, and architecture variations on Apple Silicon GPU
+# 8. Sweep unchunked sel2metal convergence variations on Apple Silicon GPU (Round 2 default; --round 1 for Round 1)
 python3 experiments/sweep_sel2metal.py --suite quick --verify-numpy
+python3 experiments/sweep_sel2metal.py --suite all --verify-numpy
 ```
 
 ## Native Apple Silicon Metal compilation target (`sel2metal`)
@@ -168,7 +169,7 @@ compiler (`$SEL2METAL` or sibling `../sel2metal/build/sel2metal`):
 
 - **`python -m bigbabytalk compile-metal`**: emits standalone Metal Shading Language compute shaders (`.metal`, in native `f32` or emulated double-float `df64`), pruned Ranked Tensor SSA IR (`.ir.txt`), companion `.data.npz` weight/input bundles, and a `.manifest.json` compilation receipt with kernel inventory and reproducible `sel2metal` commands.
 - **`--backend sel2metal`** (plus `sel2metal-f32`, `sel2metal-df64`, `sel2metal-cpu`): trains, resumes, benchmarks (`bench`), and cross-verifies (`verify --sel2metal`) checkpoints directly on `sel2metal`, preserving exact `Clen[y]` `nats/char` scoring and `< 10^{-10}` loss parity with `bigbabytalk/reference.py`.
-- **`python3 experiments/sweep_sel2metal.py`**: runs unchunked `sel2metal` Metal GPU (`metal-f32` / `metal-df64`) convergence sweeps across learning-rate schedules (including two-stage `>>` warmup-stable-cooldown), depth/$\mu$P-scaled initializations, and 1-page `.sel` FFN/attention variants ($\mathrm{ReLU}^2$, SiLU, QK-Norm), ranking all runs on held-out strided `tail_loss` (`nats/char` and `bits/char`).
+- **`python3 experiments/sweep_sel2metal.py`**: runs unchunked `sel2metal` Metal GPU (`metal-f32` / `metal-df64`) convergence sweeps (`--round 2` default, `--round 1` for Round 1, plus `--seeds 0,1,2` multi-seed aggregation) across multi-stage `>>` warmup-stable-cooldown schedules, cosine LR floors (`opt::min_lr_ratio`), and 1-page `.sel` variants (shift-invariant ALiBi attention, RMSNorm, $\mathrm{ReLU}^2$, iso-parameter SwiGLU, tied embeddings, and label-smoothed/Z-loss training objectives), cross-checking every architecture against float64 NumPy (`--verify-numpy`) on both strided `eval_windows` and 100% of the held-out split.
 
 ## Verified head-to-head empirical receipt (`models/char.sel` vs. `models/bpe.sel`)
 
@@ -201,6 +202,32 @@ minibatch size $B = 24$, and window width $L = 64$ tokens** (equal attention FLO
   - `models/bpe.sel`: max verbatim run $= 37$ chars ($\lt 48$), novel char 16-grams $= 89.3\%$, `any_parrot = false`.
 
 ![bigbabytalk character baby progressive receipt](figures/smoke_progress.png)
+
+## Preliminary: Algorithmic prototyping in Selection Calculus ([`docs/PROTOTYPING.md`](docs/PROTOTYPING.md))
+
+Beyond reproducing fixed baselines, `bigbabytalk` + `sel2metal` tests whether
+1-to-3-line mathematical edits to a one-page `.sel` program can discover better
+transformer variants directly on Apple Silicon Metal with **zero compiler,
+autodiff, or Metal codegen changes** (extending `sel`'s one-line-edit thesis
+from textbook exposition in `zoo`/`denoise` to empirical architecture and
+objective search).
+
+Across **55 Metal `f32` GPU runs** on the `tiny` rung (`3.3–4.1 s` per warm
+850-step run on Apple M3 Ultra, `55/55` checkpoints verified to
+$\lt 5.8\times 10^{-7}\ \mathrm{nats/char}$ against pure-NumPy `float64`,
+labeled preliminary pending 1-pass Rung `A0` scale-up), pairing a 3-stage `>>`
+WSD schedule with 2-line shift-invariant ALiBi attention, 1-line `RMSNorm`, and
+2-line iso-parameter `SwiGLU` (`r2_08`, $-3{,}796$ parameters) won across
+`seeds = 0, 1, 2` on **both** tokenizations:
+
+- **`models/bpe.sel` (`V = 512`, full 325-window holdout):** **`1.0658 ± 0.0091` $\mathrm{nats/char}$ (`1.5376` $\mathrm{bpc}$)**—down from `1.2811` Round-1 control and **`0.0629` $\mathrm{nats/char}$ below** the `1.1288` AdamW + clip receipt above (`r2_06` `ALiBi + ReLU^2`: `1.0682 ± 0.0052`; `-21.9%`-param tied `codec` `r2_11`: `1.0754`).
+- **`models/char.sel` (`V = 65`, full 797-window holdout, out-of-regime transfer):** **`1.2516 ± 0.0050` $\mathrm{nats/char}$ (`1.8057` $\mathrm{bpc}$)**—**`0.0654` $\mathrm{nats/char}$ below** matched WSD control (`1.3170 ± 0.0076`) and **`0.0853` $\mathrm{nats/char}$ (`0.123` $\mathrm{bpc}$) below** the `1.3369` `char.sel` receipt above:
+
+![Preliminary: Algorithmic prototyping in Selection Calculus](figures/sel_prototyping_preliminary.png)
+
+See [`docs/PROTOTYPING.md`](docs/PROTOTYPING.md) for the factorial ablations,
+exact 1–3 line `.sel` diffs, scope boundaries, and reproduction commands
+(`python3 experiments/plot_prototyping.py` renders the chart).
 
 ## Pre-registered Ladder A scaling plan (full 2.2 GB TinyStories)
 

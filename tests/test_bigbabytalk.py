@@ -511,29 +511,44 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                 )
 
     def test_sweep_sel2metal_variants_and_via_clauses(self):
+        import subprocess
+        from bigbabytalk.metal import EVAL_TARGETS, build_sel2metal_data, find_sel2metal, has_sel2metal
         from experiments.sweep_sel2metal import (
+            ALL_ARCHS,
             EXPERIMENTS,
+            ROUND1_EXPERIMENTS,
+            ROUND2_EXPERIMENTS,
+            char_loss_variant_numpy,
+            get_experiments,
             make_initial_params,
             render_sel_variant,
+            swiglu_hidden_dim,
             variant_param_shapes,
         )
 
-        self.assertGreaterEqual(len(EXPERIMENTS), 12)
-        small_spec = replace(get_rung("tiny"), L=12, DM=16, DK=4, NH=2, DH=32, NL=2)
+        self.assertEqual(EXPERIMENTS, ROUND1_EXPERIMENTS)
+        self.assertGreaterEqual(len(ROUND1_EXPERIMENTS), 13)
+        self.assertGreaterEqual(len(ROUND2_EXPERIMENTS), 12)
+        self.assertEqual(len(get_experiments(0)), len(ROUND1_EXPERIMENTS) + len(ROUND2_EXPERIMENTS))
+
+        small_spec = replace(get_rung("tiny"), L=12, DM=16, DK=4, NH=2, DH=24, NL=2)
 
         try:
             import sel
         except ImportError:
             sel = None  # type: ignore[assignment]
 
-        seen_archs = sorted({e.arch for e in EXPERIMENTS})
+        seen_archs = sorted({e.arch for e in (ROUND1_EXPERIMENTS + ROUND2_EXPERIMENTS)})
+        self.assertEqual(set(seen_archs), set(ALL_ARCHS))
+
         for model_name, vocab_sz in (("char", 29), ("bpe", 96)):
             for arch in seen_archs:
                 src = render_sel_variant(model_name, arch)
                 if sel is not None:
                     tree = sel.parse(src)
                     self.assertEqual(sel.parse(sel.to_ascii(tree)), tree, f"{model_name}:{arch}")
-                for init_mode in ("fan_in", "depth_mup"):
+                    self.assertEqual(sel.parse(sel.to_unicode(tree)), tree, f"{model_name}:{arch}")
+                for init_mode in ("fan_in", "res_scaled", "depth_mup"):
                     p = make_initial_params(
                         small_spec, vocab_sz, arch=arch, init_mode=init_mode, seed=7
                     )
@@ -542,13 +557,97 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                     for k, sh in shapes.items():
                         self.assertEqual(p[k].shape, sh)
 
-        for exp in EXPERIMENTS:
+        for exp in (ROUND1_EXPERIMENTS + ROUND2_EXPERIMENTS):
             via, eff_steps, eff_batch = exp.build_via(total_steps=850, base_batch=24, measure_rows=128)
             self.assertGreater(eff_steps, 0)
             self.assertGreater(eff_batch, 0)
             if sel is not None:
                 stmt = sel.parse(f"fit via {via}")[0]
                 self.assertEqual(sel.parse(sel.to_ascii([stmt]))[0], stmt, exp.id)
+
+        # Differential float64 parity (< 1e-10) between sel2metal and char_loss_variant_numpy across ALL architectures
+        if has_sel2metal():
+            exe = find_sel2metal()
+            rng = np.random.default_rng(2027)
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                for model_name, vocab_sz in (("char", 23), ("bpe", 64)):
+                    Xte = rng.integers(0, vocab_sz, size=(5, small_spec.L), dtype=np.int32)
+                    Yte = rng.integers(0, vocab_sz, size=(5, small_spec.L), dtype=np.int32)
+                    clen = (
+                        np.ones((vocab_sz,), dtype=np.float64)
+                        if model_name == "char"
+                        else rng.integers(1, 6, size=(vocab_sz,)).astype(np.float64)
+                    )
+                    eval_tgts = list(EVAL_TARGETS[model_name])
+                    for arch in ALL_ARCHS:
+                        p_init = make_initial_params(
+                            small_spec, vocab_sz, arch=arch, init_mode="res_scaled", seed=11
+                        )
+                        p64 = {k: np.asarray(v, dtype=np.float64) for k, v in p_init.items()}
+                        payload = build_sel2metal_data(
+                            model=model_name,
+                            spec=small_spec,
+                            vocab_size=vocab_sz,
+                            Xte=Xte,
+                            Yte=Yte,
+                            clen=clen,
+                            params=p64,
+                            max_stream_tokens=small_spec.L + 8,
+                            eval_windows=len(Xte),
+                        )
+                        if arch == "alibi_rmsnorm_swiglu":
+                            payload["DHG"] = np.asarray(
+                                float(swiglu_hidden_dim(small_spec.DH)), dtype=np.float64
+                            )
+                        sel_file = td_p / f"{model_name}_{arch}.sel"
+                        in_npz = td_p / f"{model_name}_{arch}_in.npz"
+                        out_npz = td_p / f"{model_name}_{arch}_out.npz"
+                        sel_file.write_text(render_sel_variant(model_name, arch), encoding="utf-8")
+                        np.savez(in_npz, **payload)
+
+                        # Pass parameter bindings into evaluate targets via 0-step sgd(0.0, 1)
+                        proc = subprocess.run(
+                            [
+                                str(exe),
+                                "run",
+                                str(sel_file),
+                                "fit",
+                                *eval_tgts,
+                                "--data",
+                                str(in_npz),
+                                "--via",
+                                "fit via sgd(0.0, 1) batch 2 measure 2",
+                                "--backend",
+                                "cpu",
+                                "--out",
+                                str(out_npz),
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(
+                            proc.returncode, 0, f"{model_name}:{arch} failed:\n{proc.stderr}"
+                        )
+                        with np.load(out_npz, allow_pickle=False) as z:
+                            s2m_full = float(np.asarray(z["loss"]).reshape(-1)[0])
+                            s2m_tail = float(np.asarray(z["tail_loss"]).reshape(-1)[0])
+
+                        tok_clen = clen if model_name == "bpe" else None
+                        np_full = char_loss_variant_numpy(
+                            p64, Xte, Yte, arch=arch, nl=small_spec.NL,
+                            token_char_lengths=tok_clen, start_pos=0,
+                        )
+                        np_tail = char_loss_variant_numpy(
+                            p64, Xte, Yte, arch=arch, nl=small_spec.NL,
+                            token_char_lengths=tok_clen, start_pos=small_spec.L2,
+                        )
+                        self.assertAlmostEqual(
+                            s2m_full, np_full, places=10, msg=f"full loss mismatch on {model_name}:{arch}"
+                        )
+                        self.assertAlmostEqual(
+                            s2m_tail, np_tail, places=10, msg=f"tail loss mismatch on {model_name}:{arch}"
+                        )
 
     def test_sel2metal_chunked_and_resumed_adam_bit_exact_parity(self):
         from bigbabytalk.metal import has_sel2metal
@@ -682,6 +781,44 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                     np.testing.assert_allclose(
                         ckpt_unchunked.opt_v[k], ckpt_resumed.opt_v[k], atol=1e-12, rtol=1e-12
                     )
+
+    def test_prototyping_summary_plot_and_merge(self) -> None:
+        import json
+        from experiments import plot_prototyping
+
+        proto_doc = (PKG_ROOT / "docs" / "PROTOTYPING.md").read_text(encoding="utf-8")
+        self.assertIn("Preliminary: Algorithmic Prototyping in Selection Calculus", proto_doc)
+        self.assertTrue((PKG_ROOT / "figures" / "sel_prototyping_preliminary.png").exists())
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            out_png = td_path / "prelim.png"
+            mock_json = td_path / "summary.json"
+            mock_json.write_text(
+                json.dumps(
+                    {
+                        "aggregated": [
+                            {
+                                "id": "r2_05_alibi_relu_wsd3_lr8e3",
+                                "n_seeds": 3,
+                                "full_hold_tail_mean": 1.0785,
+                                "full_hold_tail_std": 0.0021,
+                            },
+                            {
+                                "id": "r2_06_alibi_relu2_wsd3_lr8e3",
+                                "n_seeds": 3,
+                                "full_hold_tail_mean": 1.0662,
+                                "full_hold_tail_std": 0.0018,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc = plot_prototyping.main(["--round2", str(mock_json), "--out", str(out_png)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_png.exists())
+            self.assertGreater(out_png.stat().st_size, 25_000)
 
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
