@@ -108,6 +108,57 @@ def save_checkpoint(
     return meta_path, sha
 
 
+def save_best_checkpoint(
+    ckpt_dir: Path,
+    *,
+    rung: str,
+    step: int,
+    chars_seen: int,
+    seed: int,
+    params: dict[str, np.ndarray],
+    opt_m: dict[str, np.ndarray] | None = None,
+    opt_v: dict[str, np.ndarray] | None = None,
+    history: list[dict] | None = None,
+    extra: dict | None = None,
+) -> tuple[Path, str]:
+    """Atomically write `best.npz` + `best.json` (never pruned by `keep_last`)."""
+    ckpt_dir = Path(ckpt_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    npz_path = ckpt_dir / "best.npz"
+    meta_path = ckpt_dir / "best.json"
+    tmp_npz = ckpt_dir / ".best.tmp.npz"
+    tmp_meta = ckpt_dir / ".best.tmp.json"
+
+    payload: dict[str, np.ndarray] = {}
+    for k, v in params.items():
+        payload[f"p::{k}"] = np.asarray(v)
+    for k, v in (opt_m or {}).items():
+        payload[f"m::{k}"] = np.asarray(v)
+    for k, v in (opt_v or {}).items():
+        payload[f"v::{k}"] = np.asarray(v)
+
+    with open(tmp_npz, "wb") as fh:
+        np.savez(fh, **payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_npz, npz_path)
+
+    sha = compute_weights_sha256(params)
+    meta = {
+        "rung": rung,
+        "step": int(step),
+        "chars_seen": int(chars_seen),
+        "seed": int(seed),
+        "weights_sha256": sha,
+        "npz_file": npz_path.name,
+        "history": list(history or []),
+        "extra": dict(extra or {}),
+    }
+    tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_meta, meta_path)
+    return meta_path, sha
+
+
 def latest_checkpoint_path(ckpt_dir: Path) -> Path | None:
     ckpt_dir = Path(ckpt_dir)
     latest_ptr = ckpt_dir / "latest.json"
@@ -120,11 +171,39 @@ def latest_checkpoint_path(ckpt_dir: Path) -> Path | None:
     return metas[-1] if metas else None
 
 
-def load_checkpoint(meta_or_dir: Path, expected_sha256: str | None = None) -> CheckpointState:
-    """Load a checkpoint by its `.json` manifest path or directory (picks latest)."""
+def best_checkpoint_path(ckpt_dir: Path) -> Path | None:
+    """Return `best.json` when available, otherwise the surviving `step_*.json`
+    with the lowest recorded `val_tail_nats_per_char` (falling back to latest).
+    """
+    ckpt_dir = Path(ckpt_dir)
+    best_meta = ckpt_dir / "best.json"
+    if best_meta.exists() and (ckpt_dir / "best.npz").exists():
+        return best_meta
+    best_cand: Path | None = None
+    best_val = float("inf")
+    for mp in sorted(ckpt_dir.glob("step_*.json")):
+        try:
+            info = json.loads(mp.read_text(encoding="utf-8"))
+            v = info.get("extra", {}).get("val_tail_nats_per_char")
+            if v is not None and np.isfinite(float(v)) and float(v) < best_val:
+                if (ckpt_dir / info.get("npz_file", "")).exists():
+                    best_val = float(v)
+                    best_cand = mp
+        except Exception:
+            continue
+    return best_cand if best_cand is not None else latest_checkpoint_path(ckpt_dir)
+
+
+def load_checkpoint(
+    meta_or_dir: Path,
+    expected_sha256: str | None = None,
+    *,
+    prefer_best: bool = False,
+) -> CheckpointState:
+    """Load a checkpoint by its `.json` manifest path or directory (`prefer_best` picks `best.json`)."""
     path = Path(meta_or_dir)
     if path.is_dir():
-        found = latest_checkpoint_path(path)
+        found = best_checkpoint_path(path) if prefer_best else latest_checkpoint_path(path)
         if found is None:
             raise FileNotFoundError(f"No checkpoints found in {path}")
         path = found
