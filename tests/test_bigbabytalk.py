@@ -782,6 +782,44 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                         ckpt_unchunked.opt_v[k], ckpt_resumed.opt_v[k], atol=1e-12, rtol=1e-12
                     )
 
+    def test_prototyping_summary_plot_and_merge(self) -> None:
+        import json
+        from experiments import plot_prototyping
+
+        proto_doc = (PKG_ROOT / "docs" / "PROTOTYPING.md").read_text(encoding="utf-8")
+        self.assertIn("Preliminary: Algorithmic Prototyping in Selection Calculus", proto_doc)
+        self.assertTrue((PKG_ROOT / "figures" / "sel_prototyping_preliminary.png").exists())
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            out_png = td_path / "prelim.png"
+            mock_json = td_path / "summary.json"
+            mock_json.write_text(
+                json.dumps(
+                    {
+                        "aggregated": [
+                            {
+                                "id": "r2_05_alibi_relu_wsd3_lr8e3",
+                                "n_seeds": 3,
+                                "full_hold_tail_mean": 1.0785,
+                                "full_hold_tail_std": 0.0021,
+                            },
+                            {
+                                "id": "r2_06_alibi_relu2_wsd3_lr8e3",
+                                "n_seeds": 3,
+                                "full_hold_tail_mean": 1.0662,
+                                "full_hold_tail_std": 0.0018,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc = plot_prototyping.main(["--round2", str(mock_json), "--out", str(out_png)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_png.exists())
+            self.assertGreater(out_png.stat().st_size, 25_000)
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal

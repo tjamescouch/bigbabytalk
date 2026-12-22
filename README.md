@@ -203,6 +203,34 @@ minibatch size $B = 24$, and window width $L = 64$ tokens** (equal attention FLO
 
 ![bigbabytalk character baby progressive receipt](figures/smoke_progress.png)
 
+## Preliminary: Algorithmic prototyping in Selection Calculus ([`docs/PROTOTYPING.md`](docs/PROTOTYPING.md))
+
+Beyond reproducing fixed baselines, `bigbabytalk` + `sel2metal` tests whether
+1-to-3-line mathematical edits to a one-page `.sel` program can discover better
+transformer variants directly on Apple Silicon Metal with **zero compiler,
+autodiff, or Metal codegen changes** (extending `sel`'s one-line-edit thesis
+from textbook exposition in `zoo`/`denoise` to empirical architecture and
+objective search).
+
+In **preliminary** `seed=0` sweeps on the `tiny` BPE rung (`850` steps,
+`3.15M` characters seen in `4.0–7.2 s` per run on Apple M3 Ultra `metal-f32`,
+`20/20` checkpoints cross-checked to $\lt 5\times 10^{-7}\ \mathrm{nats/char}$
+against pure-NumPy `float64`), chaining a 3-stage `>>` WSD cooldown schedule
+with two lines of shift-invariant ALiBi attention (dropping `posenc`,
+$-4{,}096$ weights) and squared-ReLU (`r2_06`) lowered full 325-window
+held-out strided tail loss from **`1.2811` $\to$ `1.0665` $\mathrm{nats/char}$
+(`1.5386` $\mathrm{bpc}$)**—**$0.0623\ \mathrm{nats/char}$ below** the tuned
+AdamW + gradient-clipping receipt (`1.1288`) above:
+
+![Preliminary: Algorithmic prototyping in Selection Calculus](figures/sel_prototyping_preliminary.png)
+
+See [`docs/PROTOTYPING.md`](docs/PROTOTYPING.md) for the exact 1–3 line `.sel`
+diffs (ALiBi, `RMSNorm` cutting `45` Metal kernels, $\mathrm{ReLU}^2$,
+iso-parameter `SwiGLU`, tied `codec` embeddings, and label-smoothed/Z-loss
+`reg_xent`), full Round-1 and Round-2 receipts, scope boundaries, and the
+queued multi-seed / extended-ablation / Rung-`A0` follow-up commands
+(`python3 experiments/plot_prototyping.py` refreshes the chart automatically).
+
 ## Pre-registered Ladder A scaling plan (full 2.2 GB TinyStories)
 
 On full TinyStories ($D = 2.2\times 10^9$ chars), `models/bpe.sel` ($V = 4{,}096$,
