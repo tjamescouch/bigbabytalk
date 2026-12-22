@@ -203,31 +203,25 @@ minibatch size $B = 24$, and window width $L = 64$ tokens** (equal attention FLO
 
 ![bigbabytalk character baby progressive receipt](figures/smoke_progress.png)
 
-## Preliminary: Algorithmic prototyping in Selection Calculus ([`docs/PROTOTYPING.md`](docs/PROTOTYPING.md))
+## Preliminary: Prototyping published variants in Selection Calculus ([`docs/PROTOTYPING.md`](docs/PROTOTYPING.md))
 
-Beyond reproducing fixed baselines, `bigbabytalk` + `sel2metal` tests whether
-1-to-3-line mathematical edits to a one-page `.sel` program can discover better
-transformer variants directly on Apple Silicon Metal with **zero compiler,
-autodiff, or Metal codegen changes** (extending `sel`'s one-line-edit thesis
-from textbook exposition in `zoo`/`denoise` to empirical architecture and
-objective search).
+`bigbabytalk` + `sel2metal` also serves as a rapid ablation loop for testing
+published transformer variations (piecewise `>>` WSD schedules, ALiBi,
+`RMSNorm`, $\mathrm{ReLU}^2$, `SwiGLU`, `QK-Norm`, tied `codec` embeddings, and
+label-smoothed/Z-loss `reg_xent`) as 1-to-3-line edits to a one-page `.sel`
+program—compiled directly to Apple Silicon Metal shaders with **zero compiler,
+autodiff, or codegen changes**:
 
-Across **55 Metal `f32` GPU runs** on the `tiny` rung (`3.3–4.1 s` per warm
-850-step run on Apple M3 Ultra, `55/55` checkpoints verified to
-$\lt 5.8\times 10^{-7}\ \mathrm{nats/char}$ against pure-NumPy `float64`,
-labeled preliminary pending 1-pass Rung `A0` scale-up), pairing a 3-stage `>>`
-WSD schedule with 2-line shift-invariant ALiBi attention, 1-line `RMSNorm`, and
-2-line iso-parameter `SwiGLU` (`r2_08`, $-3{,}796$ parameters) won across
-`seeds = 0, 1, 2` on **both** tokenizations:
+- **Loop & referee invariants (`55/55` GPU runs):** `3.3–4.1 s` per warm 850-step `tiny` run on Apple M3 Ultra `metal-f32`, bit-exact deterministic GPU reruns, and $\lt 5.8\times 10^{-7}\ \mathrm{nats/char}$ agreement with an independent `float64` NumPy forward pass across all 12 architectures.
+- **Raw character transfer (`models/char.sel`, `V = 65`, `797` holdout windows, `seeds = 0..2`):** Under matched 3-stage WSD schedules (`1.3166 ± 0.0138`), `ALiBi + ReLU^2` (`1.2667 ± 0.0016`, $-4{,}096$ weights) and `ALiBi + RMSNorm + SwiGLU` (`1.2516 ± 0.0050`, $-3{,}796$ weights) lower loss by **`0.050` to `0.065` $\mathrm{nats/char}$** (`0.070` to `0.085` below the `1.3369` `char.sel` receipt above).
+- **Subword BPE (`models/bpe.sel`, `V = 512`, `325` holdout windows, `seeds = 0..2`):** Most of the drop from Round-1's `1.2811` `lr = 3e-3` cosine starting point comes from schedule tuning to WSD (`1.0881 ± 0.0117`); matched-schedule `.sel` edits reach **`1.0658` to `1.0712` $\mathrm{nats/char}$** (`-0.017` to `-0.022` vs. WSD-3, with top variants statistically tied within `n = 3` seed spread and `~0.007` peak-LR sensitivity):
 
-- **`models/bpe.sel` (`V = 512`, full 325-window holdout):** **`1.0658 ± 0.0091` $\mathrm{nats/char}$ (`1.5376` $\mathrm{bpc}$)**—down from `1.2811` Round-1 control and **`0.0629` $\mathrm{nats/char}$ below** the `1.1288` AdamW + clip receipt above (`r2_06` `ALiBi + ReLU^2`: `1.0682 ± 0.0052`; `-21.9%`-param tied `codec` `r2_11`: `1.0754`).
-- **`models/char.sel` (`V = 65`, full 797-window holdout, out-of-regime transfer):** **`1.2516 ± 0.0050` $\mathrm{nats/char}$ (`1.8057` $\mathrm{bpc}$)**—**`0.0654` $\mathrm{nats/char}$ below** matched WSD control (`1.3170 ± 0.0076`) and **`0.0853` $\mathrm{nats/char}$ (`0.123` $\mathrm{bpc}$) below** the `1.3369` `char.sel` receipt above:
+![Preliminary: Prototyping published transformer variants in Selection Calculus](figures/sel_prototyping_preliminary.png)
 
-![Preliminary: Algorithmic prototyping in Selection Calculus](figures/sel_prototyping_preliminary.png)
-
-See [`docs/PROTOTYPING.md`](docs/PROTOTYPING.md) for the factorial ablations,
-exact 1–3 line `.sel` diffs, scope boundaries, and reproduction commands
-(`python3 experiments/plot_prototyping.py` renders the chart).
+See [`docs/PROTOTYPING.md`](docs/PROTOTYPING.md) for paired per-seed deltas,
+interactive `.sel` vs. batch-harness referee cost, and the methodological gates
+required on single-pass Rung `A0` (disjoint `val`/`test` splits and per-variant
+LR sweeps).
 
 ## Pre-registered Ladder A scaling plan (full 2.2 GB TinyStories)
 

@@ -1,137 +1,143 @@
 # Preliminary: Algorithmic Prototyping in Selection Calculus
 
-Status: **preliminary** (`tiny` rung complete across **55 Apple M3 Ultra `metal-f32` runs**: all 25 Round-1 & Round-2 variants, 3-seed error bars `seeds=0..2`, and 3-seed cross-tokenizer transfer onto `models/char.sel`), 2026-12-21.
-Labeled preliminary pending single-pass scale-up verification on Rung `A0` (`1.4M` weights, `17.2M` TinyStories characters) before freezing any change into canonical `models/` Ladder A or documenting the closed result upstream in `sel`.
+Status: **preliminary** (`tiny` rung complete across **55 Apple M3 Ultra `metal-f32` runs**: 25 Round-1 & Round-2 configurations, `n = 3` seeds `0..2` on key variants, and `n = 3` cross-tokenizer transfer onto `models/char.sel`), 2026-12-21.
+Labeled preliminary pending single-pass scale-up on **Rung `A0` (`1.4M` weights, `17.2M` TinyStories characters)** with disjoint `val` / `test` splits and per-variant peak-LR sweeps before changing any canonical `models/` Ladder A program or recording an upstream note in `sel`.
 
-## The question
+## Scope: what is being tested (and what is not)
 
-In [`sel`](https://github.com/tjamescouch/sel), `examples/files/zoo` (nine post-training objectives in ~100 lines) and `examples/files/denoise` (five variational denoisers in 30 lines) advance **the one-line-edit thesis**: closely related algorithms in a mathematical family should differ by the one line of mathematics where their derivations diverge, not by hundreds of lines of imperative plumbing.
+In [`sel`](https://github.com/tjamescouch/sel), `examples/files/zoo` (nine post-training objectives in ~100 lines) and `examples/files/denoise` (five variational denoisers in 30 lines) advance **the one-line-edit thesis**: closely related algorithms in a mathematical family should differ by the one or two lines of mathematics where their derivations diverge, rather than hundreds of lines of framework plumbing.
 
-Those two examples demonstrate **unification of known textbook methods** on small synthetic problems. This document records the empirical test of a stronger claim:
+Every architectural and schedule mechanism evaluated in this document—piecewise warmup-stable-decay (`WSD`), ALiBi relative-distance attention, Primer squared-ReLU (`ReLU^2`), `RMSNorm`, `SwiGLU`, `QK-Norm`, tied input/output embeddings (`codec`), and label-smoothed + logit-Z-loss cross-entropy (`reg_xent`)—is **already published in the literature**. Nothing here claims to invent a new ML mechanism. Instead, this study tests a **compiler and prototyping-loop claim**:
 
-> Can one-to-three-line edits to a one-page Selection Calculus transformer—compiled end-to-end to standalone Apple Silicon Metal compute shaders by `sel2metal` with **zero compiler, autodiff, or codegen changes**—serve as a fast, trustworthy loop for **discovering** lower-entropy model variants that generalize across seeds and tokenizations on held-out text?
+> Can published transformer variations and their combinations be expressed as 1-to-3-line mathematical edits on a one-page `.sel` program and lowered end-to-end to deterministic Apple Silicon Metal compute shaders by `sel2metal`—with **zero compiler, autodiff, or Metal codegen edits**, ~4-second iteration times, and exact `float64` referee checks—to run rapid ablations on real text?
 
-Every experiment below obeys the two rules in [`docs/PLAN.md`](PLAN.md):
+## Headline findings: tooling vs. empirical ML signal
 
-1. **The model stays on one readable page.** Hardware, precision, batching, and piecewise learning-rate schedules stay in the `via` line or the compiler; `net` states only mathematics.
-2. **An independent referee checks every result.** All **55/55** trained Metal GPU checkpoints across all 12 `.sel` architectures (`43` BPE runs + `12` raw character runs) are re-scored from scratch by an independent pure-NumPy `float64` forward pass (`--verify-numpy`) on both the 128-window sweep subset and 100% of strided held-out windows (`325` windows for BPE; `797` windows for `char`).
+Separating **tooling invariants**, **schedule tuning**, and **matched-schedule architectural deltas** across the 55 runs (`229,854` training characters, `25,555` held-out characters, `850` base steps, `B = 24`, `L = 64` on Apple M3 Ultra `metal-f32`) gives three distinct conclusions:
 
-## Headline multi-seed & cross-tokenizer summary
+![Preliminary: Prototyping published transformer variants in Selection Calculus](../figures/sel_prototyping_preliminary.png)
 
-Across two rounds on the identical 90/10 split of `babytalk/corpus.txt` (`229,854` training characters, `25,555` held-out characters, `850` base steps, minibatch `B = 24`, window `L = 64` on Apple M3 Ultra `metal-f32`), 1-to-2-line declarative `.sel` and `via` edits produced large, multi-seed generalization gains on **both** `models/bpe.sel` (`V = 512`, `3.15M` chars seen = `13.69` passes) and raw-character `models/char.sel` (`V = 65`, `1.31M` chars seen = `5.68` passes) while **cutting parameter count and Metal kernel count**:
+1. **The compiler & referee loop holds without exception.**
+   - **Zero compiler edits:** All 12 `.sel` architectures compiled through `sel2metal`'s Ranked Tensor SSA, reverse-mode VJP (`autodiff.cpp`), and Metal shader emitter (`msl_codegen.cpp`) with **0 C++ lines modified** (`254–357` Metal kernels emitted in `20–30 ms`).
+   - **Fast, bit-exact GPU execution:** Warm 850-step Metal `f32` runs took **`3.24–4.08 s`** (`3.8–4.8 ms/step`). Re-running `seed = 0` across independent sweep invocations reproduced terminal losses to all 16 IEEE-754 digits (e.g., `1.0664722515739713` on `r2_06`).
+   - **55/55 independent `float64` referee checks passing:** Every solved GPU checkpoint matched an independent `float64` NumPy forward pass within **`5.71e-7` nats/char** (`\lt 10^{-10}` on CPU `float64` across all 12 architectures in `tests/test_bigbabytalk.py`).
+2. **On raw characters (`models/char.sel`, `V = 65`, `5.68` passes), matched-schedule `.sel` edits produce a clean, unambiguous win (`-0.050` to `-0.065` nats/char).**
+   - Under the exact same 3-stage WSD schedule (`r2_03`, `1.3166 ± 0.0138` across `seeds = 0, 1, 2` on all `797` strided holdout windows), `ALiBi + ReLU^2` (`r2_06`, `107,264` params, `-4,096` weights) drops loss to **`1.2667 ± 0.0016`** (per-seed range `1.2651..1.2684`, **`-0.0499` nats/char**), and `ALiBi + RMSNorm + SwiGLU` (`r2_08`, `107,564` params, `-3,796` weights) drops loss to **`1.2516 ± 0.0050`** (per-seed range `1.2467..1.2566`, **`-0.0650` nats/char** below WSD-3 and **`-0.0853` nats/char** below `README.md`'s `1.3369` receipt). Every seed of both variants beats every seed of both unmodified controls by `0.036` to `0.076` nats/char.
+3. **On subword BPE (`models/bpe.sel`, `V = 512`, `13.69` passes), schedule tuning accounts for most of the gain over Round-1's `lr = 3e-3` baseline, and the top architectural variants tie within `n = 3` seed noise.**
+   - Raising LR and switching unmodified `bpe.sel` from single-stage cosine `3e-3` (`01_baseline_lr3e3`, `1.2811`) to WSD (`r2_01` `1.0894 ± 0.0134`; `r2_03` `1.0881 ± 0.0117`) accounts for **`-0.1930` nats/char**.
+   - Relative to the matched-schedule WSD-3 control (`1.0881 ± 0.0117`), combining ALiBi with nonlinear/gated FFNs lowers mean full-holdout loss by **`-0.0170` to `-0.0223` nats/char** (`1.0658` to `1.0712` across `r2_08`, `r2_06`, `r2_10`), beating `r2_03` on all 3 paired seeds—**but** individual steps inside that `1.066–1.071` top cluster are smaller than seed-to-seed variance and peak-LR sensitivity (`~0.007` nats/char), so **no single BPE architecture winner can be crowned at `n = 3`**.
 
-![Preliminary: Algorithmic prototyping in Selection Calculus](../figures/sel_prototyping_preliminary.png)
+## Matched-schedule 3-seed results & paired per-seed deltas
 
-### 1. Three-seed factorial decomposition on `models/bpe.sel` (`V = 512`, `seeds = 0, 1, 2`)
+### 1. Subword BPE (`models/bpe.sel`, `V = 512`, `325` full-holdout windows, `seeds = 0, 1, 2`)
 
-| Factorial step | Variant ID | Declarative edit over preceding row | Params | Metal kernels | Warm `ms/step` | 128-win tail (`mean ± std`) | Full 325-win holdout (`mean ± std`) | Full-hold `bpc` |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Round-1 control (`seed=0`) | `01_baseline_lr3e3` | Unmodified `bpe.sel`, cosine `lr=3e-3` to `0` | 168,576 | 299 | 4.32 | `1.3024` | `1.2811` | 1.8483 |
-| Official `README` ref | `tiny_local_bpe` | Pure-NumPy `f64` (`lr=6e-3`, floor `6e-4`, AdamW `wd=0.01`, clip `3.0`) | 168,576 | — | — | `1.1472` | `1.1288` | 1.6284 |
-| Round-1 winner (3-seed) | `r2_01_r1_champion_wsd_lr6e3` | Unmodified `bpe.sel`, 2-stage WSD `6e-3 >> 1.2e-3` | 168,576 | 299 | 4.08 | `1.1108 ± 0.0177` | `1.0894 ± 0.0134` | 1.5717 |
-| 3-stage `>>` WSD (3-seed) | `r2_03_wsd3_lr8e3` | Unmodified `bpe.sel`, `8e-3 >> 2.4e-3 >> 8e-4` | 168,576 | 299 | 4.17 | `1.1080 ± 0.0102` | `1.0881 ± 0.0117` | 1.5698 |
-| + 2-line ALiBi only (3-seed) | `r2_05_alibi_relu_wsd3_lr8e3` | Drop `posenc` (`-4,096` params) for 2-line relative-distance `alibi` (plain ReLU) | 164,480 | 293 | 4.34 | `1.1053 ± 0.0065` | `1.0794 ± 0.0078` | 1.5573 |
-| + `reg_xent` + `RMSNorm` + `ReLU^2` (3-seed) | `r2_10_alibi_rmsnorm_relu2_regxent_wsd3` | + 1-line `rms` + `relu(...)^2` + 1.5% label smoothing & `1e-4` Z-loss on `Dtr` | 164,480 | 259 | 4.36 | `1.0933 ± 0.0052` | `1.0712 ± 0.0035` | 1.5453 |
-| + Primer `ReLU^2` (3-seed) | `r2_06_alibi_relu2_wsd3_lr8e3` | 2-line `alibi` + LayerNorm + `relu(...)^2` | 164,480 | 295 | 4.49 | `1.0911 ± 0.0087` | `1.0682 ± 0.0052` | 1.5411 |
-| **+ `RMSNorm` + `SwiGLU` (3-seed #1)** | **`r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3`** | **2-line `alibi` + 1-line `rms` + 2-line iso-param `SwiGLU` (`DHG=170`)** | **164,780** | **282** | **4.36** | **`1.0878 ± 0.0115`** | **`1.0658 ± 0.0091`** | **1.5376** |
+*(Note: `01_baseline_lr3e3` and `README.md` `tiny_local_bpe` are shown below solely as historical reference points; architectural deltas are measured strictly against the matched-schedule WSD-3 control `r2_03`.)*
 
-### 2. Out-of-regime 3-seed transfer onto raw character modeling (`models/char.sel`, `V = 65`, `797` holdout windows)
+| Variant ID | Declarative specification | Params | Kernels | Warm `ms/step` | Full 325-win (`mean ± std`) | Per-seed (`s0, s1, s2`) | Paired $\Delta$ vs. `r2_03` (`s0, s1, s2`) |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| `01_baseline_lr3e3` *(undertuned ref)* | Unmodified `bpe.sel`, cosine `3e-3 -> 0` (`seed=0`) | 168,576 | 299 | 4.32 | `1.2811` | `1.2811` | — |
+| `tiny_local_bpe` *(`README` ref)* | Pure-NumPy `f64` (`lr=6e-3`, floor `6e-4`, AdamW, clip) | 168,576 | — | — | `1.1288` | `1.1288` | — |
+| `r2_01_r1_champion_wsd_lr6e3` | Unmodified `bpe.sel`, 2-stage WSD `6e-3 >> 1.2e-3` | 168,576 | 299 | 4.08 | `1.0894 ± 0.0134` | `1.0957, 1.0986, 1.0740` | `+0.0075, -0.0012, -0.0024` |
+| `r2_03_wsd3_lr8e3` *(WSD-3 control)* | Unmodified `bpe.sel`, `8e-3 >> 2.4e-3 >> 8e-4` | 168,576 | 299 | 4.17 | `1.0881 ± 0.0117` | `1.0882, 1.0998, 1.0764` | `0, 0, 0` (anchor) |
+| `r2_05_alibi_relu_wsd3_lr8e3` | WSD-3 + 2-line `alibi` (plain ReLU, drops `posenc`) | 164,480 | 293 | 4.34 | `1.0794 ± 0.0078` | `1.0705, 1.0851, 1.0827` | `-0.0177, -0.0146, +0.0062` |
+| `r2_10_alibi_rmsnorm_relu2_regxent_wsd3` | WSD-3 + `alibi` + `rms` + `ReLU^2` + `reg_xent` | 164,480 | 259 | 4.36 | `1.0712 ± 0.0035` | `1.0708, 1.0678, 1.0748` | `-0.0174, -0.0320, -0.0016` |
+| `r2_06_alibi_relu2_wsd3_lr8e3` | WSD-3 + `alibi` + LayerNorm + `ReLU^2` | 164,480 | 295 | 4.49 | `1.0682 ± 0.0052` | `1.0665, 1.0641, 1.0741` | `-0.0217, -0.0356, -0.0023` |
+| `r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3` | WSD-3 + `alibi` + `rms` + iso-param `SwiGLU` (`DHG=170`) | 164,780 | 282 | 4.36 | `1.0658 ± 0.0091` | `1.0693, 1.0554, 1.0727` | `-0.0189, -0.0443, -0.0038` |
 
-To test whether the prototype wins were artifacts of `V = 512` BPE subwords or `13.7`-pass memorization, the top schedules and declarative `.sel` architectures were run unchanged on `models/char.sel` (`V = 65`, `L = 64` raw characters, `5.68` passes over training text, `seeds = 0, 1, 2`):
+What the paired BPE numbers do and do not support at `n = 3`:
 
-| Rank | Variant ID on `models/char.sel` | Params | Warm `ms/step` | 128-win tail (`mean ± std`) | Full 797-win holdout (`mean ± std`) | Full-hold `bpc` | vs. WSD control (`797`-win) | vs. `README` `char.sel` (`1.3369`) |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| — | 4-gram smoothed character counts | — | — | `1.3529` | `1.3529` | 1.9518 | `+0.0359` | `+0.0160` |
-| — | `README.md` `models/char.sel` (`float64` AdamW + clip) | 111,360 | — | — | `1.3369` | 1.9288 | `+0.0199` | `0.0000` |
-| 4 | `r2_01_r1_champion_wsd_lr6e3` *(WSD-2 control)* | 111,360 | 4.08 | `1.3356 ± 0.0106` | `1.3170 ± 0.0076` | 1.9000 | `+0.0000` | `−0.0199` |
-| 3 | `r2_03_wsd3_lr8e3` *(unmodified `char.sel` + WSD-3)* | 111,360 | 3.85 | `1.3352 ± 0.0119` | `1.3166 ± 0.0138` | 1.8995 | `−0.0004` | `−0.0203` |
-| 2 | **`r2_06_alibi_relu2_wsd3_lr8e3`** | **107,264** | **4.07** | **`1.2881 ± 0.0029`** | **`1.2667 ± 0.0016`** | **1.8275** | **`−0.0503`** | **`−0.0702`** |
-| 1 | **`r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3`** | **107,564** | **4.14** | **`1.2729 ± 0.0086`** | **`1.2516 ± 0.0050`** | **1.8057** | **`−0.0654`** | **`−0.0853`** |
+- **Supported:** Combining ALiBi + `ReLU^2` or `SwiGLU` (`r2_06`, `r2_08`, `r2_10`) improved over unmodified `bpe.sel` (`r2_03`) on all three seeds (`-0.017` to `-0.022` mean delta) while using `3,796–4,096` fewer parameters.
+- **Not distinguishable at `n = 3`:**
+  - `r2_08` (`SwiGLU`) minus `r2_06` (`ReLU^2`) across seeds `(0, 1, 2)` is `(+0.0028, -0.0087, -0.0014)` (`mean -0.0024`, `paired std 0.0058`)—a statistical tie.
+  - `r2_05` (ALiBi with plain ReLU) reverses sign on `seed = 2` (`+0.0062` vs. `r2_03`), so ALiBi's standalone BPE contribution without `ReLU^2`/`SwiGLU` is noisy at `n = 3`.
+  - Apparent spread differences across 3 seeds (e.g., `r2_10` sample std `0.0035` vs. `r2_01` `0.0134`, variance ratio `14.4` on `(2, 2)` degrees of freedom vs. `F_{0.95}(2, 2) = 19.0`) are descriptive only and do not reach `p < 0.05`.
 
-The ranking transfers **1-to-1** across tokenizations—and the architectural gain is **nearly `3x` larger on raw characters** (`-0.0654` nats/char vs. WSD control; `-0.0853` nats/char / `-0.123` bpc vs. `README.md`'s `1.3369`; `-0.1013` nats/char below the 4-gram count baseline, winning on every seed by more than 8 standard deviations with `3,796` fewer weights).
+### 2. Raw character transfer (`models/char.sel`, `V = 65`, `797` full-holdout windows, `seeds = 0, 1, 2`)
 
-### 3. Compiler, determinism & referee invariants across all 55 GPU runs
+| Variant ID on `models/char.sel` | Params | Warm `ms/step` | 128-win (`mean ± std`) | Full 797-win (`mean ± std`) | Per-seed (`s0, s1, s2`) | Paired $\Delta$ vs. `r2_03` (`s0, s1, s2`) |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| 4-gram smoothed character counts | — | — | `1.3529` | `1.3529` | — | — |
+| `README.md` `models/char.sel` (`f64` AdamW + clip) | 111,360 | — | — | `1.3369` | `1.3369` | — |
+| `r2_01_r1_champion_wsd_lr6e3` *(WSD-2)* | 111,360 | 4.08 | `1.3356 ± 0.0106` | `1.3170 ± 0.0076` | `1.3202, 1.3225, 1.3083` | `-0.0062, +0.0000, +0.0074` |
+| `r2_03_wsd3_lr8e3` *(WSD-3 control)* | 111,360 | 3.85 | `1.3352 ± 0.0119` | `1.3166 ± 0.0138` | `1.3264, 1.3225, 1.3009` | `0, 0, 0` (anchor) |
+| `r2_06_alibi_relu2_wsd3_lr8e3` | 107,264 | 4.07 | `1.2881 ± 0.0029` | `1.2667 ± 0.0016` | `1.2684, 1.2668, 1.2651` | `-0.0581, -0.0557, -0.0358` |
+| `r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3` | 107,564 | 4.14 | `1.2729 ± 0.0086` | `1.2516 ± 0.0050` | `1.2566, 1.2467, 1.2516` | `-0.0698, -0.0758, -0.0493` |
 
-- **Zero compiler edits per architecture:** None of the 12 `.sel` architectures required modifying `sel` or `sel2metal` lowering, reverse-mode VJP (`autodiff.cpp`), or Metal shader emission (`msl_codegen.cpp`).
-- **20–30 ms shader compile, 3.3–4.1 s warm GPU runs:** `sel2metal` lowers each 1-page `.sel` variant into `254` to `357` Metal compute kernels in `0.02–0.03 s` and completes `850` warm GPU steps in **`3.24–4.08 s`** (`3.8–4.8 ms/step`) on an Apple M3 Ultra.
-- **Bit-exact Metal GPU determinism:** Re-running `seed=0` across independent invocations (`sel2metal_round2` vs. `sel2metal_round2_3seed`) reproduced terminal losses to all 16 IEEE-754 digits (e.g., `r2_06` `1.0664722515739713`, `r2_08` `1.0693080321887907`).
-- **55/55 independent float64 NumPy checks passing:** `max |sel2metal_f32 - numpy_f64| = 5.71e-7` nats/char across all 55 GPU runs; on CPU `float64`, `tests/test_bigbabytalk.py` pins all 12 architectures on both `char` and `bpe` to `\lt 10^{-10}` nats/char.
+On raw characters (`L = 64` characters rather than `~154` BPE characters, and `5.68` passes rather than `13.69`), the architectural signal is roughly `3x` larger (`-0.050` to `-0.065` nats/char) and strictly negative on every seed, while 2-stage vs. 3-stage WSD on unmodified `char.sel` remains a tie (`1.3170` vs. `1.3166`).
 
-## What each 1-to-3-line `.sel` & `via` mechanism contributed
+## The declarative `.sel` & `via` edits (and what `1–3 lines` actually costs)
 
-### 1. Piecewise warmup-stable-cooldown (`>>` stage composition) vs. smooth cosine floor
+### Exact mathematical diffs in `.sel`
 
-```sel
-fit via adam(0.008, 578) >> adam(0.0024, 153) >> adam(0.0008, 119) batch 24 warmup 51 measure 128
-```
+Each literature variant modifies [`models/bpe.sel`](../models/bpe.sel) or [`models/char.sel`](../models/char.sel) in 1 to 3 lines:
 
-Adding a `10%` cosine LR floor (`r2_02`, `opt::min_lr_ratio = 0.10`, `1.1098` full holdout) improved over zero-floor cosine at `8e-3` (`04_lr8e3`, `1.1166`) by `-0.0068` nats/char, confirming that terminal LR starvation hurts. Yet piecewise `>>` WSD (`1.0881 ± 0.0117` for 3-stage WSD-3; `1.0894 ± 0.0134` for 2-stage WSD-2) beat the smooth cosine floor by **`-0.021` nats/char** on unmodified `bpe.sel` because holding peak LR across the first `68–76%` of steps makes far more progress before annealing. Multi-seed testing also clarified that 3-stage vs. 2-stage WSD alone is essentially a tie (`-0.0013` on BPE, `-0.0004` on `char`).
+1. **Piecewise `>>` WSD schedule (0 model lines):**
+   ```sel
+   fit via adam(0.008, 578) >> adam(0.0024, 153) >> adam(0.0008, 119) batch 24 warmup 51 measure 128
+   ```
+   Holding peak LR before stepwise cooldown beat a smooth `10%` cosine floor at `8e-3` (`r2_02`, `1.1098` on `seed = 0`) by `-0.0215` nats/char on unmodified `bpe.sel`.
+2. **ALiBi relative-distance attention (2 `.sel` lines, `-4,096` weights):**
+   ```sel
+   slope[h: 0..NH-1] = 2 ^ (-8 * (h + 1) / NH)
+   alibi[h, i, j]    = M[i, j] + sqrt(DK) * slope[h] * relu(pos[i] - pos[j])
+   ```
+   *(Mechanistic note: we hypothesize ALiBi helps on `Dtr = windows(Str, L)` partly because random stream offsets give absolute index `i = 0` no fixed story/sentence alignment and partly from its local recency bias, **but** that explanation is untested here—a fixed sinusoidal `posenc` or story-aligned window control is needed to separate shift invariance from parameter reduction and recency bias.)*
+3. **`RMSNorm`, Primer `ReLU^2`, and iso-parameter `SwiGLU` (1–2 `.sel` lines; `-45` Metal kernels for `rms`):**
+   ```sel
+   rms(x)  = x / sqrt(mean(x * x) + 1e-5)
+   silu(u) = u * sigmoid(u)
 
-### 2. Shift-invariant ALiBi relative-distance attention (2 `.sel` lines, `-4,096` weights)
+   ffn_relu2(dm, dh) ? W1[dh, dm], b1[dh], W2[dm, dh], b2[dm] =
+     map(\x. x + W2 (relu(W1 norm(x) + b1) ^ 2) + b2)
 
-```sel
-slope[h: 0..NH-1] = 2 ^ (-8 * (h + 1) / NH)
-alibi[h, i, j]    = M[i, j] + sqrt(DK) * slope[h] * relu(pos[i] - pos[j])
-```
+   ffn_swiglu(dm, dhg) ? Wg[dhg, dm], bg[dhg], Wu[dhg, dm], bu[dhg], W2[dm, dhg], b2[dm] =
+     map(\x. (\nx. x + W2 (silu(Wg nx + bg) * (Wu nx + bu)) + b2) (rms(x)))
+   ```
+4. **Training-only regularized loss (`reg_xent`) & `-21.9%`-parameter tied `codec` (2 `.sel` lines each):**
+   ```sel
+   reg_xent(z, y) = 0.985 * xent(z, y) + 0.015 * (logsumexp(z) - mean(z)) + 1e-4 * (logsumexp(z) ^ 2)
+   codec(v, dm, body) ? Em[v, dm] = \x. map(\h. Em rms(h)) (body Em[x])
+   ```
+   On `seed = 0`, tying input/output embeddings (`r2_11`, `131,712` weights, `254` kernels) scored `1.0754` full holdout—ahead of `168,576`-parameter unmodified `bpe.sel` (`1.0882`) with `36,864` fewer weights.
 
-Because `Dtr = windows(Str, L)` samples arbitrary offsets from the stream, learned absolute `posenc(L, DM)` wastes capacity and gradient noise on arbitrary window phase. Across 3 seeds under identical WSD-3 schedules, adding **only** 2-line ALiBi with plain ReLU (`r2_05` vs. `r2_03`) dropped full-holdout BPE loss from `1.0881 -> 1.0794` (`-0.0087` nats/char), shrank cross-seed standard deviation from `0.0117 -> 0.0078`, and removed `4,096` parameters.
+### Accounting honestly for harness & referee lines of code
 
-### 3. Polynomial & gated FFNs: Primer `ReLU^2` and iso-parameter `SwiGLU` (1 to 2 `.sel` lines)
+In this repository, `experiments/sweep_sel2metal.py` (`~1,400` lines) generates the 12 `.sel` variants from Python templates and includes a ~115-line hand-written `forward_variant_numpy` referee covering every variant. Counting honestly:
 
-```sel
-silu(u) = u * sigmoid(u)
+- **If a researcher had to write a custom NumPy forward pass for every 2-line `.sel` edit**, the true per-variant prototyping cost would be ~15–30 lines of Python plus `.sel`, not 1–3 lines.
+- **In normal interactive `.sel` prototyping, zero Python or per-variant referee code is required:** you edit a standalone ~25-line `.sel` file directly (`sel2metal run model.sel fit tail_loss`) and get two independent generic `float64` referees automatically—`sel`'s own reference Python/NumPy AST interpreter (`selection-calculus/sel`) and `sel2metal --backend cpu` (`Accelerate` `float64`) / `metal-df64`. `sweep_sel2metal.py` hand-coded `forward_variant_numpy` solely to satisfy `docs/PLAN.md`'s stricter *"plain NumPy written from the formulas, no SEL"* audit rule across all 55 runs; in day-to-day use, that bespoke NumPy check only needs to be written **once** for a final promoted Ladder A architecture.
 
-ffn_relu2(dm, dh) ? W1[dh, dm], b1[dh], W2[dm, dh], b2[dm] =
-  map(\x. x + W2 (relu(W1 norm(x) + b1) ^ 2) + b2)
+## Methodological limitations of the `tiny` sweeps (to fix on Rung `A0`)
 
-ffn_swiglu(dm, dhg) ? Wg[dhg, dm], bg[dhg], Wu[dhg, dm], bu[dhg], W2[dm, dhg], b2[dm] =
-  map(\x. (\nx. x + W2 (silu(Wg nx + bg) * (Wu nx + bu)) + b2) (rms(x)))
-```
+1. **Learning rate is confounded with architecture.** Most Round-2 variants were compared at a single fixed peak LR (`8e-3`), yet raising `ALiBi + RMSNorm + ReLU^2` from `lr = 8e-3` (`r2_07`, `1.0737`) to `lr = 1e-2` (`r2_09`, `1.0664`) moved full-holdout BPE loss by **`-0.0073` nats/char**—as large as the gaps between candidate architectures—and unmodified `bpe.sel + WSD-3` was not swept at `1e-2`. Ranking architectures cleanly requires a per-variant peak-LR sweep.
+2. **Variant selection and reporting shared one held-out split (`Dte`).** All 25 BPE runs were evaluated on the same `25,555`-character held-out split (`325` windows), meaning `Dte` acted as a validation set rather than an untouched test set. Rung `A0` must split held-out data into disjoint **`val`** (for LR + variant selection) and **`test`** (evaluated once on locked finalists).
+3. **Toy multi-pass regime (`230 KB` read `5.7–13.7` times).** Positional-bias and regularization gains in small multi-epoch regimes do not automatically transfer to single-pass training at larger scale. Testing whether the `-0.050` to `-0.065` nats/char `char.sel` gain (and `-0.02` BPE gain) survives single-pass **Rung `A0` (`1.4M` weights, `17.2M` TinyStories characters)** is the decisive next experiment.
+4. **Custom first-order optimizer rules (`via rule(step)`) are not yet zero-tax.** Expressing forward models, objectives, and `>>` stage schedules in `.sel` runs at full Metal speed today, whereas custom optimizer step rules (`via rule(step)` for decoupled AdamW, global gradient clipping, Lion/Muon) currently dispatch per-parameter host graphs without step-index schedule hooks (`docs/PLAN.md` gap row 5; `sel2metal/THESIS.md` Stage 3).
 
-On top of ALiBi (`1.0794`), squaring the FFN ReLU (`r2_06`) contributed another **`-0.0112` nats/char** (`1.0682 ± 0.0052` on BPE; `-0.0499` over WSD-3 on `char.sel`), while pairing `RMSNorm` with iso-parameter `SwiGLU` at `DHG = 170` (`r2_08`) contributed **`-0.0136` nats/char** on BPE (`1.0658 ± 0.0091`, reaching **`1.0554` / `1.5227` bpc** on `seed=1`) and **`-0.0650` nats/char** over WSD-3 on `char.sel` (`1.2516 ± 0.0050`).
+## Complete single-seed reference tables (`seed = 0`, Apple M3 Ultra `metal-f32`)
 
-### 4. `RMSNorm` (`-45` Metal kernels) & high-LR tolerance (`lr = 1.0e-2`)
+### Round 2 BPE 12-variant matrix (`seed = 0`, `V = 512`)
 
-```sel
-rms(x) = x / sqrt(mean(x * x) + 1e-5)
-```
-
-Dropping LayerNorm's mean-centering pass cuts compiled Metal kernel count from `299` to `254` (`-15.1%`). At `lr = 8e-3`, `ALiBi + RMSNorm + ReLU^2` (`r2_07`, `1.0737`) trailed centering `LayerNorm + ReLU^2` (`r2_06`, `1.0665` on `seed=0`) by `0.0073` nats/char—but raising peak LR to **`1.0e-2`** (`r2_09`, `1.0e-2 >> 3.0e-3 >> 1.0e-3`) dropped `ALiBi + RMSNorm + ReLU^2` right down to **`1.0664` full holdout** (`1.0849` 128-win) at **`4.40 ms/step`** (`3.74 s` total wall time).
-
-### 5. Training-only regularized objective (`reg_xent`) & `-21.9%` tied `codec` embeddings
-
-```sel
-reg_xent(z, y) = 0.985 * xent(z, y) + 0.015 * (logsumexp(z) - mean(z)) + 1e-4 * (logsumexp(z) ^ 2)
-codec(v, dm, body) ? Em[v, dm] = \x. map(\h. Em rms(h)) (body Em[x])
-```
-
-- **Variance compression (`r2_10`):** Adding `1.5%` uniform label smoothing and `10^-4` logit Z-loss on `Dtr` (while scoring exact `xent` on `Dte`) achieved **`1.0712 ± 0.0035`** across 3 seeds—cutting cross-seed standard deviation to nearly one-fourth of the unmodified baseline (`0.0035` vs. `0.0134`).
-- **Parameter efficiency (`r2_11`):** Tying input and output token embeddings in one `codec` module cut parameter count by **`21.9%`** (`131,712` vs. `168,576` weights, `254` kernels) while scoring **`1.0754` full holdout** (`1.551` bpc)—beating every `168,576`-parameter unmodified `bpe.sel` run (`1.0881–1.2811`) with `36,864` fewer weights.
-
-## Complete `tiny` rung receipts
-
-### Round 2 BPE single-seed full 12-variant matrix (`seed = 0`, `V = 512`)
-
-| Rank (325-win) | Variant ID | Arch | Init | Params | Kernels | `ms/step` | 128-win tail (`nats/c`) | Full 325-win tail (`nats/c`) | Full-hold `bpc` |
+| Rank (`seed=0` 325-win) | Variant ID | Arch | Init | Params | Kernels | `ms/step` | 128-win tail (`nats/c`) | Full 325-win tail (`nats/c`) | Full-hold `bpc` |
 | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | `r2_09_alibi_rmsnorm_relu2_wsd3_lr1e2` | `alibi_rmsnorm_relu2` | `fan_in` | 164,480 | 254 | 4.40 | 1.0849 | **1.0664** | **1.5385** |
-| 2 | `r2_06_alibi_relu2_wsd3_lr8e3` | `alibi_relu2` | `fan_in` | 164,480 | 295 | 4.80 | 1.0849 | **1.0665** | **1.5386** |
-| 3 | `r2_12_alibi_rmsnorm_swiglu_batch16_wsd3` | `alibi_rmsnorm_swiglu` | `fan_in` | 164,780 | 282 | 5.09 | 1.0859 | **1.0678** | **1.5405** |
-| 4 | `r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3` | `alibi_rmsnorm_swiglu` | `fan_in` | 164,780 | 282 | 4.74 | 1.0905 | **1.0693** | **1.5427** |
+| 1 | `r2_09_alibi_rmsnorm_relu2_wsd3_lr1e2` | `alibi_rmsnorm_relu2` | `fan_in` | 164,480 | 254 | 4.40 | 1.0849 | 1.0664 | 1.5385 |
+| 2 | `r2_06_alibi_relu2_wsd3_lr8e3` | `alibi_relu2` | `fan_in` | 164,480 | 295 | 4.80 | 1.0849 | 1.0665 | 1.5386 |
+| 3 | `r2_12_alibi_rmsnorm_swiglu_batch16_wsd3` | `alibi_rmsnorm_swiglu` | `fan_in` | 164,780 | 282 | 5.09 | 1.0859 | 1.0678 | 1.5405 |
+| 4 | `r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3` | `alibi_rmsnorm_swiglu` | `fan_in` | 164,780 | 282 | 4.74 | 1.0905 | 1.0693 | 1.5427 |
 | 5 | `r2_05_alibi_relu_wsd3_lr8e3` | `alibi_relu` | `fan_in` | 164,480 | 293 | 4.74 | 1.0987 | 1.0705 | 1.5444 |
 | 6 | `r2_10_alibi_rmsnorm_relu2_regxent_wsd3` | `alibi_rmsnorm_relu2_regxent` | `fan_in` | 164,480 | 259 | 4.67 | 1.0901 | 1.0708 | 1.5449 |
 | 7 | `r2_07_alibi_rmsnorm_relu2_wsd3_lr8e3` | `alibi_rmsnorm_relu2` | `fan_in` | 164,480 | 254 | 8.11 | 1.0959 | 1.0737 | 1.5491 |
-| 8 | `r2_11_alibi_tied_relu2_wsd3_lr8e3` | `alibi_tied_relu2` | `res_scaled` | **131,712** | 254 | 7.17 | 1.0958 | 1.0754 | 1.5514 |
+| 8 | `r2_11_alibi_tied_relu2_wsd3_lr8e3` | `alibi_tied_relu2` | `res_scaled` | 131,712 | 254 | 7.17 | 1.0958 | 1.0754 | 1.5514 |
 | 9 | `r2_03_wsd3_lr8e3` | `baseline` | `fan_in` | 168,576 | 299 | 4.18 | 1.1079 | 1.0882 | 1.5700 |
 | 10 | `r2_01_r1_champion_wsd_lr6e3` *(control)* | `baseline` | `fan_in` | 168,576 | 299 | 4.06 | 1.1215 | 1.0957 | 1.5808 |
 | 11 | `r2_04_relu2_fanin_wsd3_lr8e3` | `relu2` | `fan_in` | 168,576 | 301 | 5.19 | 1.1168 | 1.0958 | 1.5809 |
 | 12 | `r2_02_cosine_floor_lr8e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.95 | 1.1302 | 1.1098 | 1.6010 |
 
-### Round 1 BPE full 13-variant matrix (`seed = 0`, `V = 512`)
+### Round 1 BPE 13-variant matrix (`seed = 0`, `V = 512`)
 
-| Rank (325-win) | Variant ID | Arch | Init | Params | Kernels | `ms/step` | 128-win tail (`nats/c`) | Full 325-win tail (`nats/c`) | Full-hold `bpc` |
+| Rank (`seed=0` 325-win) | Variant ID | Arch | Init | Params | Kernels | `ms/step` | 128-win tail (`nats/c`) | Full 325-win tail (`nats/c`) | Full-hold `bpc` |
 | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | `06_wsd_two_stage` | `baseline` | `fan_in` | 168,576 | 299 | 4.01 | 1.1215 | **1.0957** | **1.5808** |
+| 1 | `06_wsd_two_stage` | `baseline` | `fan_in` | 168,576 | 299 | 4.01 | 1.1215 | 1.0957 | 1.5808 |
 | 2 | `04_lr8e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.98 | 1.1363 | 1.1166 | 1.6109 |
 | 3 | `09_relu2_primer` | `relu2` | `depth_mup` | 168,576 | 301 | 4.04 | 1.1461 | 1.1258 | 1.6242 |
 | 4 | `07_small_batch16_eq_tokens` | `baseline` | `fan_in` | 168,576 | 299 | 5.46 | 1.1564 | 1.1326 | 1.6340 |
@@ -145,13 +151,7 @@ codec(v, dm, body) ? Em[v, dm] = \x. map(\h. Em rms(h)) (body Em[x])
 | 12 | `11_qknorm_lr1e2` | `qknorm` | `depth_mup` | 168,584 | 355 | 7.74 | 1.2136 | 1.1874 | 1.7131 |
 | 13 | `01_baseline_lr3e3` *(control)* | `baseline` | `fan_in` | 168,576 | 299 | 4.32 | 1.3024 | 1.2811 | 1.8483 |
 
-## Scope boundaries & remaining gate before removing "Preliminary"
-
-1. **What is now closed on the `tiny` rung:** Multi-seed (`seeds = 0, 1, 2`) and cross-tokenizer (`bpe` `V = 512` and `char` `V = 65`) checks confirm that 1-to-3-line declarative `.sel` edits (`ALiBi + RMSNorm + SwiGLU` and `ALiBi + ReLU^2`) consistently outperform unmodified `bpe.sel` and `char.sel` by `-0.024` to `-0.065` nats/char under matched WSD schedules (and by `-0.063` to `-0.085` nats/char over `README.md`'s tuned AdamW + clip receipts) with fewer weights, `3.3–4.1 s` warm GPU runtimes, and `0` compiler edits.
-2. **Remaining scale gate (single-pass Rung `A0`):** Both `tiny` workloads are multi-pass (`13.7` passes on BPE, `5.7` passes on `char`) over `229,854` characters. Verifying `r2_08` and `r2_06` against `r2_01` on single-pass **Rung `A0` (`1.4M` weights, `17.2M` TinyStories characters)** is the final check before adopting the winner for Ladder A (`A1`–`A4`) and recording the companion note upstream in `sel`.
-3. **Explicit boundary on custom first-order optimizer rules (`via rule(step)`):** While `sel` expresses custom parameter update rules syntactically, `sel2metal` currently dispatches `rule(...)` step graphs per parameter from the host without step-index schedule hooks (`docs/PLAN.md` gap row 5; `sel2metal/THESIS.md` Stage 3). Zero-tax prototyping is claimed today for **forward architectures, objectives, and piecewise `>>` schedules**, whereas zero-tax custom optimizer rules (decoupled AdamW, global L2 gradient clipping, Lion/Muon) remain open Stage-3 compiler work.
-
-## Reproducing the full 55-run suite & figure
+## Reproducing the 55-run suite & figure
 
 ```sh
 python3 experiments/sweep_sel2metal.py --round 1 --suite all --verify-numpy --out artifacts/sweeps/sel2metal_all
