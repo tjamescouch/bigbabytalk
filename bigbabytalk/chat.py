@@ -34,7 +34,13 @@ import urllib.request
 import numpy as np
 
 from .bpe import BPETokenizer
-from .checkpoint import latest_checkpoint_path, load_checkpoint, save_checkpoint
+from .checkpoint import (
+    best_checkpoint_path,
+    latest_checkpoint_path,
+    load_checkpoint,
+    save_best_checkpoint,
+    save_checkpoint,
+)
 from .corpus import (
     PACKAGE_ROOT,
     load_excluded_hashes,
@@ -52,6 +58,7 @@ from .metal import (
     parse_sel2metal_backend_flag,
     sel2metal_info,
 )
+from .reference import bootstrap_char_loss_interval
 from .rungs import RungSpec, nats_to_bpc, param_shapes
 
 # Pinned TinyStories corpora at revision f54c09fd23315a6f9c86f9dc80f725de7d8f9c64:
@@ -667,6 +674,65 @@ def _resolve_shards_subdir(
     return work_dir / f"shards_{tier}{mb_suffix}_v{int(vocab_size)}"
 
 
+def _stratified_train_val_test_split(
+    items: list,
+    length_fn,
+    n_val: int,
+    n_test: int,
+    rng: np.random.Generator,
+) -> tuple[list, list, list]:
+    """Partition whole documents/plays/trees into disjoint `(train, val, test)` splits
+    stratified by character/token length so `val` and `test` have matched size and
+    length distributions without breaking whole-document isolation.
+    """
+    n = len(items)
+    n_val = max(0, min(int(n_val), n // 3))
+    n_test = max(0, min(int(n_test), n // 3))
+    if n_val == 0 and n_test == 0:
+        perm = rng.permutation(n)
+        return [items[int(i)] for i in perm], [], []
+
+    indexed = sorted(enumerate(items), key=lambda pair: (length_fn(pair[1]), pair[0]))
+    ordered = [it for _, it in indexed]
+    n_strata = max(1, min(n_val, n_test) if (n_val > 0 and n_test > 0) else max(n_val, n_test))
+
+    tr_out: list = []
+    va_out: list = []
+    te_out: list = []
+    for s_idx in range(n_strata):
+        lo = (s_idx * n) // n_strata
+        hi = ((s_idx + 1) * n) // n_strata
+        bucket = ordered[lo:hi]
+        b_perm = rng.permutation(len(bucket))
+        shuffled = [bucket[int(i)] for i in b_perm]
+        cur = 0
+        if len(va_out) < n_val and cur < len(shuffled):
+            va_out.append(shuffled[cur])
+            cur += 1
+        if len(te_out) < n_test and cur < len(shuffled):
+            te_out.append(shuffled[cur])
+            cur += 1
+        tr_out.extend(shuffled[cur:])
+
+    if len(va_out) < n_val or len(te_out) < n_test:
+        rem_perm = rng.permutation(len(tr_out))
+        tr_shuf = [tr_out[int(i)] for i in rem_perm]
+        need_v = n_val - len(va_out)
+        need_t = n_test - len(te_out)
+        va_out.extend(tr_shuf[:need_v])
+        te_out.extend(tr_shuf[need_v : need_v + need_t])
+        tr_out = tr_shuf[need_v + need_t :]
+    else:
+        tr_perm = rng.permutation(len(tr_out))
+        tr_out = [tr_out[int(i)] for i in tr_perm]
+
+    va_perm = rng.permutation(len(va_out))
+    te_perm = rng.permutation(len(te_out))
+    va_out = [va_out[int(i)] for i in va_perm]
+    te_out = [te_out[int(i)] for i in te_perm]
+    return tr_out, va_out, te_out
+
+
 def prepare_chat_workspace(
     *,
     work_dir: Path,
@@ -754,22 +820,39 @@ def prepare_chat_workspace(
 
         # Filter to plays yielding >= 1 dialogue block under the chosen prose/verse mode
         usable_plays = []
+        play_sft_map: dict[int, list[str]] = {}
         for p in plays:
             pre_b, sft_b = extract_play_dialogue_blocks(p, prose_only=prose_only, augment_perspective=False)
             if pre_b and sft_b:
                 usable_plays.append(p)
+                play_sft_map[id(p)] = sft_b
         if len(usable_plays) < 6:
             raise ValueError(f"Too few usable CC0 plays ({len(usable_plays)}) in {se_jsonl}")
 
         rng = np.random.default_rng(seed)
-        perm = rng.permutation(len(usable_plays))
-        usable_plays = [usable_plays[int(i)] for i in perm]
-        n_val_p = max(1, min(6, len(usable_plays) // 16))
-        n_test_p = max(1, min(6, len(usable_plays) // 16))
-        n_tr_p = len(usable_plays) - n_val_p - n_test_p
-        tr_plays = usable_plays[:n_tr_p]
-        va_plays = usable_plays[n_tr_p : n_tr_p + n_val_p]
-        te_plays = usable_plays[n_tr_p + n_val_p :]
+        n_hold_p = max(1, min(8, len(usable_plays) // 14))
+        _archaic_toks = {
+            "thou", "thee", "thy", "thine", "hath", "doth", "art", "hast", "shalt", "wilt", "dost"
+        }
+
+        def _play_strat_key(play_rec) -> tuple[int, int]:
+            blocks = play_sft_map[id(play_rec)]
+            total_c = sum(len(b) for b in blocks)
+            sample_words = " ".join(blocks[:24]).lower().split()
+            archaic_rate = (
+                sum(1 for w in sample_words if w.strip(".,;:!?\"'()") in _archaic_toks)
+                / max(1, len(sample_words))
+            )
+            era_bucket = 2 if archaic_rate >= 0.004 else (1 if archaic_rate > 0.0 else 0)
+            return (era_bucket, total_c)
+
+        tr_plays, va_plays, te_plays = _stratified_train_val_test_split(
+            usable_plays,
+            _play_strat_key,
+            n_hold_p,
+            n_hold_p,
+            rng,
+        )
 
         tr_pre_blocks: list[str] = []
         tr_sft_blocks: list[str] = []
@@ -889,14 +972,15 @@ def prepare_chat_workspace(
             raise ValueError(f"Too few valid English OASST2 trees ({len(bundles)}) in {raw_files['oasst2']}")
 
         rng = np.random.default_rng(seed)
-        perm = rng.permutation(len(bundles))
-        bundles = [bundles[int(i)] for i in perm]
         n_val_t = min(val_stories_target, max(2, len(bundles) // 20))
         n_test_t = min(test_stories_target, max(2, len(bundles) // 20))
-        n_tr_t = len(bundles) - n_val_t - n_test_t
-        tr_bundles = bundles[:n_tr_t]
-        va_bundles = bundles[n_tr_t : n_tr_t + n_val_t]
-        te_bundles = bundles[n_tr_t + n_val_t :]
+        tr_bundles, va_bundles, te_bundles = _stratified_train_val_test_split(
+            bundles,
+            lambda b: len(b.primary_dialogue),
+            n_val_t,
+            n_test_t,
+            rng,
+        )
 
         chat_tr_blocks: list[str] = [b.primary_dialogue for b in tr_bundles]
         all_oasst_tr: list[str] = []
@@ -926,13 +1010,15 @@ def prepare_chat_workspace(
             src_desc = str(raw_files["oasst2"])
         else:
             dolly_blocks = parse_dolly_jsonl(raw_files["dolly"])
-            d_perm = rng.permutation(len(dolly_blocks))
-            dolly_blocks = [dolly_blocks[int(i)] for i in d_perm]
             d_val = min(200, max(2, len(dolly_blocks) // 25)) if len(dolly_blocks) >= 10 else 0
             d_test = min(200, max(2, len(dolly_blocks) // 25)) if len(dolly_blocks) >= 10 else 0
-            d_tr = dolly_blocks[: len(dolly_blocks) - d_val - d_test]
-            d_va = dolly_blocks[len(d_tr) : len(d_tr) + d_val]
-            d_te = dolly_blocks[len(d_tr) + d_val :]
+            d_tr, d_va, d_te = _stratified_train_val_test_split(
+                dolly_blocks,
+                len,
+                d_val,
+                d_test,
+                rng,
+            )
 
             sft_tr_all = chat_tr_blocks + d_tr
             rng.shuffle(sft_tr_all)
@@ -941,22 +1027,27 @@ def prepare_chat_workspace(
 
             max_wiki_bytes = int(round(float(max_mb) * 1_000_000)) if (max_mb is not None and float(max_mb) > 0) else None
             print(f"[prep] streaming plain-English articles from {raw_files['simplewiki']} ...", flush=True)
-            wiki_val_hold: list[str] = []
-            wiki_test_hold: list[str] = []
+            wiki_hold_pool: list[str] = []
             bpe_wiki_sample: list[str] = []
             bpe_wiki_chars = 0
-            wiki_count = 0
             for art in iter_simplewiki_articles_bz2(raw_files["simplewiki"], max_text_bytes=max_wiki_bytes):
-                wiki_count += 1
-                if len(wiki_val_hold) < 200 and (wiki_count % 7 == 1):
-                    wiki_val_hold.append(art)
-                elif len(wiki_test_hold) < 200 and (wiki_count % 7 == 2):
-                    wiki_test_hold.append(art)
+                title_key = art.split("\n", 1)[0].encode("utf-8", errors="ignore")
+                bucket_byte = hashlib.sha256(title_key).digest()[0]
+                if len(wiki_hold_pool) < 400 and bucket_byte < 8:
+                    wiki_hold_pool.append(art)
                 elif bpe_wiki_chars < 6_000_000:
                     bpe_wiki_sample.append(art)
                     bpe_wiki_chars += len(art) + 2
-                if bpe_wiki_chars >= 6_000_000 and len(wiki_val_hold) >= 200 and len(wiki_test_hold) >= 200:
+                if bpe_wiki_chars >= 6_000_000 and len(wiki_hold_pool) >= 400:
                     break
+            n_wiki_each = len(wiki_hold_pool) // 2
+            _, wiki_val_hold, wiki_test_hold = _stratified_train_val_test_split(
+                wiki_hold_pool[: 2 * n_wiki_each],
+                len,
+                n_wiki_each,
+                n_wiki_each,
+                rng,
+            )
 
             sft_sample_txt = "\n\n".join(sft_tr_all[:2500])
             bpe_train_txt = "\n\n".join(bpe_wiki_sample) + "\n\n" + sft_sample_txt
@@ -1432,6 +1523,49 @@ def eval_r2_08_loss_numpy(
     clen = np.asarray(token_char_lengths, dtype=np.float64)
     mean_cpt = float(clen[Y_i[:, start_pos:]].mean())
     return tok_loss / max(1e-12, mean_cpt)
+
+
+def eval_r2_08_loss_with_ci(
+    params: dict[str, np.ndarray],
+    X: np.ndarray,
+    Y: np.ndarray,
+    *,
+    token_char_lengths: np.ndarray,
+    start_pos: int = 0,
+    batch_chunk: int = 32,
+    dtype=np.float64,
+    n_boot: int = 2000,
+    ci: float = 0.95,
+    seed: int = 0,
+) -> dict[str, float | int]:
+    """Evaluate character-normalized cross-entropy (`nats/char`) for `r2_08` together
+    with a ratio-of-sums bootstrap confidence interval over evaluation windows `(X, Y)`.
+    """
+    X_i = np.asarray(X, dtype=np.int64)
+    Y_i = np.asarray(Y, dtype=np.int64)
+    n = len(X_i)
+    nl = sum(1 for k in params if k.startswith("attn") and k.endswith(".Wq"))
+    clen = np.asarray(token_char_lengths, dtype=np.float64)
+    win_nats_parts: list[np.ndarray] = []
+    win_chars_parts: list[np.ndarray] = []
+    for s in range(0, n, batch_chunk):
+        xb = X_i[s : s + batch_chunk]
+        yb = Y_i[s : s + batch_chunk, start_pos:]
+        logits = forward_r2_08_numpy(params, xb, nl=nl, dtype=dtype)[:, start_pos:, :]
+        mx = np.max(logits, axis=-1, keepdims=True)
+        logp = logits - mx - np.log(np.sum(np.exp(logits - mx), axis=-1, keepdims=True))
+        picked = np.take_along_axis(logp, yb[:, :, None], axis=-1)[..., 0]
+        win_nats_parts.append(np.sum(-picked, axis=-1, dtype=np.float64))
+        win_chars_parts.append(np.sum(clen[yb], axis=-1, dtype=np.float64))
+    wn = np.concatenate(win_nats_parts)
+    wc = np.concatenate(win_chars_parts)
+    pt, lo, hi = bootstrap_char_loss_interval(wn, wc, n_boot=n_boot, ci=ci, seed=seed)
+    return {
+        "nats_per_char": pt,
+        "ci_lo": lo,
+        "ci_hi": hi,
+        "n_windows": int(len(wn)),
+    }
 
 
 class ALiBiSwiGLUDecoder:
@@ -2624,6 +2758,11 @@ class ChatTrainSummary:
     weights_sha256: str
     interrupted: bool
     figure_path: Path | None
+    val_tail_ci95: tuple[float, float] = (float("nan"), float("nan"))
+    test_tail_ci95: tuple[float, float] = (float("nan"), float("nan"))
+    best_step: int = 0
+    best_val_tail_nats_per_char: float = float("nan")
+    evaluated_checkpoint: str = "best"
 
 
 def train_r2_08_for_chat(
@@ -2646,6 +2785,7 @@ def train_r2_08_for_chat(
     eval_windows: int = 96,
     sample_every_chunks: int = 3,
     resume: bool = True,
+    prefer_best: bool = True,
     seed: int = 0,
 ) -> tuple[ChatTrainSummary, PreparedChatWorkspace, RungSpec, dict[str, np.ndarray]]:
     """Train `r2_08` (`alibi_rmsnorm_swiglu`) for `minutes` wall-clock minutes (or `max_steps`)
@@ -2745,7 +2885,10 @@ def train_r2_08_for_chat(
         if chat_val_mm is not None
         else (None, None)
     )
-    X_test, Y_test = make_eval_windows(test_mm, spec.L, max_windows=max(128, eval_windows), stride=spec.L2)
+    # Exit evaluation uses the exact same symmetric strided-window procedure on both val and test
+    exit_max_win: int | None = 256 if n_params >= 20_000_000 else None
+    X_val_exit, Y_val_exit = make_eval_windows(val_mm, spec.L, max_windows=exit_max_win, stride=spec.L2)
+    X_test_exit, Y_test_exit = make_eval_windows(test_mm, spec.L, max_windows=exit_max_win, stride=spec.L2)
     clen = ws.bpe.token_char_lengths
 
     memory_banner: str | None = None
@@ -2883,6 +3026,17 @@ def train_r2_08_for_chat(
     chunk_num = 0
     val_tail = float("nan")
     chat_val_tail = float("nan")
+    best_inloop_val = float("inf")
+    best_step = 0
+    if resume and (ckpt_dir / "best.json").exists():
+        try:
+            b_meta = json.loads((ckpt_dir / "best.json").read_text(encoding="utf-8"))
+            bv = b_meta.get("extra", {}).get("val_tail_nats_per_char")
+            if bv is not None and np.isfinite(float(bv)):
+                best_inloop_val = float(bv)
+                best_step = int(b_meta.get("step", 0))
+        except Exception:
+            pass
     sample_prompts = (
         (
             "User: Why does ice float on liquid water?\nBaby:",
@@ -3041,6 +3195,21 @@ def train_r2_08_for_chat(
                 extra=extra_meta,
                 keep_last=ckpt_keep,
             )
+            if np.isfinite(val_tail) and val_tail < best_inloop_val:
+                best_inloop_val = float(val_tail)
+                best_step = int(runner.cur_step)
+                save_best_checkpoint(
+                    ckpt_dir,
+                    rung=spec.name,
+                    step=runner.cur_step,
+                    chars_seen=chars_seen,
+                    seed=seed,
+                    params=runner.params,
+                    opt_m=runner.opt_m,
+                    opt_v=runner.opt_v,
+                    history=history,
+                    extra=extra_meta,
+                )
 
             if use_step_budget and max_steps:
                 rem_st = max(0, int(max_steps) - runner.cur_step)
@@ -3084,57 +3253,17 @@ def train_r2_08_for_chat(
         signal.signal(signal.SIGINT, prev_sigint)
 
     final_params = runner.params
+    final_step = int(runner.cur_step)
     raw_elapsed = prior_elapsed_s + (time.time() - session_t0)
-    if interrupted and history and int(history[-1].get("step", -1)) == runner.cur_step:
+    if interrupted and history and int(history[-1].get("step", -1)) == final_step:
         total_elapsed = float(history[-1].get("elapsed_s", raw_elapsed))
     else:
         total_elapsed = raw_elapsed
-    tokens_seen = runner.cur_step * spec.batch * spec.L
+    tokens_seen = final_step * spec.batch * spec.L
     chars_seen = int(round(tokens_seen * ws.chars_per_token))
 
-    # Final untouched test evaluation in float64 NumPy referee
-    print("\n[eval] scoring untouched test split in independent float64 NumPy referee ...", flush=True)
-    test_tail_f64 = eval_r2_08_loss_numpy(
-        final_params,
-        X_test,
-        Y_test,
-        token_char_lengths=clen,
-        start_pos=spec.L2,
-        batch_chunk=ref_batch_chunk,
-        dtype=np.float64,
-    )
-    if math.isnan(val_tail):
-        val_tail = eval_r2_08_loss_numpy(
-            final_params,
-            X_val,
-            Y_val,
-            token_char_lengths=clen,
-            start_pos=spec.L2,
-            batch_chunk=ref_batch_chunk,
-            dtype=np.float64,
-        )
-    if has_chat and X_cval is not None and Y_cval is not None:
-        chat_val_tail = eval_r2_08_loss_numpy(
-            final_params,
-            X_cval,
-            Y_cval,
-            token_char_lengths=clen,
-            start_pos=spec.L2,
-            batch_chunk=ref_batch_chunk,
-            dtype=np.float32,
-        )
-
-    fig_path = draw_chat_training_curve(
-        history,
-        ckpt_dir / "training_curve.png",
-        title=(
-            f"r2_08 (ALiBi + RMSNorm + SwiGLU, {n_params:,} params, L={spec.L}) — "
-            f"test={test_tail_f64:.4f} nats/char ({nats_to_bpc(test_tail_f64):.3f} bpc)"
-        ),
-    )
-
-    # Persist final test receipt into latest checkpoint metadata
-    final_extra = {
+    # Persist latest checkpoint first so resume state always reflects the terminal step
+    latest_extra = {
         "arch": "alibi_rmsnorm_swiglu",
         "variant_id": "r2_08",
         "preset": preset.name,
@@ -3153,32 +3282,156 @@ def train_r2_08_for_chat(
         "peak_lr": spec.lr,
         "elapsed_s": total_elapsed,
         "shards_dir": str(ws.work_dir),
-        "val_tail_nats_per_char": val_tail,
+        "val_tail_nats_per_char": val_tail if not math.isnan(val_tail) else None,
         "chat_val_tail_nats_per_char": chat_val_tail if not math.isnan(chat_val_tail) else None,
-        "test_tail_nats_per_char": test_tail_f64,
-        "test_tail_bpc": nats_to_bpc(test_tail_f64),
     }
-    _, sha = save_checkpoint(
+    _, latest_sha = save_checkpoint(
         ckpt_dir,
         rung=spec.name,
-        step=runner.cur_step,
+        step=final_step,
         chars_seen=chars_seen,
         seed=seed,
         params=final_params,
         opt_m=runner.opt_m,
         opt_v=runner.opt_v,
         history=history,
-        extra=final_extra,
+        extra=latest_extra,
         keep_last=ckpt_keep,
     )
+    if (not (ckpt_dir / "best.json").exists()) and (not math.isnan(val_tail) or final_step >= 0):
+        save_best_checkpoint(
+            ckpt_dir,
+            rung=spec.name,
+            step=final_step,
+            chars_seen=chars_seen,
+            seed=seed,
+            params=final_params,
+            opt_m=runner.opt_m,
+            opt_v=runner.opt_v,
+            history=history,
+            extra=latest_extra,
+        )
+        best_step = final_step
+        if not math.isnan(val_tail):
+            best_inloop_val = float(val_tail)
+
+    # Select lowest-val checkpoint by default (`prefer_best=True`) for exit referee & REPL
+    eval_params = final_params
+    eval_step = final_step
+    eval_chars_seen = chars_seen
+    eval_sha = latest_sha
+    evaluated_ckpt_kind = "latest"
+    if prefer_best and best_checkpoint_path(ckpt_dir) is not None:
+        best_st = load_checkpoint(ckpt_dir, prefer_best=True)
+        eval_params = best_st.params
+        eval_step = int(best_st.step)
+        eval_chars_seen = int(best_st.chars_seen)
+        eval_sha = best_st.weights_sha256
+        evaluated_ckpt_kind = "best"
+
+    # Symmetric float64 NumPy referee evaluation with 95% bootstrap intervals on BOTH val and test
+    print(
+        f"\n[eval] scoring val & untouched test splits on {evaluated_ckpt_kind} checkpoint "
+        f"(step {eval_step:,}) in independent float64 NumPy referee ...",
+        flush=True,
+    )
+    val_res = eval_r2_08_loss_with_ci(
+        eval_params,
+        X_val_exit,
+        Y_val_exit,
+        token_char_lengths=clen,
+        start_pos=spec.L2,
+        batch_chunk=ref_batch_chunk,
+        dtype=np.float64,
+        seed=seed,
+    )
+    test_res = eval_r2_08_loss_with_ci(
+        eval_params,
+        X_test_exit,
+        Y_test_exit,
+        token_char_lengths=clen,
+        start_pos=spec.L2,
+        batch_chunk=ref_batch_chunk,
+        dtype=np.float64,
+        seed=seed + 1,
+    )
+    val_tail_f64 = float(val_res["nats_per_char"])
+    val_ci95 = (float(val_res["ci_lo"]), float(val_res["ci_hi"]))
+    test_tail_f64 = float(test_res["nats_per_char"])
+    test_ci95 = (float(test_res["ci_lo"]), float(test_res["ci_hi"]))
+    if not np.isfinite(best_inloop_val):
+        best_inloop_val = val_tail_f64
+
+    if has_chat and X_cval is not None and Y_cval is not None:
+        chat_val_tail = eval_r2_08_loss_numpy(
+            eval_params,
+            X_cval,
+            Y_cval,
+            token_char_lengths=clen,
+            start_pos=spec.L2,
+            batch_chunk=ref_batch_chunk,
+            dtype=np.float64,
+        )
+
+    fig_path = draw_chat_training_curve(
+        history,
+        ckpt_dir / "training_curve.png",
+        title=(
+            f"r2_08 (ALiBi + RMSNorm + SwiGLU, {n_params:,} params, L={spec.L}) — "
+            f"{evaluated_ckpt_kind} step {eval_step:,}: val={val_tail_f64:.3f}, test={test_tail_f64:.3f} nats/c"
+        ),
+    )
+
+    final_extra = {
+        **latest_extra,
+        "evaluated_checkpoint": evaluated_ckpt_kind,
+        "evaluated_step": eval_step,
+        "final_step": final_step,
+        "best_step": int(best_step),
+        "best_inloop_val_tail_nats_per_char": float(best_inloop_val),
+        "val_tail_nats_per_char": val_tail_f64,
+        "val_tail_ci95": [val_ci95[0], val_ci95[1]],
+        "val_eval_windows": int(val_res["n_windows"]),
+        "chat_val_tail_nats_per_char": chat_val_tail if not math.isnan(chat_val_tail) else None,
+        "test_tail_nats_per_char": test_tail_f64,
+        "test_tail_ci95": [test_ci95[0], test_ci95[1]],
+        "test_eval_windows": int(test_res["n_windows"]),
+        "test_tail_bpc": nats_to_bpc(test_tail_f64),
+    }
+    if evaluated_ckpt_kind == "best":
+        save_best_checkpoint(
+            ckpt_dir,
+            rung=spec.name,
+            step=eval_step,
+            chars_seen=eval_chars_seen,
+            seed=seed,
+            params=eval_params,
+            history=history,
+            extra=final_extra,
+        )
+    else:
+        _, eval_sha = save_checkpoint(
+            ckpt_dir,
+            rung=spec.name,
+            step=final_step,
+            chars_seen=chars_seen,
+            seed=seed,
+            params=final_params,
+            opt_m=runner.opt_m,
+            opt_v=runner.opt_v,
+            history=history,
+            extra=final_extra,
+            keep_last=ckpt_keep,
+        )
+
     (ckpt_dir / "summary.json").write_text(
         json.dumps(
             {
-                "step": runner.cur_step,
+                "step": eval_step,
                 "tokens_seen": tokens_seen,
                 "chars_seen": chars_seen,
                 "elapsed_s": total_elapsed,
-                "weights_sha256": sha,
+                "weights_sha256": eval_sha,
                 "figure": str(fig_path) if fig_path else None,
                 **final_extra,
             },
@@ -3188,11 +3441,11 @@ def train_r2_08_for_chat(
         encoding="utf-8",
     )
 
-    done_cval = f" | chat_val={chat_val_tail:.4f}" if not math.isnan(chat_val_tail) else ""
+    done_cval = f" | chat_val={chat_val_tail:.3f}" if not math.isnan(chat_val_tail) else ""
     print(
-        f"[done] step={runner.cur_step:,} ({chars_seen / 1e6:.1f}M chars in {_fmt_mmss(total_elapsed)}) | "
-        f"val={val_tail:.4f}{done_cval} | "
-        f"untouched test={test_tail_f64:.4f} nats/char ({nats_to_bpc(test_tail_f64):.4f} bpc)",
+        f"[done] {evaluated_ckpt_kind} step={eval_step:,} (final={final_step:,}, {chars_seen / 1e6:.1f}M chars in {_fmt_mmss(total_elapsed)}) | "
+        f"val={val_tail_f64:.3f} [{val_ci95[0]:.3f}, {val_ci95[1]:.3f}]{done_cval} | "
+        f"untouched test={test_tail_f64:.3f} [{test_ci95[0]:.3f}, {test_ci95[1]:.3f}] nats/char ({nats_to_bpc(test_tail_f64):.3f} bpc)",
         flush=True,
     )
     if fig_path is not None:
@@ -3203,19 +3456,24 @@ def train_r2_08_for_chat(
         ckpt_dir=ckpt_dir,
         preset=preset.name,
         backend=backend_banner,
-        step=runner.cur_step,
+        step=eval_step,
         tokens_seen=tokens_seen,
         chars_seen=chars_seen,
         elapsed_s=total_elapsed,
-        val_tail_nats_per_char=val_tail,
+        val_tail_nats_per_char=val_tail_f64,
         chat_val_tail_nats_per_char=chat_val_tail,
         test_tail_nats_per_char=test_tail_f64,
         test_tail_bpc=nats_to_bpc(test_tail_f64),
-        weights_sha256=sha,
+        weights_sha256=eval_sha,
         interrupted=interrupted,
         figure_path=fig_path,
+        val_tail_ci95=val_ci95,
+        test_tail_ci95=test_ci95,
+        best_step=int(best_step),
+        best_val_tail_nats_per_char=float(best_inloop_val),
+        evaluated_checkpoint=evaluated_ckpt_kind,
     )
-    return summary, ws, spec, final_params
+    return summary, ws, spec, eval_params
 
 
 # ------------------------------------------------------------------ Interactive Streaming Chat REPL
@@ -3224,10 +3482,17 @@ def load_chat_bundle(
     ckpt_dir: Path,
     *,
     bpe_override: Path | None = None,
+    prefer_best: bool = True,
 ) -> tuple[dict[str, np.ndarray], BPETokenizer, dict]:
-    """Load `(params, bpe, metadata)` from a trained `r2_08` chat checkpoint directory."""
+    """Load `(params, bpe, metadata)` from a trained `r2_08` chat checkpoint directory.
+
+    By default (`prefer_best=True`), loads `best.json` (or the surviving `step_*.json`
+    with the lowest held-out `val_tail_nats_per_char`) so interactive chat and
+    continual RL sessions start from the lowest-validation checkpoint rather than
+    an overfit terminal step.
+    """
     ckpt_dir = Path(ckpt_dir)
-    st = load_checkpoint(ckpt_dir)
+    st = load_checkpoint(ckpt_dir, prefer_best=prefer_best)
     if "p::posenc0.P" in st.params and "p::rmsnorm0.g" not in st.params:
         raise ValueError(
             f"Checkpoint {ckpt_dir} uses the Ladder A baseline GPT architecture "

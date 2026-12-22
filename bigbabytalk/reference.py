@@ -184,6 +184,150 @@ def char_tail_loss(
     return char_loss(params, X, Y, token_char_lengths=token_char_lengths, start_pos=start)
 
 
+def _estimate_moving_block_size(residuals: np.ndarray) -> int:
+    """Estimate circular moving-block bootstrap length via Geyer's (1992) initial
+    positive sequence integrated autocorrelation time on window influence residuals.
+
+    Strided evaluation windows (`stride = L // 2`) overlap by 50% and contiguous
+    windows from the same document/play/conversation tree share style and perplexity.
+    IID window resampling (`block_size = 1`) underestimates variance whenever multi-
+    window documents cluster together; Geyer's paired-lag positive-sequence sum adapts
+    `block_size` from `1` on uncorrelated windows up to `n // 6` on long plays/articles.
+    """
+    r = np.asarray(residuals, dtype=np.float64).ravel()
+    n = int(r.size)
+    if n < 12:
+        return 1
+    rc = r - float(np.mean(r))
+    var = float(np.dot(rc, rc))
+    if var <= 1e-18:
+        return 1
+
+    max_lag = min(n // 3, 256)
+    tau = 1.0
+    for m in range(1, (max_lag // 2) + 1):
+        k1 = 2 * m - 1
+        k2 = 2 * m
+        rho1 = float(np.dot(rc[:-k1], rc[k1:])) / var
+        rho2 = (float(np.dot(rc[:-k2], rc[k2:])) / var) if k2 < n else 0.0
+        pair = rho1 + rho2
+        if pair <= 0.0:
+            break
+        tau += 2.0 * pair
+    max_block = max(1, n // 6)
+    return int(max(1, min(max_block, round(tau))))
+
+
+def bootstrap_char_loss_interval(
+    win_nats: np.ndarray,
+    win_chars: np.ndarray,
+    *,
+    n_boot: int = 2000,
+    ci: float = 0.95,
+    seed: int = 0,
+    block_size: int | None = None,
+) -> tuple[float, float, float]:
+    """Autocorrelation-aware circular moving-block ratio-of-sums bootstrap interval
+    `(point_est, ci_lo, ci_hi)` over per-window total nats `win_nats` and decoded
+    character counts `win_chars`.
+
+    When `block_size is None` (default), estimates block length automatically from the
+    linearized ratio influence residuals `win_nats - point * win_chars` so contiguous
+    overlapping windows from whole plays, articles, or trees are resampled in coherent
+    blocks rather than treated as independent draws.
+    """
+    wn = np.asarray(win_nats, dtype=np.float64).ravel()
+    wc = np.asarray(win_chars, dtype=np.float64).ravel()
+    if wn.size == 0 or wn.shape != wc.shape:
+        raise ValueError(f"Invalid window arrays for bootstrap: {wn.shape} vs {wc.shape}")
+    denom = max(1e-12, float(np.sum(wc)))
+    point = float(np.sum(wn) / denom)
+    if wn.size == 1 or int(n_boot) <= 0:
+        return point, point, point
+
+    n_w = int(wn.size)
+    b_len = (
+        _estimate_moving_block_size(wn - point * wc)
+        if block_size is None
+        else max(1, min(n_w, int(block_size)))
+    )
+    rng = np.random.default_rng(int(seed))
+    n_b = int(n_boot)
+    boot_vals = np.empty((n_b,), dtype=np.float64)
+    chunk = max(1, min(250, n_b))
+
+    if b_len <= 1:
+        for s in range(0, n_b, chunk):
+            e = min(n_b, s + chunk)
+            idx = rng.integers(0, n_w, size=(e - s, n_w))
+            num_b = np.sum(wn[idx], axis=1)
+            den_b = np.maximum(1e-12, np.sum(wc[idx], axis=1))
+            boot_vals[s:e] = num_b / den_b
+    else:
+        n_blocks = (n_w + b_len - 1) // b_len
+        offsets = np.arange(b_len, dtype=np.int64)[None, None, :]
+        for s in range(0, n_b, chunk):
+            e = min(n_b, s + chunk)
+            starts = rng.integers(0, n_w, size=(e - s, n_blocks, 1), dtype=np.int64)
+            idx = ((starts + offsets) % n_w).reshape(e - s, n_blocks * b_len)[:, :n_w]
+            num_b = np.sum(wn[idx], axis=1)
+            den_b = np.maximum(1e-12, np.sum(wc[idx], axis=1))
+            boot_vals[s:e] = num_b / den_b
+
+    alpha = 0.5 * (1.0 - float(np.clip(ci, 1e-3, 1.0 - 1e-6)))
+    lo, hi = np.percentile(boot_vals, [100.0 * alpha, 100.0 * (1.0 - alpha)])
+    return point, float(lo), float(hi)
+
+
+def char_tail_loss_with_ci(
+    params: dict[str, np.ndarray],
+    X: np.ndarray,
+    Y: np.ndarray,
+    token_char_lengths: np.ndarray | None = None,
+    L2: int | None = None,
+    *,
+    batch_chunk: int = 64,
+    n_boot: int = 2000,
+    ci: float = 0.95,
+    seed: int = 0,
+) -> dict[str, float | int]:
+    """Evaluate `char_tail_loss` and a ratio-of-sums bootstrap confidence interval
+    over evaluation windows `(X, Y)` in `float64`.
+    """
+    X_i = np.asarray(X, dtype=np.int64)
+    Y_i = np.asarray(Y, dtype=np.int64)
+    L = int(X_i.shape[1])
+    start = (L // 2) if L2 is None else int(L2)
+    clen = (
+        np.asarray(token_char_lengths, dtype=np.float64)
+        if token_char_lengths is not None
+        else None
+    )
+    win_nats_parts: list[np.ndarray] = []
+    win_chars_parts: list[np.ndarray] = []
+    for s in range(0, len(X_i), batch_chunk):
+        xb = X_i[s : s + batch_chunk]
+        yb = Y_i[s : s + batch_chunk, start:]
+        logits = forward_batch(params, xb)[:, start:, :]
+        m = logits.max(axis=-1, keepdims=True)
+        logp = logits - m - np.log(np.exp(logits - m).sum(axis=-1, keepdims=True))
+        picked = np.take_along_axis(logp, yb[:, :, None], axis=-1)[..., 0]
+        win_nats_parts.append(np.sum(-picked, axis=-1, dtype=np.float64))
+        if clen is not None:
+            win_chars_parts.append(np.sum(clen[yb], axis=-1, dtype=np.float64))
+        else:
+            win_chars_parts.append(np.full((len(xb),), float(L - start), dtype=np.float64))
+    wn = np.concatenate(win_nats_parts)
+    wc = np.concatenate(win_chars_parts)
+    pt, lo, hi = bootstrap_char_loss_interval(wn, wc, n_boot=n_boot, ci=ci, seed=seed)
+    return {
+        "nats_per_char": pt,
+        "ci_lo": lo,
+        "ci_hi": hi,
+        "n_windows": int(len(wn)),
+    }
+
+
 def loss_and_grad(
     params: dict[str, np.ndarray],
     X: np.ndarray,

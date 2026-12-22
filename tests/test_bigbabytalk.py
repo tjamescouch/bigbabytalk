@@ -1537,6 +1537,385 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
             self.assertEqual(meta["step"], 0)
             self.assertGreater(len(loaded_p), 0)
 
+    def test_strict_causality_future_perturbation_all_models_and_kv_decoder(self) -> None:
+        """Phase 1 causality gate: mutating tokens after position `i` (`j > i`) must leave
+        logits and token NLLs at positions `0..i` unchanged (`< 1e-12` in float64) across
+        every model (`char.sel`, `bpe.sel`, `taught.sel`, all 12 `sweep_sel2metal` variants
+        including `r2_08`, `grpo.sel`) and the KV-cached `ALiBiSwiGLUDecoder`. A planted
+        transposed causal mask must fail the check (`max_diff > 1e-2`).
+        """
+        import math
+        from bigbabytalk.chat import ALiBiSwiGLUDecoder, forward_r2_08_numpy, init_r2_08_params
+        from bigbabytalk.grpo import token_nll_r2_08_numpy
+        from bigbabytalk.metal import TAUGHT_L, init_taught_params_numpy, taught_forward_numpy
+        from experiments.sweep_sel2metal import ALL_ARCHS, forward_variant_numpy, make_initial_params
+
+        rng = np.random.default_rng(20261222)
+        small_spec = replace(get_rung("tiny"), L=12, DM=16, DK=4, NH=2, DH=24, NL=2)
+        vocab_sz = 48
+        pivot = small_spec.L // 2 - 1  # position i = 5; mutate all j in 6..11
+
+        X_base = rng.integers(0, vocab_sz, size=(3, small_spec.L), dtype=np.int32)
+        X_mut = X_base.copy()
+        X_mut[:, pivot + 1 :] = (X_mut[:, pivot + 1 :] + 7) % vocab_sz
+        self.assertFalse(np.array_equal(X_base[:, pivot + 1 :], X_mut[:, pivot + 1 :]))
+
+        # 1. Baseline char.sel / bpe.sel (`reference.forward_batch`)
+        p_ref = reference.init_params_numpy(small_spec, vocab_sz, seed=17)
+        logits_ref_a = reference.forward_batch(p_ref, X_base)
+        logits_ref_b = reference.forward_batch(p_ref, X_mut)
+        np.testing.assert_allclose(
+            logits_ref_a[:, : pivot + 1, :],
+            logits_ref_b[:, : pivot + 1, :],
+            atol=1e-12,
+            rtol=1e-12,
+        )
+
+        # 2. All 12 Round 1 & Round 2 `.sel` architectures (`forward_variant_numpy`)
+        for arch in ALL_ARCHS:
+            p_arch = make_initial_params(
+                small_spec, vocab_sz, arch=arch, init_mode="res_scaled", seed=23
+            )
+            p_arch64 = {k: np.asarray(v, dtype=np.float64) for k, v in p_arch.items()}
+            la = forward_variant_numpy(p_arch64, X_base, arch=arch, nl=small_spec.NL)
+            lb = forward_variant_numpy(p_arch64, X_mut, arch=arch, nl=small_spec.NL)
+            np.testing.assert_allclose(
+                la[:, : pivot + 1, :],
+                lb[:, : pivot + 1, :],
+                atol=1e-12,
+                rtol=1e-12,
+                err_msg=f"Future token leakage in architecture variant {arch!r}",
+            )
+
+        # 3. `models/taught.sel` (`taught_forward_numpy`, L = TAUGHT_L = 16)
+        p_taught = init_taught_params_numpy(vocab_sz, seed=29)
+        Xt_a = rng.integers(0, vocab_sz, size=(3, TAUGHT_L), dtype=np.int32)
+        Xt_b = Xt_a.copy()
+        t_piv = TAUGHT_L // 2 - 1
+        Xt_b[:, t_piv + 1 :] = (Xt_b[:, t_piv + 1 :] + 5) % vocab_sz
+        np.testing.assert_allclose(
+            taught_forward_numpy(p_taught, Xt_a)[:, : t_piv + 1, :],
+            taught_forward_numpy(p_taught, Xt_b)[:, : t_piv + 1, :],
+            atol=1e-12,
+            rtol=1e-12,
+        )
+
+        # 4. `r2_08` (`forward_r2_08_numpy`), `models/grpo.sel` (`token_nll_r2_08_numpy`),
+        #    and KV-cached `ALiBiSwiGLUDecoder` (`prefill` + `step_token`)
+        p_r2 = init_r2_08_params(small_spec, vocab_sz, seed=31)
+        p_r2_64 = {k: np.asarray(v, dtype=np.float64) for k, v in p_r2.items()}
+        r2_a = forward_r2_08_numpy(p_r2_64, X_base, dtype=np.float64)
+        r2_b = forward_r2_08_numpy(p_r2_64, X_mut, dtype=np.float64)
+        np.testing.assert_allclose(r2_a[:, : pivot + 1, :], r2_b[:, : pivot + 1, :], atol=1e-12, rtol=1e-12)
+
+        Y_base = rng.integers(0, vocab_sz, size=X_base.shape, dtype=np.int32)
+        Y_mut = Y_base.copy()
+        Y_mut[:, pivot + 1 :] = (Y_mut[:, pivot + 1 :] + 3) % vocab_sz
+        nll_a = token_nll_r2_08_numpy(p_r2_64, X_base, Y_base, dtype=np.float64)
+        nll_b = token_nll_r2_08_numpy(p_r2_64, X_mut, Y_mut, dtype=np.float64)
+        np.testing.assert_allclose(nll_a[:, : pivot + 1], nll_b[:, : pivot + 1], atol=1e-12, rtol=1e-12)
+
+        dec = ALiBiSwiGLUDecoder(p_r2_64, max_seq=64, dtype=np.float64)
+        prefill_logits = dec.prefill(X_base[0, : pivot + 1])
+        np.testing.assert_allclose(prefill_logits, r2_b[0, pivot, :], atol=1e-12, rtol=1e-12)
+
+        dec_step = ALiBiSwiGLUDecoder(p_r2_64, max_seq=64, dtype=np.float64)
+        step_logits = dec_step.prefill(X_base[0, :1])
+        np.testing.assert_allclose(step_logits, r2_b[0, 0, :], atol=1e-12, rtol=1e-12)
+        for idx_tok in range(1, pivot + 1):
+            step_logits = dec_step.step_token(int(X_base[0, idx_tok]))
+            np.testing.assert_allclose(step_logits, r2_b[0, idx_tok, :], atol=1e-12, rtol=1e-12)
+
+        # 5. Falsifiability check: a transposed causal mask (`future.T`) MUST leak future tokens
+        L = small_spec.L
+        transposed_future = np.triu(np.ones((L, L), dtype=bool), 1).T[None, None, :, :]
+
+        def _buggy_transposed_attn_logits(X_in: np.ndarray) -> np.ndarray:
+            h = p_ref["embed0.Em"][X_in] + p_ref["posenc0.P"][None, :, :]
+            n1, _ = reference._layernorm_fwd(h)
+            q = np.einsum("hkd,bid->bhik", p_ref["attn0.Wq"], n1)
+            k = np.einsum("hkd,bjd->bhjk", p_ref["attn0.Wk"], n1)
+            v = np.einsum("hkd,bjd->bhjk", p_ref["attn0.Wv"], n1)
+            dk = float(p_ref["attn0.Wq"].shape[1])
+            scores = (np.einsum("bhik,bhjk->bhij", q, k) - 1e9 * transposed_future) / math.sqrt(dk)
+            att = np.einsum("bhij,bhjk->bhik", reference.softmax(scores), v)
+            return h + np.einsum("hdk,bhik->bid", p_ref["attn0.Wo"], att)
+
+        leaked_diff = float(
+            np.max(
+                np.abs(
+                    _buggy_transposed_attn_logits(X_base)[:, : pivot + 1, :]
+                    - _buggy_transposed_attn_logits(X_mut)[:, : pivot + 1, :]
+                )
+            )
+        )
+        self.assertGreater(
+            leaked_diff,
+            1e-2,
+            f"Planted transposed mask failed to trigger future-token leakage ({leaked_diff})",
+        )
+
+    def test_best_checkpoint_default_and_stratified_val_test_intervals(self) -> None:
+        """Phase 1 checkpoint & interval hygiene:
+          1. `_stratified_train_val_test_split` balances val/test document lengths across a 10x skew.
+          2. `train_r2_08_for_chat` saves `best.npz`/`best.json` atomically at the lowest-val step,
+             preserves `best` across later overfit chunks & `keep_last` pruning, evaluates both
+             `val` and `test` symmetrically with 95% bootstrap intervals, and `load_chat_bundle`
+             loads `best` by default (`prefer_best=True`) while `prefer_best=False` loads `latest`.
+        """
+        import json
+        from unittest import mock
+        from bigbabytalk.chat import (
+            _Sel2MetalChunkRunner,
+            _stratified_train_val_test_split,
+            init_r2_08_params,
+            load_chat_bundle,
+            train_r2_08_for_chat,
+        )
+        from bigbabytalk.checkpoint import best_checkpoint_path, load_checkpoint
+
+        # 1. Stratified whole-document split balances heavily skewed lengths
+        rng = np.random.default_rng(42)
+        docs = ["x" * int(100 + (i ** 2) * 15) for i in range(1, 41)]
+        tr_d, va_d, te_d = _stratified_train_val_test_split(docs, len, n_val=5, n_test=5, rng=rng)
+        self.assertEqual(len(tr_d), 30)
+        self.assertEqual(len(va_d), 5)
+        self.assertEqual(len(te_d), 5)
+        va_chars = sum(len(d) for d in va_d)
+        te_chars = sum(len(d) for d in te_d)
+        rel_gap = abs(va_chars - te_chars) / max(1.0, 0.5 * (va_chars + te_chars))
+        self.assertLess(rel_gap, 0.25)
+
+        # 2. End-to-end best-checkpoint preservation + symmetric val/test 95% bootstrap intervals
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_exe = td_p / "fake_sel2metal"
+            fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_exe.chmod(0o755)
+
+            corpus_p = td_p / "stories.txt"
+            corpus_p.write_text(
+                "\n\n".join(
+                    f"Once upon a time, cheerful swallow {i % 17} glided over the calm emerald river at dawn "
+                    f"and greeted the sleepy willow trees along the sunny bank."
+                    for i in range(140)
+                ),
+                encoding="utf-8",
+            )
+
+            # Force 3 chunks (steps 4, 8, 12) where chunk #2 (step 8) achieves the lowest val_tail (0.85)
+            # and chunk #3 (step 12) overfits to val_tail = 1.25 with distinct parameter values.
+            chunk_vals = [1.10, 0.85, 1.25]
+            call_counter = {"n": 0}
+
+            def _fake_run_chunk(runner_self, stream, steps, lr):
+                idx = min(call_counter["n"], len(chunk_vals) - 1)
+                call_counter["n"] += 1
+                runner_self.cur_step += int(steps)
+                # Stamp distinct deterministic weights per step so we can verify best vs latest loading
+                p_seeded = init_r2_08_params(
+                    runner_self.spec, runner_self.vocab_size, seed=100 + runner_self.cur_step
+                )
+                for k in runner_self.params:
+                    runner_self.params[k] = p_seeded[k].astype(runner_self.state_dtype)
+                v_loss = chunk_vals[idx]
+                return (v_loss - 0.05, v_loss)
+
+            ckpt_dir = td_p / "ckpt_best"
+            with (
+                mock.patch("bigbabytalk.chat.sel2metal_info", return_value={"gpu": "no (mocked)"}),
+                mock.patch.object(_Sel2MetalChunkRunner, "run_chunk", autospec=True, side_effect=_fake_run_chunk),
+            ):
+                summary, _, _, ret_params = train_r2_08_for_chat(
+                    preset_name="tiny",
+                    max_steps=12,
+                    ckpt_dir=ckpt_dir,
+                    work_dir=td_p / "work_best",
+                    explicit_input=corpus_p,
+                    backend="sel2metal-cpu",
+                    sel2metal_bin=str(fake_exe),
+                    vocab_override=288,
+                    context_override=24,
+                    batch_override=4,
+                    eval_windows=8,
+                    sample_every_chunks=0,
+                    resume=False,
+                    seed=5,
+                )
+
+            self.assertEqual(call_counter["n"], 3)
+            self.assertIsNotNone(best_checkpoint_path(ckpt_dir))
+            self.assertTrue((ckpt_dir / "best.json").is_file())
+            self.assertTrue((ckpt_dir / "best.npz").is_file())
+            self.assertEqual(summary.evaluated_checkpoint, "best")
+            self.assertEqual(summary.best_step, 8)
+            self.assertEqual(summary.step, 8)
+
+            # Default `load_chat_bundle` (`prefer_best=True`) loads step 8 (`best`),
+            # while `prefer_best=False` loads step 12 (`latest`).
+            best_p, _, best_meta = load_chat_bundle(ckpt_dir)
+            latest_p, _, latest_meta = load_chat_bundle(ckpt_dir, prefer_best=False)
+            self.assertEqual(best_meta["step"], 8)
+            self.assertEqual(latest_meta["step"], 12)
+            np.testing.assert_allclose(best_p["embed0.Em"], ret_params["embed0.Em"], atol=1e-7)
+            self.assertGreater(
+                float(np.max(np.abs(best_p["embed0.Em"] - latest_p["embed0.Em"]))),
+                1e-3,
+            )
+            self.assertEqual(load_checkpoint(ckpt_dir, prefer_best=True).step, 8)
+            self.assertEqual(load_checkpoint(ckpt_dir, prefer_best=False).step, 12)
+
+            # Verify `summary.json` records 95% bootstrap intervals and that val & test intervals overlap
+            saved_summary = json.loads((ckpt_dir / "summary.json").read_text(encoding="utf-8"))
+            val_ci = saved_summary["val_tail_ci95"]
+            test_ci = saved_summary["test_tail_ci95"]
+            self.assertEqual(len(val_ci), 2)
+            self.assertEqual(len(test_ci), 2)
+            self.assertLessEqual(val_ci[0], saved_summary["val_tail_nats_per_char"])
+            self.assertLessEqual(saved_summary["val_tail_nats_per_char"], val_ci[1])
+            self.assertLessEqual(test_ci[0], saved_summary["test_tail_nats_per_char"])
+            self.assertLessEqual(saved_summary["test_tail_nats_per_char"], test_ci[1])
+            self.assertGreater(saved_summary["val_eval_windows"], 4)
+            self.assertGreater(saved_summary["test_eval_windows"], 4)
+            # Intervals [val_lo, val_hi] and [test_lo, test_hi] overlap
+            self.assertLessEqual(max(val_ci[0], test_ci[0]), min(val_ci[1], test_ci[1]))
+
+    def test_writeup_formulas_match_named_implementations(self) -> None:
+        """Phase 1 formula-to-code gate: verify every named Python function cited in `results/`
+        on concrete numerical examples from the write-ups.
+        """
+        import math
+        from bigbabytalk.chat import CHAT_PRESETS, r2_08_param_count
+        from bigbabytalk.grpo import (
+            compute_policy_action_advantages,
+            compute_user_prediction_advantages,
+            grpo_token_loss_from_nll,
+            schulman_kl_from_nll,
+        )
+        from bigbabytalk.provenance import trace_text_provenance
+        from bigbabytalk.sentiment import analyze_conversational_dynamics, apply_sentiment_deadzone
+
+        # 1. Parameter count unification (`medium` r2_08 at V=1024 is exact 2,167,552)
+        med = CHAT_PRESETS["medium"]
+        self.assertEqual(r2_08_param_count(med.to_rung_spec(), med.vocab_size), 2_167_552)
+
+        # 2. `results/tokenizer/README.md`: `char_tail_loss` & `char_tail_loss_with_ci`
+        small_spec = replace(get_rung("tiny"), L=8, DM=8, DK=4, NH=2, DH=16, NL=1)
+        p0 = reference.init_params_numpy(small_spec, 16, seed=9)
+        rng = np.random.default_rng(9)
+        Xte = rng.integers(0, 16, size=(12, 8), dtype=np.int32)
+        Yte = rng.integers(0, 16, size=(12, 8), dtype=np.int32)
+        clen = rng.integers(1, 5, size=(16,)).astype(np.float64)
+        logits = reference.forward_batch(p0, Xte)
+        mx = np.max(logits, axis=-1, keepdims=True)
+        logp = (logits - mx) - np.log(np.sum(np.exp(logits - mx), axis=-1, keepdims=True))
+        b_ix = np.arange(12)[:, None]
+        l_ix = np.arange(8)[None, :]
+        xent_tail = -logp[b_ix, l_ix, Yte][:, small_spec.L2 :]
+        explicit_ratio = float(np.sum(xent_tail) / np.sum(clen[Yte[:, small_spec.L2 :]]))
+        res_ci = reference.char_tail_loss_with_ci(
+            p0, Xte, Yte, clen, L2=small_spec.L2, n_boot=500, seed=0
+        )
+        self.assertAlmostEqual(
+            reference.char_tail_loss(p0, Xte, Yte, clen, L2=small_spec.L2),
+            explicit_ratio,
+            places=12,
+        )
+        self.assertAlmostEqual(res_ci["nats_per_char"], explicit_ratio, places=12)
+        self.assertLessEqual(res_ci["ci_lo"], res_ci["nats_per_char"])
+        self.assertLessEqual(res_ci["nats_per_char"], res_ci["ci_hi"])
+
+        # 3. `results/plays/README.md` Turn 1 greedy LZ77 provenance splice:
+        #    "Oh, my poor head! I" (19c) | " wish I were dead!" (18c)
+        corpus_plays = "Oh, my poor head! I'm quite giddy. Alas, I wish I were dead!"
+        reply_turn1 = "Oh, my poor head! I wish I were dead!"
+        rep = trace_text_provenance(reply_turn1, corpus_plays)
+        self.assertEqual([f.text for f in rep.factors], ["Oh, my poor head! I", " wish I were dead!"])
+        self.assertEqual([f.length for f in rep.factors], [19, 18])
+        self.assertEqual(rep.lcs_length, 20)  # "I wish I were dead!" or "Oh, my poor head! I"
+        self.assertEqual(rep.bucket_counts()["ge48"], 0)
+
+        # 4. `results/grpo/README.md` token surrogate & Schulman reverse-KL (`grpo_token_loss_from_nll`)
+        #    At rho = 1.5 > 1 + eps (eps = 0.20), beta = 0.04, ref == old (rnll == onll):
+        #    nll = onll - log(1.5), delta = nll - rnll = -log(1.5)
+        onll = np.array([2.0])
+        rnll = np.array([2.0])
+        nll = onll - math.log(1.5)
+        expected_kl = (1.0 / 1.5) + math.log(1.5) - 1.0
+        np.testing.assert_allclose(schulman_kl_from_nll(nll, rnll), [expected_kl], atol=1e-12)
+        # Positive advantage A = +1.2 clips at -(1 + eps) * A = -1.2 * 1.2 = -1.44
+        loss_pos, ratio_out, kl_out = grpo_token_loss_from_nll(
+            nll, onll, rnll, np.array([1.2]), eps=0.20, beta=0.04
+        )
+        self.assertAlmostEqual(float(ratio_out[0]), 1.5, places=12)
+        self.assertAlmostEqual(float(kl_out[0]), expected_kl, places=12)
+        self.assertAlmostEqual(float(loss_pos[0]), -1.20 * 1.2 + 0.04 * expected_kl, places=12)
+        # Negative advantage A = -1.2 is unclipped at -rho * A = -1.5 * (-1.2) = +1.80
+        loss_neg, _, _ = grpo_token_loss_from_nll(
+            nll, onll, rnll, np.array([-1.2]), eps=0.20, beta=0.04
+        )
+        self.assertAlmostEqual(float(loss_neg[0]), -1.5 * (-1.2) + 0.04 * expected_kl, places=12)
+
+        # 5. `results/grpo/README.md` dual-group advantages:
+        #    - Group A (`compute_user_prediction_advantages`): unsigned salience `0.25 + 0.75 * |s|`
+        #    - Group B (`compute_policy_action_advantages`): deadzone `|s| < 0.15` -> exact 0;
+        #      sentiment multiplies OUTSIDE group z-score (inverting sign for s < 0).
+        pred_group = [[1, 2, 3], [1, 4, 5], [6, 7, 8], [1, 2, 4]]
+        pred_sents = [0.7, 0.2, -0.5, 0.6]
+        actual_u = [1, 2, 3]
+        clen_u = np.array([1, 3, 4, 5, 2, 3, 4, 2, 3], dtype=np.float64)
+        adv_a_pos, rew_a = compute_user_prediction_advantages(
+            pred_group, pred_sents, actual_u, actual_sentiment=0.80, clen=clen_u
+        )
+        self.assertGreater(rew_a[0], rew_a[2])
+        self.assertAlmostEqual(float(np.mean(adv_a_pos)), 0.0, places=12)
+        self.assertGreater(float(adv_a_pos[0]), 0.0)
+
+        cond_ll = np.array([-1.05, -1.32, -1.48, -1.19], dtype=np.float64)
+        adv_dead = compute_policy_action_advantages(cond_ll, chosen_index=0, actual_sentiment=0.11)
+        np.testing.assert_array_equal(adv_dead, np.zeros(4))
+        adv_pos = compute_policy_action_advantages(cond_ll, chosen_index=0, actual_sentiment=0.80)
+        adv_neg = compute_policy_action_advantages(cond_ll, chosen_index=0, actual_sentiment=-0.80)
+        self.assertAlmostEqual(float(np.sum(adv_pos)), 0.0, places=12)
+        np.testing.assert_allclose(adv_neg, -adv_pos, atol=1e-12, rtol=1e-12)
+        # Candidate 0 had highest conditional likelihood & was spoken -> positive under +0.80, negative under -0.80
+        self.assertGreater(float(adv_pos[0]), 0.0)
+        self.assertLess(float(adv_neg[0]), 0.0)
+
+        # 6. `results/grpo/README.md` & `grpo.png`: `analyze_conversational_dynamics` 5 dialogue regimes
+        d_praise = analyze_conversational_dynamics(
+            "That makes total sense, thank you! Tell me more about the slopes.",
+            u_prev="How does ALiBi work?",
+            baby_reply="It subtracts a linear distance penalty per head.",
+        )
+        d_topic = analyze_conversational_dynamics(
+            "Write a scary story about a terrible, awful monster in a dark cave.",
+            u_prev="Hi!",
+            baby_reply="Hello! What shall we write?",
+        )
+        d_critique = analyze_conversational_dynamics(
+            "No, your answer makes no sense at all — that is completely wrong.",
+            u_prev="What is 7 * 8?",
+            baby_reply="The capital of France is Paris.",
+        )
+        d_reask = analyze_conversational_dynamics(
+            "Why does ice float on liquid water?",
+            u_prev="Why does ice float on liquid water?",
+            baby_reply="I am a man of honor, Mr. Coyle.",
+        )
+        d_neutral = analyze_conversational_dynamics(
+            "When was The Wild Duck first performed?",
+            u_prev="Who wrote Hedda Gabler?",
+            baby_reply="Henrik Ibsen wrote Hedda Gabler in 1890.",
+        )
+        self.assertGreater(d_praise.combined_score, 0.80)
+        self.assertLess(abs(d_topic.combined_score), 0.15)  # inside deadzone (not penalized!)
+        self.assertEqual(apply_sentiment_deadzone(d_topic.combined_score, 0.15), 0.0)
+        self.assertLess(d_critique.combined_score, -0.80)
+        self.assertLess(d_reask.combined_score, -0.75)
+        self.assertLess(abs(d_neutral.combined_score), 0.15)  # inside deadzone -> gated 0.0
+        self.assertEqual(apply_sentiment_deadzone(d_neutral.combined_score, 0.15), 0.0)
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal
