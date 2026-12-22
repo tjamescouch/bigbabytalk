@@ -75,7 +75,7 @@ corpora (`DraCor` `CC BY-NC`) are excluded.
 | --- | --- | --- | --- | --- |
 | [`plays/`](plays/README.md) | `r2_08` `large` (`4.20M` weights) on `113` CC0 plays | single run | min `val = 1.165` @ `2.71x`; exit `val 1.339 [1.288, 1.396]`, `test 1.277 [1.243, 1.314]` | `CC0-1.0`-verified Standard Ebooks Drama (`41,717` dialogue blocks) and greedy LZ77 splice breakdown of 3 REPL turns |
 | [`oasst2/`](oasst2/README.md) | `r2_08` `large` (`4.20M`) on `oasst2`; `max` (`70.04M`) on `simplewiki` | single run | `oasst2` min `val = 1.005` @ `8.1x`; `simplewiki` `0.20`-pass `val 1.009 [0.982, 1.041]`, `test 1.015 [0.991, 1.041]` | `oasst2` multi-epoch curve (`4,768` trees) plus a separate `0.20`-pass `70.04M` throughput run on a different corpus |
-| [`grpo/`](grpo/README.md) | [`models/grpo.sel`](../models/grpo.sel) on `r2_08` (`4.20M` weights) | mechanism only | **Implemented; no measured policy-improvement effect yet** | Dual-group advantage specification (`bigbabytalk/grpo.py`), contextual reaction scorer, and differential unit tests; shuffled-reward control pending |
+| [`grpo/`](grpo/README.md) | [`models/grpo.sel`](../models/grpo.sel) on `r2_08` (`4.20M` weights) | `3 seeds` (`200` turns, mechanism only) | **Mechanism only (null vs. shuffled control):** `eval24` `-0.105` (`std 0.077`), `chat_val` `1.228 -> 1.231 ± 0.004`, flattery `0.53 ± 0.05 / 100w` | **Phase 2 control complete:** 200-turn scripted-user + shuffled-reward + flattery benchmark; retains `mechanism only` label |
 
 ---
 

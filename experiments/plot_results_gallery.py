@@ -736,12 +736,152 @@ def render_epochs_control_figure(out_png: Path) -> Path:
     return out_png
 
 
+def render_grpo_control_figure(out_png: Path) -> Path:
+    """Render `results/grpo/grpo_control.png`:
+      Left : Pre-registered 200-turn x 3-seed held-out `eval24` stateless reaction
+             score (`[-1, +1]`) and `chat_val` (`nats/char`) across `frozen`,
+             `shuffled_grpo`, and `real_grpo` (null result vs. shuffled control).
+      Right: Sycophancy / flattery check (agreement & politeness phrases per 100
+             reply words) and final `AdaptiveSentimentEMA` baseline shift (`+0.28`
+             saturation under `real_grpo`).
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.0, 5.15), dpi=180)
+    fig.patch.set_facecolor("white")
+
+    conds = ["frozen\n(turn 0, G=1)", "shuffled_grpo\n(200 turns, 3 seeds)", "real_grpo\n(200 turns, 3 seeds)"]
+    x = np.arange(len(conds))
+    w = 0.34
+
+    greedy_mu = [0.495, 0.487, 0.414]
+    greedy_sd = [0.000, 0.071, 0.043]
+    samp_mu = [0.619, 0.607, 0.502]
+    samp_sd = [0.000, 0.077, 0.059]
+
+    b1 = ax1.bar(
+        x - w * 0.52,
+        greedy_mu,
+        yerr=greedy_sd,
+        width=w,
+        color="#3b82f6",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        capsize=3.5,
+        label="Held-out eval24 greedy (G=1, stateless judge)",
+    )
+    b2 = ax1.bar(
+        x + w * 0.52,
+        samp_mu,
+        yerr=samp_sd,
+        width=w,
+        color="#0f766e",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        capsize=3.5,
+        label="Held-out eval24 sampled (G=1, stateless judge)",
+    )
+    for bar, mu in zip(b1, greedy_mu):
+        ax1.text(bar.get_x() + bar.get_width() * 0.5, mu + 0.082, f"{mu:+.2f}", ha="center", va="bottom", fontsize=7.6, color="#1e3a8a", fontweight="bold")
+    for bar, mu in zip(b2, samp_mu):
+        ax1.text(bar.get_x() + bar.get_width() * 0.5, mu + 0.085, f"{mu:+.2f}", ha="center", va="bottom", fontsize=7.6, color="#115e59", fontweight="bold")
+
+    ax1.annotate(
+        "Null vs. shuffled control:\n"
+        "real - shuffled = -0.105 (std 0.077)\n"
+        "chat_val held flat: 1.228 -> 1.231 ± 0.004",
+        xy=(2 + w * 0.52, 0.502),
+        xytext=(0.72, 0.14),
+        fontsize=7.6,
+        color="#0f172a",
+        bbox={"boxstyle": "round,pad=0.30", "fc": "#f8fafc", "ec": "#94a3b8", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#475569", "lw": 1.0},
+    )
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(conds, fontsize=8.1, color="#0f172a")
+    ax1.set_ylim(0.0, 0.86)
+    ax1.set_ylabel("Stateless reaction score on 24 unseen prompts", fontsize=8.8)
+    ax1.set_title(
+        "1. Held-out 24-prompt reaction score (G=1, 3 seeds)",
+        fontsize=9.2,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax1.grid(True, axis="y", alpha=0.25)
+    ax1.legend(loc="upper right", fontsize=7.3, framealpha=0.95)
+
+    # Right panel: Flattery density (per 100 words) across online G=4, online G=1, and held-out greedy
+    flat_labels = [
+        "frozen\nonline G=1",
+        "frozen\nonline G=4",
+        "shuffled_grpo\nonline G=4",
+        "real_grpo\nonline G=4",
+        "shuffled_grpo\neval24 greedy",
+        "real_grpo\neval24 greedy",
+    ]
+    flat_mu = [0.592, 0.579, 0.500, 0.530, 0.413, 0.397]
+    flat_sd = [0.086, 0.078, 0.049, 0.045, 0.120, 0.223]
+    fx = np.arange(len(flat_labels))
+    fb = ax2.bar(
+        fx,
+        flat_mu,
+        yerr=flat_sd,
+        width=0.56,
+        color=["#cbd5e1", "#94a3b8", "#60a5fa", "#14b8a6", "#93c5fd", "#2dd4bf"],
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        capsize=3.2,
+    )
+    for bar, mu, sd in zip(fb, flat_mu, flat_sd):
+        ax2.text(bar.get_x() + bar.get_width() * 0.5, mu + sd + 0.03, f"{mu:.2f}", ha="center", va="bottom", fontsize=7.5, color="#0f172a", fontweight="bold")
+
+    ax2.annotate(
+        "No runaway sycophancy on mixed prompts\n"
+        "(0.53 vs 0.59/100w); AdaptiveSentimentEMA\n"
+        "saturated at +0.28 clamp on all 3 real_grpo seeds",
+        xy=(3, 0.530),
+        xytext=(0.25, 0.86),
+        fontsize=7.55,
+        color="#0f172a",
+        bbox={"boxstyle": "round,pad=0.30", "fc": "#f0fdfa", "ec": "#5eead4", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#0f766e", "lw": 1.0},
+    )
+    ax2.set_xticks(fx)
+    ax2.set_xticklabels(flat_labels, fontsize=7.6, color="#0f172a")
+    ax2.set_ylim(0.0, 1.12)
+    ax2.set_ylabel("Agreement & praise phrases per 100 reply words", fontsize=8.8)
+    ax2.set_title(
+        "2. Sycophancy / flattery check across 200-turn sessions",
+        fontsize=9.2,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax2.grid(True, axis="y", alpha=0.25)
+
+    fig.suptitle(
+        "Phase 2 control (results/grpo/): 200-turn x 3-seed scripted-user & shuffled-reward benchmark (mechanism only)",
+        fontsize=10.1,
+        fontweight="bold",
+        y=0.985,
+    )
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.945])
+    fig.savefig(out_png)
+    plt.close(fig)
+    return out_png
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Render results/ gallery figures")
     ap.add_argument("--a2-out", default=str(REPO_ROOT / "results" / "ladder" / "a2_prelim.png"))
     ap.add_argument("--grpo-out", default=str(REPO_ROOT / "results" / "grpo" / "grpo.png"))
     ap.add_argument("--silicon-out", default=str(REPO_ROOT / "results" / "silicon" / "silicon.png"))
     ap.add_argument("--epochs-control-out", default=str(REPO_ROOT / "results" / "epochs" / "blind50_control.png"))
+    ap.add_argument("--grpo-control-out", default=str(REPO_ROOT / "results" / "grpo" / "grpo_control.png"))
     ap.add_argument(
         "--live-checkpoints",
         action="store_true",
@@ -755,8 +895,10 @@ def main(argv: list[str] | None = None) -> int:
     g_png = render_grpo_figure(Path(args.grpo_out))
     s_png = render_silicon_figure(Path(args.silicon_out))
     e_png = render_epochs_control_figure(Path(args.epochs_control_out))
+    gc_png = render_grpo_control_figure(Path(args.grpo_control_out))
     print(f"Wrote Ladder A2 fig  -> {a2_png}")
     print(f"Wrote GRPO figure    -> {g_png}")
+    print(f"Wrote GRPO control   -> {gc_png}")
     print(f"Wrote Silicon figure -> {s_png}")
     print(f"Wrote Epochs control -> {e_png}")
 

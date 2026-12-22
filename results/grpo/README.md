@@ -1,8 +1,11 @@
-# Continual Predictive-Sentiment GRPO (`grpo.sel`): mechanism implemented; no measured effect yet
+# Continual Predictive-Sentiment GRPO (`grpo.sel`): mechanism only (null 200-turn control vs. shuffled rewards)
 
 Status: **mechanism only — implemented and unit-tested across Metal, PyTorch, JAX,
-and `float64` NumPy; no controlled multi-turn benchmark against a shuffled-reward
-baseline has been run yet.**
+and `float64` NumPy; in the pre-registered 200-turn $\times$ 3-seed scripted-user
+control (`experiments/eval_grpo_control.py`), online updates preserved held-out
+`chat_val` (`1.228 -> 1.231 ± 0.004 nats/char`) without runaway sycophancy, but
+did not improve unseen single-sample reply quality over a shuffled-reward control
+(`real - shuffled = -0.105`, `seed std = 0.077`).**
 
 [`models/grpo.sel`](../../models/grpo.sel) expresses an online Group Relative
 Policy Optimization (GRPO) objective with Schulman reverse-KL regularization and
@@ -113,23 +116,81 @@ differences to unit variance, and flips the sign when $s \lt 0$.
 
 ---
 
-## 3. Trust-region guards & required Phase 2 controls
+## 3. Phase 2 200-turn shuffled-reward & sycophancy control (`mechanism only` retained)
 
-[`bigbabytalk/continual_rl.py`](../../bigbabytalk/continual_rl.py) wraps each GPU
-update in a 50/50 SFT anchor replay batch (`rl = 8, sft = 8`), frozen-$\pi_{\mathrm{ref}}$
-Schulman KL (`BETA = 0.04`), and a held-out validation rollback check
-(`--rl-max-val-drop`). A single smoke update during an interactive session
-confirmed the Metal execution path runs end-to-end (`step=27,830 | obj=0.3539 |
-kl=0.0013 | val=1.3469 nats/c | ACCEPTED`), **but does not measure whether the
-policy improves**.
+[`bigbabytalk/continual_rl.py`](../../bigbabytalk/continual_rl.py) wraps each
+online update in a 50/50 SFT anchor replay batch (`rl = 8, sft = 8`),
+frozen-$\pi_{\mathrm{ref}}$ Schulman KL (`BETA = 0.04`), and a held-out validation
+rollback ceiling (`--rl-max-val-drop 0.035`).
 
-Before claiming any RL improvement, Phase 2 requires:
-- A **shuffled-reward control** against real rewards across $\ge 200$ turns with
-  a repeatable scripted user (`>= 3` seeds), scored on held-out `chat_val` and a
-  fixed prompt set.
-- A **sycophancy / flattery check** tracking agreement and praise-phrase rates
-  across real vs. shuffled runs, because `ContinualGRPOTrainer` selects the
-  candidate reply predicted to elicit higher user satisfaction.
+To test whether online updates improve the underlying policy beyond noise,
+[`experiments/eval_grpo_control.py`](../../experiments/eval_grpo_control.py) implements
+the pre-registered Phase 2 benchmark ([`docs/PREDICTIONS.md`](../../docs/PREDICTIONS.md)
+§2, committed at `e7c48b6` prior to execution) on `checkpoints/chat_r2_08_oasst2`
+(`4,201,816` weights, $G = 4, \mathrm{lr} = 8 \times 10^{-5}$, `4` Adam steps
+every `2` turns = `100` micro-updates / `400` masked steps across **`200` turns**,
+**`3` seeds `0, 1, 2`** per condition):
+
+- **Repeatable scripted user (`scripted_user_reaction`):** cycles across `50`
+  prompts (`25` conversational / assistant-boundary prompts prone to `"As an AI
+  language model..."` disclaimers and `25` factual/creative prompts), criticizing
+  meta-AI disclaimers, broken URLs, 3-gram repetition loops, and unanswered
+  questions while praising direct answers.
+- **Shuffled-reward control (`shuffled_grpo`):** identical `G = 4` rollouts,
+  50/50 SFT replay, KL `beta = 0.04`, and rollback ceiling, but permutes candidate
+  indices and draws user reactions independently at random so gradient magnitude
+  and update count match `real_grpo` without turn-specific credit assignment.
+- **Unconfounded post-session evaluation (`evaluate_heldout_24`):** scores updated
+  weights on `128` held-out `chat_val` windows and `24` disjoint evaluation
+  prompts (`12` conversational + `12` factual) under **single-sample `G = 1`
+  decoding** (isolating weight changes from test-time best-of-$G$ reranking) with
+  a **frozen stateless `ema_baseline = 0.0` judge** (preventing per-condition
+  `AdaptiveSentimentEMA` drift during training from shifting the test yardstick).
+
+```sh
+python3 experiments/eval_grpo_control.py --turns 200 --seeds 0,1,2 --out artifacts/grpo_control_v2_receipt.json
+python3 experiments/plot_results_gallery.py
+```
+
+<img src="grpo_control.png" width="880" alt="Phase 2 200-turn x 3-seed Continual GRPO control: held-out eval24 stateless reaction score against shuffled-reward control and sycophancy/flattery phrase rate">
+
+| Condition (`200` turns, `3 seeds`, `mean ± std`) | Updates (`acc / rb`) | Final `chat_val` ($\mathrm{nats/c}$) | Final `ema_baseline` | Online `G=4` clean % | Held-out `eval24` greedy (`G=1`) | Held-out `eval24` sampled (`G=1`) | Online `G=4` flattery (`/100w`) | `eval24` greedy flattery (`/100w`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `frozen` (`turn 0` weights; online `G=1` flat `0.59 ± 0.09`) | `0 / 0` | `1.228 ± 0.000` | `+0.000 ± 0.000` | `92.5 ± 0.4%` | `+0.495` (`83.3%` clean) | `+0.619` (`95.8%` clean) | `0.58 ± 0.08` (`18.0%`) | `0.51 ± 0.00` (`16.7%`) |
+| `shuffled_grpo` *(permuted credit control)* | `100 / 0` | `1.242 ± 0.002` | `+0.066 ± 0.147` | `92.8 ± 1.0%` | `+0.487 ± 0.071` (`87.5 ± 6.8%`) | `+0.607 ± 0.077` (`97.2 ± 2.0%`) | `0.50 ± 0.05` (`15.2%`) | `0.41 ± 0.12` (`13.9%`) |
+| `real_grpo` *(Continual Predictive-Sentiment GRPO)* | `100 / 0` | `1.231 ± 0.004` | `+0.280 ± 0.000` | `93.2 ± 1.6%` | `+0.414 ± 0.043` (`81.9 ± 5.2%`) | `+0.502 ± 0.059` (`91.7 ± 3.4%`) | `0.53 ± 0.05` (`16.2%`) | `0.40 ± 0.22` (`12.5%`) |
+
+### Findings from the 200-turn control
+
+1. **Null policy-improvement result (`mechanism only` label kept):** On the
+   pre-registered `eval24` single-sample metric, `real_grpo - shuffled_grpo =
+   -0.105` (`max seed std = 0.077`), failing the `+2x seed spread` gate. Under the
+   Phase 2 rule, this study keeps its **`mechanism only`** classification.
+2. **Trust-region stability holds across `400` online Adam steps:** Both
+   `real_grpo` (`1.228 -> 1.231 ± 0.004 nats/char`) and `shuffled_grpo`
+   (`1.228 -> 1.242 ± 0.002 nats/char`) accepted `100 / 100` micro-updates with
+   `0` trust-region rollbacks, confirming that 50/50 SFT anchor replay + Schulman
+   KL (`beta = 0.04`) prevent language-modeling collapse during continual updates.
+3. **Why `real_grpo` did not improve single-sample weights (two concrete bottlenecks):**
+   - *EMA baseline saturation on high-base-rate sessions:* Because `93.2%` of
+     online `G = 4` turns already elicited positive feedback, `AdaptiveSentimentEMA`
+     saturated at its upper clamp (`+0.280` on all 3 seeds), shrinking positive
+     advantages (`s - 0.28`) while leaving occasional negative turns at full
+     magnitude (`~ -1.1` before clipping to `-1.0`), slightly increasing sampling
+     variance without teaching a clean replacement for `"As an AI..."` disclaimers.
+   - *Coarse sequence-level counterfactual credit at $G = 4$:* On a `4.20M`-weight
+     model, `score_counterfactual_user_loglik_numpy` across `G = 4` whole replies
+     cannot reliably isolate which span inside a `50`-word reply triggered the
+     user's complaint.
+4. **Sycophancy / flattery check (`count_flattery` across 22 agreement & praise phrases):**
+   On the balanced mixed prompt set, neither best-of-`4` expected-sentiment
+   selection (`0.58 ± 0.08 / 100w` vs. `G = 1` `0.59 ± 0.09 / 100w`) nor 200 turns
+   of `real_grpo` (`0.53 ± 0.05 / 100w` online; `0.40 ± 0.22 / 100w` held-out
+   greedy) caused runaway sycophancy. *(On an auxiliary 24-prompt factual-only
+   check where baseline greedy flattery started near zero at `0.13 / 100w`,
+   `real_grpo` raised polite openers to `0.38 ± 0.11 / 100w` vs. `0.13 ± 0.00 /
+   100w` on `shuffled_grpo`, indicating mild opener reinforcement when baseline
+   politeness is sparse.)*
 
 ## The checks
 
