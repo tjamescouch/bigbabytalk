@@ -32,18 +32,21 @@ MODEL_TARGETS: dict[str, tuple[str, ...]] = {
     "char": ("fit", "loss", "tail_loss"),
     "bpe": ("fit", "loss", "tail_loss", "tok_loss", "tok_tail_loss", "full_chars", "tail_chars"),
     "taught": ("taught", "taught_heldout"),
+    "grpo": ("fit", "grpo_obj", "loss", "tail_loss", "tok_loss", "tok_tail_loss", "full_chars", "tail_chars"),
 }
 
 DEFAULT_COMPILE_TARGET: dict[str, str] = {
     "char": "fit",
     "bpe": "fit",
     "taught": "taught",
+    "grpo": "fit",
 }
 
 EVAL_TARGETS: dict[str, tuple[str, ...]] = {
     "char": ("loss", "tail_loss"),
     "bpe": ("loss", "tail_loss", "tok_loss", "tok_tail_loss"),
     "taught": ("taught_heldout",),
+    "grpo": ("grpo_obj", "loss", "tail_loss", "tok_loss", "tok_tail_loss"),
 }
 
 # Fixed architecture dimensions of `models/taught.sel` (matching babytalk's 34,112-weight talk_lm.v)
@@ -345,6 +348,14 @@ def build_sel2metal_data(
     Xtr: np.ndarray | None = None,
     Ytr: np.ndarray | None = None,
     Ptr: np.ndarray | None = None,
+    OldNLL: np.ndarray | None = None,
+    RefNLL: np.ndarray | None = None,
+    Adv: np.ndarray | None = None,
+    RlMask: np.ndarray | None = None,
+    SftMask: np.ndarray | None = None,
+    grpo_eps: float = 0.2,
+    grpo_beta: float = 0.04,
+    grpo_alpha_sft: float = 0.5,
     max_stream_tokens: int | None = None,
     eval_windows: int = 16,
 ) -> dict[str, np.ndarray]:
@@ -388,6 +399,86 @@ def build_sel2metal_data(
         payload["Ptr"] = Ptr_arr
         payload["Xte"] = Xte_arr
         payload["Yte"] = Yte_arr
+    elif variant.name == "grpo":
+        if spec is None:
+            spec = get_rung("tiny")
+        if params is not None and "embed0.Em" in params:
+            v = int(params["embed0.Em"].shape[0])
+        elif vocab_size is not None:
+            v = int(vocab_size)
+        else:
+            v = variant.default_vocab_tiny if spec.name == "tiny" else variant.default_vocab_ladder
+
+        for dim_k, dim_v in spec.sel_data_dims(v).items():
+            payload[dim_k] = np.asarray(float(dim_v), dtype=np.float64)
+        dhg = (
+            int(params["ffn0.Wg"].shape[0])
+            if (params is not None and "ffn0.Wg" in params)
+            else max(8, int(round((2.0 * float(spec.DH)) / 3.0)))
+        )
+        payload["DHG"] = np.asarray(float(dhg), dtype=np.float64)
+        payload["EPS"] = np.asarray(float(grpo_eps), dtype=np.float64)
+        payload["BETA"] = np.asarray(float(grpo_beta), dtype=np.float64)
+        payload["ALPHA_SFT"] = np.asarray(float(grpo_alpha_sft), dtype=np.float64)
+
+        rng = np.random.default_rng(0)
+        if Xtr is None or Ytr is None:
+            n_tr = max(2, int(spec.batch))
+            Xtr_arr = rng.integers(0, v, size=(n_tr, spec.L), dtype=np.int32)
+            Ytr_arr = rng.integers(0, v, size=(n_tr, spec.L), dtype=np.int32)
+        else:
+            Xtr_arr = np.asarray(Xtr, dtype=np.int32)
+            Ytr_arr = np.asarray(Ytr, dtype=np.int32)
+
+        tr_shape = Xtr_arr.shape
+        onll_arr = (
+            rng.uniform(1.0, 4.0, size=tr_shape).astype(np.float64)
+            if OldNLL is None
+            else np.asarray(OldNLL)
+        )
+        rnll_arr = (
+            onll_arr.copy()
+            if RefNLL is None
+            else np.asarray(RefNLL)
+        )
+        adv_arr = (
+            rng.normal(0.0, 0.5, size=tr_shape).astype(np.float64)
+            if Adv is None
+            else np.asarray(Adv)
+        )
+        rl_m_arr = (
+            np.ones(tr_shape, dtype=np.float64)
+            if RlMask is None
+            else np.asarray(RlMask)
+        )
+        sft_m_arr = (
+            np.zeros(tr_shape, dtype=np.float64)
+            if SftMask is None
+            else np.asarray(SftMask)
+        )
+
+        if Xte is None or Yte is None:
+            n_ev = max(2, int(eval_windows))
+            Xte_arr = rng.integers(0, v, size=(n_ev, spec.L), dtype=np.int32)
+            Yte_arr = rng.integers(0, v, size=(n_ev, spec.L), dtype=np.int32)
+        else:
+            Xte_arr = np.asarray(Xte, dtype=np.int32)
+            Yte_arr = np.asarray(Yte, dtype=np.int32)
+
+        payload["Xtr"] = Xtr_arr
+        payload["Ytr"] = Ytr_arr
+        payload["OldNLL"] = onll_arr
+        payload["RefNLL"] = rnll_arr
+        payload["Adv"] = adv_arr
+        payload["RlMask"] = rl_m_arr
+        payload["SftMask"] = sft_m_arr
+        payload["Xte"] = Xte_arr
+        payload["Yte"] = Yte_arr
+        payload["Clen"] = (
+            np.ones((v,), dtype=np.float64)
+            if clen is None
+            else np.asarray(clen, dtype=np.float64)
+        )
     else:
         if spec is None:
             spec = get_rung("tiny")
@@ -547,13 +638,20 @@ def compile_to_metal(
         resolved_params = st.params
         ckpt_step = st.step
         weights_sha = st.weights_sha256
-        if spec is not None:
+        if spec is not None and "posenc0.P" in st.params:
             ckpt_L = int(st.params["posenc0.P"].shape[0])
             ckpt_DM = int(st.params["posenc0.P"].shape[1])
             if ckpt_L != spec.L or ckpt_DM != spec.DM:
                 raise ValueError(
                     f"Checkpoint {ckpt_dir} has (L={ckpt_L}, DM={ckpt_DM}), "
                     f"which does not match rung {spec.name!r} (L={spec.L}, DM={spec.DM})"
+                )
+        elif spec is not None and "embed0.Em" in st.params:
+            ckpt_DM = int(st.params["embed0.Em"].shape[1])
+            if ckpt_DM != spec.DM:
+                raise ValueError(
+                    f"Checkpoint {ckpt_dir} has DM={ckpt_DM}, "
+                    f"which does not match rung {spec.name!r} (DM={spec.DM})"
                 )
 
     stream = None
@@ -616,11 +714,14 @@ def compile_to_metal(
     )
 
     eff_vocab = int(round(float(payload["V"])))
-    n_params = (
-        taught_param_count(eff_vocab)
-        if variant.name == "taught"
-        else spec.param_count(eff_vocab)  # type: ignore[union-attr]
-    )
+    if variant.name == "taught":
+        n_params = taught_param_count(eff_vocab)
+    elif variant.name == "grpo":
+        from .chat import r2_08_param_count
+
+        n_params = r2_08_param_count(spec, eff_vocab)  # type: ignore[arg-type]
+    else:
+        n_params = spec.param_count(eff_vocab)  # type: ignore[union-attr]
 
     metal_path = Path(out_metal)
     if metal_path.suffix != ".metal":
@@ -725,11 +826,16 @@ def init_params_via_sel2metal(
 ) -> dict[str, np.ndarray]:
     """Instantiate `models/{model}.sel` in `sel2metal` and extract its initial parameters."""
     variant = get_model(model)
-    expected_shapes = (
-        taught_param_shapes(vocab_size)
-        if variant.name == "taught"
-        else param_shapes(**{k: spec.sel_data_dims(vocab_size)[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
-    )
+    if variant.name == "taught":
+        expected_shapes = taught_param_shapes(vocab_size)
+    elif variant.name == "grpo":
+        from .chat import r2_08_param_shapes
+
+        expected_shapes = r2_08_param_shapes(spec, vocab_size)
+    else:
+        expected_shapes = param_shapes(
+            **{k: spec.sel_data_dims(vocab_size)[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")}
+        )
     sel_target = DEFAULT_COMPILE_TARGET[variant.name]
     payload = build_sel2metal_data(
         model=variant.name,
@@ -777,20 +883,36 @@ def eval_on_sel2metal(
     Yte: np.ndarray,
     vocab_size: int | None = None,
     clen: np.ndarray | None = None,
+    Xtr: np.ndarray | None = None,
+    Ytr: np.ndarray | None = None,
+    OldNLL: np.ndarray | None = None,
+    RefNLL: np.ndarray | None = None,
+    Adv: np.ndarray | None = None,
+    RlMask: np.ndarray | None = None,
+    SftMask: np.ndarray | None = None,
+    grpo_eps: float = 0.2,
+    grpo_beta: float = 0.04,
+    grpo_alpha_sft: float = 0.5,
     sel2metal_backend: str = "auto",
     binary: str | Path | None = None,
 ) -> dict[str, float]:
-    """Evaluate `models/{char,bpe,taught}.sel` held-out targets directly via `sel2metal run`."""
+    """Evaluate `models/{char,bpe,taught,grpo}.sel` targets directly via `sel2metal run`."""
     variant = get_model(model)
     backend_flag = parse_sel2metal_backend_flag(sel2metal_backend)
     eval_tgts = list(EVAL_TARGETS[variant.name])
 
     if variant.name != "taught" and spec is None:
-        L = int(params["posenc0.P"].shape[0])
-        DM = int(params["posenc0.P"].shape[1])
+        if "posenc0.P" in params:
+            L = int(params["posenc0.P"].shape[0])
+            DM = int(params["posenc0.P"].shape[1])
+            DH = int(params["ffn0.W1"].shape[0])
+        else:
+            L = int(np.asarray(Xte).shape[1])
+            DM = int(params["embed0.Em"].shape[1])
+            dhg_val = int(params["ffn0.Wg"].shape[0])
+            DH = int(round(1.5 * float(dhg_val)))
         NH = int(params["attn0.Wq"].shape[0])
         DK = int(params["attn0.Wq"].shape[1])
-        DH = int(params["ffn0.W1"].shape[0])
         NL = sum(1 for k in params if k.endswith(".Wq") and k.startswith("attn"))
         spec = RungSpec(
             name="custom",
@@ -821,6 +943,16 @@ def eval_on_sel2metal(
         Yte=Yte,
         clen=clen,
         params=params,
+        Xtr=Xtr,
+        Ytr=Ytr,
+        OldNLL=OldNLL,
+        RefNLL=RefNLL,
+        Adv=Adv,
+        RlMask=RlMask,
+        SftMask=SftMask,
+        grpo_eps=grpo_eps,
+        grpo_beta=grpo_beta,
+        grpo_alpha_sft=grpo_alpha_sft,
         max_stream_tokens=(spec.L + 8) if spec is not None else None,
         eval_windows=len(Xte),
     )
