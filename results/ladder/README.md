@@ -36,30 +36,33 @@ shipped in `babytalk/corpus.txt` are hashed by normalized SHA-256 and excluded
 (`86` exact duplicates removed from the `2.23 GB` train file), and a contiguous
 `524,288`-character evaluation tail is held out. Smoothed `1..4`-gram character
 tables (`bigbabytalk.ngrams`) are counted over all `2.19B` training characters
-on the same split. Every neural row below is a **single run** (`seed = 0`) scored
-by `bigbabytalk.reference.char_tail_loss`:
+on the same split. Every neural row below is a **single run** (`seed = 0`) scored across all strided
+holdout windows in `float64` with 95% moving-block bootstrap intervals by
+`bigbabytalk.reference.char_tail_loss_with_ci`:
 
-| Rung & program | Params $N$ | Vocab $V$ | Chars / tok | Context (chars) | Train chars read | Seeds | Held-out full ($\mathrm{nats/c}$) | Strided tail ($\mathrm{nats/c}$) | Tail ($\mathrm{bpc}$) | Sample max LCS (`memorization.py`) |
+| Rung & program | Params $N$ | Vocab $V$ | Chars / tok | Context (chars) | Train chars read | Seeds | Held-out full `[95% CI]` ($\mathrm{nats/c}$) | Strided tail `[95% CI]` ($\mathrm{nats/c}$) | Tail ($\mathrm{bpc}$) | Sample max LCS (`memorization.py`) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |
-| 1-gram (`mumble`, full `2.19B` tr) | 216 | 216 | 1.00 | 1 | `2.19B` | deterministic | 3.058 | 3.058 | 4.412 | — |
-| 2-gram (`parrot`, full `2.19B` tr) | 46,656 | 216 | 1.00 | 1 | `2.19B` | deterministic | 2.284 | 2.284 | 3.295 | — |
-| 3-gram smoothed counts | — | 216 | 1.00 | 2 | `2.19B` | deterministic | 1.652 | 1.652 | 2.384 | — |
-| `babytalk` 1-layer `talk` (`255 KB`) | 34,112 | 65 | 1.00 | 16 | `0.23M` | single run | 1.497 | — | 2.160 | — |
-| 4-gram smoothed counts | — | 216 | 1.00 | 3 | `2.19B` | deterministic | 1.252 | 1.252 | 1.807 | — |
-| A0 · `char.sel` (`L=128`) | 1,437,504 | 216 | 1.00 | 128 | `17.2M` | single run | 0.981 | 0.963 | 1.389 | `< 48c` (1 sample) |
-| A0 · `bpe.sel` (`L=128`) | 2,927,424 | 4,096 | 3.94 | 505 | `17.2M` | single run | 0.856 | 0.833 | 1.201 | `< 48c` (1 sample) |
-| A1 · `char.sel` (`L=128`) | 1,437,504 | 216 | 1.00 | 128 | `110.0M` | single run | 0.768 | 0.717 | 1.034 | `< 48c` (1 sample) |
-| A1 · `bpe.sel` (`L=128`) | 2,927,424 | 4,096 | 3.94 | 505 | `110.0M` | single run | 0.576 | 0.554 | 0.800 | `< 48c` (1 sample) |
-| A2 · `bpe.sel` (`A2_1M4`, 1 pass) | 2,927,424 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | 0.439 | 0.406 | 0.585 | `46c` (`18.8%` novel 16-g, 1 sample) |
-| A2 · `bpe.sel` (`A2_5M`, 1 pass) | 6,856,192 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | 0.398 | 0.360 | 0.519 | `43c` (`26.0%` novel 16-g, 1 sample) |
-| *A2 · `bpe.sel` (`A2_20M`, live @ 25%)* | *23,012,864* | *4,096* | *3.94* | *505* | *`550.2M / 2,200M`* | *single run* | *0.434* | *`0.395` (`pred 0.314–0.322`)* | *`0.569`* | *running* |
+| 1-gram (`mumble`, full `2.19B` tr) | 216 | 216 | 1.00 | 1 | `2.19B` | deterministic | `3.058` | `3.058` | 4.412 | — |
+| 2-gram (`parrot`, full `2.19B` tr) | 46,656 | 216 | 1.00 | 1 | `2.19B` | deterministic | `2.284` | `2.284` | 3.295 | — |
+| 3-gram smoothed counts | — | 216 | 1.00 | 2 | `2.19B` | deterministic | `1.652` | `1.652` | 2.384 | — |
+| `babytalk` 1-layer `talk` (`255 KB`) | 34,112 | 65 | 1.00 | 16 | `0.23M` | single run | `1.497` *(historical)* | — | 2.160 | — |
+| 4-gram smoothed counts | — | 216 | 1.00 | 3 | `2.19B` | deterministic | `1.252` | `1.252` | 1.807 | — |
+| A0 · `char.sel` (`L=128`, `8,190`w) | 1,437,504 | 216 | 1.00 | 128 | `17.2M` | single run | `0.960 [0.952, 0.968]` | `0.924 [0.916, 0.931]` | 1.332 | `< 48c` (1 sample) |
+| A0 · `bpe.sel` (`L=128`, `2,081`w) | 2,927,424 | 4,096 | 3.94 | 505 | `17.2M` | single run | `0.842 [0.834, 0.851]` | `0.833 [0.825, 0.841]` | 1.202 | `< 48c` (1 sample) |
+| A1 · `char.sel` (`L=128`, `8,190`w) | 1,437,504 | 216 | 1.00 | 128 | `110.0M` | single run | `0.768 [0.762, 0.775]` | `0.717 [0.710, 0.724]` | 1.034 | `< 48c` (1 sample) |
+| A1 · `bpe.sel` (`L=128`, `2,081`w) | 2,927,424 | 4,096 | 3.94 | 505 | `110.0M` | single run | `0.576 [0.568, 0.583]` | `0.554 [0.547, 0.561]` | 0.800 | `< 48c` (1 sample) |
+| A2 · `bpe.sel` (`A2_1M4`, 1 pass, `2,081`w) | 2,927,424 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | `0.439 [0.432, 0.446]` | `0.406 [0.399, 0.412]` | 0.585 | `46c` (`18.8%` novel 16-g, 1 sample) |
+| A2 · `bpe.sel` (`A2_5M`, 1 pass, `2,081`w) | 6,856,192 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | `0.398 [0.392, 0.404]` | `0.360 [0.354, 0.367]` | 0.519 | `43c` (`26.0%` novel 16-g, 1 sample) |
+| *A2 · `bpe.sel` (`A2_20M`, live @ 25%, `128`w)* | *23,012,864* | *4,096* | *3.94* | *505* | *`550.2M / 2,200M`* | *single run* | *0.434* | *`0.395` (`pred 0.314–0.322`)* | *`0.569`* | *running* |
 | *A2 · `bpe.sel` (`A2_80M`, queued)* | *84,288,768* | *4,096* | *3.94* | *505* | *`2,200.0M`* | *queued* | *—* | *`pred 0.281–0.301`* | *`pred 0.405–0.435`* | *queued* |
 
 ## 1. Rung `A0`: `17.2M` characters against `1..4`-gram tables
 
-At `17.2M` characters read (`< 1%` of TinyStories), `char.sel` (`0.963 nats/char`,
-single run) and `bpe.sel` (`0.833 nats/char`, single run) both land below the
-full-corpus `2.19B`-character 4-gram count table (`1.252 nats/char`):
+At `17.2M` characters read (`< 1%` of TinyStories), full-holdout `char.sel`
+(`0.924 [0.916, 0.931] nats/char` over `8,190` windows; `0.963` on the `128`-window
+in-loop subset plotted below) and `bpe.sel` (`0.833 [0.825, 0.841] nats/char`
+over `2,081` windows, single runs) both land below the full-corpus `2.19B`-character
+4-gram count table (`1.252 nats/char`):
 
 <img src="a0_progress.png" width="860" alt="Ladder A Rung A0 training progress crossing classical n-gram baselines">
 
@@ -67,14 +70,14 @@ full-corpus `2.19B`-character 4-gram count table (`1.252 nats/char`):
 
 Rung `A1` (`bigbabytalk.rungs.judge_a1`) sweeps $L \in \{128, 256, 512, 1024\}$
 tokens at a fixed `110M`-character budget across both tokenizers (single run per
-cell):
+cell, scored over all strided holdout windows in `float64`):
 
 <img src="ladder.png" width="860" alt="Ladder A Rung A1 context-window sweep across L = 128, 256, 512, 1024 on leak-filtered 2.23 GB TinyStories">
 
-| Model (`110M` chars, single run per cell) | `L = 128` | `L = 256` | `L = 512` | `L = 1024` | `judge_a1` selection |
+| Model (`110M` chars, single run per cell, `[95% CI]`) | `L = 128` | `L = 256` | `L = 512` | `L = 1024` | `judge_a1` selection |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `models/char.sel` ($1.00\ \mathrm{ch/tok}$) | `0.717` | `0.760` | `0.855` | `1.004` | `L = 128` (`1.034 bpc`) |
-| `models/bpe.sel` ($3.94\ \mathrm{ch/tok}$) | `0.554` | `0.636` | `0.749` | `0.797` | `L = 128` (`0.800 bpc`) |
+| `models/char.sel` ($1.00\ \mathrm{ch/tok}$) | `0.717 [0.710, 0.724]` | `0.760 [0.752, 0.768]` | `0.855 [0.847, 0.863]` | `1.004 [0.995, 1.014]` | `L = 128` (`1.034 bpc`) |
+| `models/bpe.sel` ($3.94\ \mathrm{ch/tok}$) | `0.554 [0.547, 0.561]` | `0.636 [0.627, 0.644]` | `0.749 [0.740, 0.757]` | `0.797 [0.788, 0.806]` | `L = 128` (`0.800 bpc`) |
 
 At a `110M`-character budget, `L = 128` scores best on both models (`128` BPE
 tokens span `~505` characters). Because tokens per step equals $B \cdot L$,
@@ -96,10 +99,10 @@ Rung `A2` reads the `2.23 GB` corpus once (`34,058` steps at $B = 128, L = 128$,
 [`models/bpe.sel`](../../models/bpe.sel). Two of the four planned model sizes are
 complete (single run per size, `seed = 0`):
 
-| Rung (`models/bpe.sel`, `L = 128`, single runs) | Geometry $(d_m,\, N_H,\, d_h,\, N_L)$ | Params $N$ | M3 Ultra step | `@ 550M c` (`25%`) | `@ 1.10B c` (`50%`) | `@ 1.65B c` (`75%`) | `@ 2.20B c` (`float64` ref) |
+| Rung (`models/bpe.sel`, `L = 128`, single runs) | Geometry $(d_m,\, N_H,\, d_h,\, N_L)$ | Params $N$ | M3 Ultra step | `@ 550M c` (`25%`, `128`w) | `@ 1.10B c` (`50%`, `128`w) | `@ 1.65B c` (`75%`, `128`w) | `@ 2.20B c` (`2,081`w `float64` `[95% CI]`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `A2_1M4` *(done)* | `(192, 4, 768, 4)` | `2,927,424` | `102.4 ms` | `0.468` | `0.435` | `0.416` | `0.406` (`0.585 bpc`) |
-| `A2_5M` *(done)* | `(320, 5, 1280, 5)` | `6,856,192` | `230.1 ms` | `0.431` | `0.392` | `0.371` | `0.360` (`0.519 bpc`) |
+| `A2_1M4` *(done)* | `(192, 4, 768, 4)` | `2,927,424` | `102.4 ms` | `0.468` | `0.435` | `0.416` | `0.406 [0.399, 0.412]` (`0.585 bpc`) |
+| `A2_5M` *(done)* | `(320, 5, 1280, 5)` | `6,856,192` | `230.1 ms` | `0.431` | `0.392` | `0.371` | `0.360 [0.354, 0.367]` (`0.519 bpc`) |
 | *`A2_20M` (running)* | `(512, 8, 2048, 6)` | `23,012,864` | `471.0 ms` | `0.395` | *running* | *running* | *`pred 0.314–0.322`* |
 | *`A2_80M` (queued)* | `(896, 14, 3584, 8)` | `84,288,768` | *`~1.14 s`* | *queued* | *queued* | *queued* | *`pred 0.281–0.301`* |
 

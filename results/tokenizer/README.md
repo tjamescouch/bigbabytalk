@@ -46,15 +46,13 @@ covers `2.41–3.94x` wider character context (`154` vs. `64` chars on `tiny`;
 `2.41x` more characters (`A0` and `A1` match total characters read, giving
 `bpe.sel` `3.94x` fewer optimizer steps):
 
-| Regime & budget (single run per cell) | `char.sel` params / ctx | `bpe.sel` params / ctx | What differs besides tokenizer | `char.sel` tail ($\mathrm{nats/c}$) | `bpe.sel` tail ($\mathrm{nats/c}$) | $\Delta$ ($\mathrm{nats/c}$) |
+| Regime & budget (single run per cell, full-holdout `float64`) | `char.sel` params / ctx | `bpe.sel` params / ctx | What differs besides tokenizer | `char.sel` tail `[95% CI]` ($\mathrm{nats/c}$) | `bpe.sel` tail `[95% CI]` ($\mathrm{nats/c}$) | $\Delta$ ($\mathrm{nats/c}$) |
 | --- | --- | --- | --- | ---: | ---: | ---: |
-| TinyStories-297 (`255 KB`, `850` steps, $B=24, L=64$) | `111,360` (`64` chars) | `168,576` (`154` chars, `2.41` c/tok) | `+51%` weights, `2.41x` context & chars read | `1.337` | `1.129` | `-0.208` |
-| Ladder A · `A0` (`17.2M` chars read, $L=128$) | `1,437,504` (`128` chars) | `2,927,424` (`505` chars, `3.94` c/tok) | `+104%` weights, `3.94x` context, `0.25x` steps | `0.963` | `0.833` | `-0.130` |
-| Ladder A · `A1` (`110.0M` chars read, $L=128$) | `1,437,504` (`128` chars) | `2,927,424` (`505` chars, `3.94` c/tok) | `+104%` weights, `3.94x` context, `0.25x` steps | `0.717` | `0.554` | `-0.163` |
+| TinyStories-297 (`255 KB`, `850` steps, $B=24, L=64$) | `111,360` (`64` chars) | `168,576` (`154` chars, `2.41` c/tok) | `+51%` weights, `2.41x` context & chars read | `1.337 [1.304, 1.370]` (`797`w) | `1.129 [1.088, 1.170]` (`325`w) | `-0.208` |
+| Ladder A · `A0` (`17.2M` chars read, $L=128$) | `1,437,504` (`128` chars) | `2,927,424` (`505` chars, `3.94` c/tok) | `+104%` weights, `3.94x` context, `0.25x` steps | `0.924 [0.916, 0.931]` (`8,190`w) | `0.833 [0.825, 0.841]` (`2,081`w) | `-0.090` |
+| Ladder A · `A1` (`110.0M` chars read, $L=128$) | `1,437,504` (`128` chars) | `2,927,424` (`505` chars, `3.94` c/tok) | `+104%` weights, `3.94x` context, `0.25x` steps | `0.717 [0.710, 0.724]` (`8,190`w) | `0.554 [0.547, 0.561]` (`2,081`w) | `-0.163` |
 
-*(Open controls: comparing `char.sel` against `bpe.sel` at matched total weights
-and matched character context length `L_char = 505` with equal characters read is
-scheduled for Phase 2.)*
+*(Measurement note: `A0` `char.sel` was previously quoted at `0.963` from its `128`-window in-loop subset; scoring all `8,190` strided holdout windows in `float64` via `bigbabytalk.reference.char_tail_loss_with_ci` gives `0.924 [0.916, 0.931]`. Open controls: comparing `char.sel` against `bpe.sel` at matched total weights and matched character context length `L_char = 505` with equal characters read is scheduled for Phase 2.)*
 
 ## The checks
 
