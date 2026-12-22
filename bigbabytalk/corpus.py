@@ -107,14 +107,25 @@ def filter_excluded_stories(raw_text: str, excluded_hashes: set[str]) -> tuple[s
     return "\n\n".join(kept), len(kept), dropped
 
 
-def _write_char_memmap(text: str, lut: np.ndarray, out_bin: Path, chunk_sz: int = 16 * 1024 * 1024) -> None:
+def _make_char_encoder(char_vocab: list[str]):
+    """Return a fast C-level UTF-8 -> uint8-index bytes encoder covering all Unicode codepoints."""
+    if len(char_vocab) > 255:
+        raise ValueError(f"uint8 character alphabet expects <= 255 distinct chars; got {len(char_vocab)}")
+    trans = {ord(ch): chr(idx_i) for idx_i, ch in enumerate(char_vocab)}
+
+    def encode_bytes(s: str) -> bytes:
+        return s.translate(trans).encode("latin-1")
+
+    return encode_bytes
+
+
+def _write_char_memmap(text: str, encode_bytes_fn, out_bin: Path, chunk_sz: int = 16 * 1024 * 1024) -> None:
     n = len(text)
     mm = np.memmap(out_bin, dtype=np.uint8, mode="w+", shape=(n,))
     pos = 0
     while pos < n:
         end = min(pos + chunk_sz, n)
-        codes = np.fromiter((ord(c) for c in text[pos:end]), dtype=np.uint16, count=end - pos)
-        mm[pos:end] = lut[codes]
+        mm[pos:end] = np.frombuffer(encode_bytes_fn(text[pos:end]), dtype=np.uint8)
         pos = end
     mm.flush()
     del mm
@@ -237,6 +248,270 @@ class ShardedCorpus:
         return "".join(cv[int(i)] for i in np.asarray(ids).ravel())
 
 
+def _iter_stories_streaming(
+    paths: list[Path],
+    excluded_hashes: set[str],
+    *,
+    chunk_bytes: int = 8 * 1024 * 1024,
+):
+    """Stream normalized stories across `paths` in O(1) RAM, yielding `None` for dropped leaks."""
+    for src_path in paths:
+        carry = ""
+        saw_eot = False
+        with open(src_path, "rb") as fh:
+            while True:
+                raw_b = fh.read(chunk_bytes)
+                if not raw_b:
+                    break
+                txt = carry + raw_b.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                for a, b in FOLD.items():
+                    if a in txt:
+                        txt = txt.replace(a, b)
+                if "<|endoftext|>" in txt:
+                    saw_eot = True
+                    parts = txt.split("<|endoftext|>")
+                elif not saw_eot:
+                    parts = re.split(r"\n\s*\n", txt)
+                else:
+                    carry = txt
+                    continue
+                carry = parts[-1]
+                for piece in parts[:-1]:
+                    st = piece.strip()
+                    if not st:
+                        continue
+                    if excluded_hashes and story_sha256(st) in excluded_hashes:
+                        yield None
+                    else:
+                        yield st
+        if carry.strip():
+            st = carry.strip()
+            if excluded_hashes and story_sha256(st) in excluded_hashes:
+                yield None
+            else:
+                yield st
+
+
+def _prepare_sharded_corpus_streaming(
+    paths: list[Path],
+    out_dir: Path,
+    hold_chars: int,
+    excluded_hashes: set[str],
+    *,
+    tok_mode: str,
+    bpe_vocab_size: int,
+) -> ShardedCorpus:
+    """Two-pass constant-RAM sharder for multi-GB corpora (e.g. 2.23 GB TinyStories)."""
+    from collections import deque
+
+    total_bytes = sum(p.stat().st_size for p in paths)
+    bpe_char_cap = 12_000_000
+    sample_every = max(1, int(total_bytes // max(1, bpe_char_cap)))
+
+    tail_stories: deque[str] = deque()
+    tail_chars = 0
+    bpe_sample_stories: list[str] = []
+    bpe_sample_chars = 0
+    char_set: set[str] = {"\n"}
+    kept_count = 0
+    dropped_count = 0
+    total_chars = 0
+
+    for item in _iter_stories_streaming(paths, excluded_hashes):
+        if item is None:
+            dropped_count += 1
+            continue
+        char_set.update(item)
+        total_chars += len(item) + (2 if kept_count > 0 else 0)
+        kept_count += 1
+        tail_stories.append(item)
+        tail_chars += len(item) + (2 if len(tail_stories) > 1 else 0)
+        while len(tail_stories) > 1 and (tail_chars - len(tail_stories[0]) - 2) >= hold_chars:
+            evicted = tail_stories.popleft()
+            tail_chars -= len(evicted) + 2
+            if tok_mode == "bpe" and bpe_sample_chars < bpe_char_cap and (kept_count % sample_every == 0):
+                bpe_sample_stories.append(evicted)
+                bpe_sample_chars += len(evicted) + 2
+
+    if total_chars <= hold_chars + 128:
+        raise ValueError(f"Streaming corpus too small ({total_chars} chars) for hold_chars={hold_chars}")
+
+    char_vocab = sorted(char_set)
+    _encode_chars_bytes = _make_char_encoder(char_vocab)
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    tail_joined = "\n\n".join(tail_stories)
+    extra_train_prefix = ""
+    if len(tail_joined) > hold_chars:
+        cut = len(tail_joined) - hold_chars
+        extra_train_prefix = tail_joined[:cut]
+        hold_text = tail_joined[cut:]
+    else:
+        hold_text = tail_joined
+    eff_hold_chars = len(hold_text)
+    n_train_stories_full = kept_count - len(tail_stories)
+
+    bpe: BPETokenizer | None = None
+    if tok_mode == "bpe":
+        if not bpe_sample_stories and extra_train_prefix:
+            bpe_sample_txt = extra_train_prefix
+        else:
+            bpe_sample_txt = "\n\n".join(bpe_sample_stories)
+        bpe = BPETokenizer.train(bpe_sample_txt, vocab_size=int(bpe_vocab_size), max_sample_chars=bpe_char_cap)
+        bpe.save(out_dir / "bpe.json")
+
+    if tok_mode == "char":
+        train_bin = out_dir / "train.u8.bin"
+        hold_bin = out_dir / "hold.u8.bin"
+        n_train_chars = 0
+        seen = 0
+        batch: list[str] = []
+        with open(train_bin, "wb") as f_tr:
+            for item in _iter_stories_streaming(paths, excluded_hashes):
+                if item is None:
+                    continue
+                if seen >= n_train_stories_full:
+                    break
+                seen += 1
+                batch.append(item)
+                if len(batch) >= 2500:
+                    chunk_s = "\n\n".join(batch) + "\n\n"
+                    f_tr.write(_encode_chars_bytes(chunk_s))
+                    n_train_chars += len(chunk_s)
+                    batch.clear()
+            if batch:
+                sep = "\n\n" if extra_train_prefix else ""
+                chunk_s = "\n\n".join(batch) + sep
+                f_tr.write(_encode_chars_bytes(chunk_s))
+                n_train_chars += len(chunk_s)
+                batch.clear()
+            elif n_train_stories_full > 0 and extra_train_prefix:
+                f_tr.write(_encode_chars_bytes("\n\n"))
+                n_train_chars += 2
+            if extra_train_prefix:
+                f_tr.write(_encode_chars_bytes(extra_train_prefix))
+                n_train_chars += len(extra_train_prefix)
+
+        _write_char_memmap(hold_text, _encode_chars_bytes, hold_bin)
+        sha_hold = hashlib.sha256(hold_bin.read_bytes()).hexdigest()
+        meta = {
+            "tokenizer": "char",
+            "token_dtype": "uint8",
+            "vocab": char_vocab,
+            "train_chars": n_train_chars,
+            "hold_chars": eff_hold_chars,
+            "train_tokens": n_train_chars,
+            "hold_tokens": eff_hold_chars,
+            "kept_stories": kept_count,
+            "dropped_stories": dropped_count,
+            "sha256_hold": sha_hold,
+        }
+        (out_dir / "corpus.meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return ShardedCorpus(
+            train_bin=train_bin,
+            hold_bin=hold_bin,
+            vocab=char_vocab,
+            train_chars=n_train_chars,
+            hold_chars=eff_hold_chars,
+            dropped_stories=dropped_count,
+            kept_stories=kept_count,
+            sha256_hold=sha_hold,
+            tokenizer="char",
+            token_dtype="uint8",
+            train_tokens=n_train_chars,
+            hold_tokens=eff_hold_chars,
+        )
+
+    assert bpe is not None
+    train_bin = out_dir / "train.u16.bin"
+    hold_bin = out_dir / "hold.u16.bin"
+    train_char_bin = out_dir / "train.chars.u8.bin"
+    hold_char_bin = out_dir / "hold.chars.u8.bin"
+    n_train_chars = 0
+    n_train_toks = 0
+    seen = 0
+    batch = []
+    with open(train_bin, "wb") as f_tok, open(train_char_bin, "wb") as f_ch:
+        for item in _iter_stories_streaming(paths, excluded_hashes):
+            if item is None:
+                continue
+            if seen >= n_train_stories_full:
+                break
+            seen += 1
+            batch.append(item)
+            if len(batch) >= 2500:
+                chunk_s = "\n\n".join(batch) + "\n\n"
+                f_ch.write(_encode_chars_bytes(chunk_s))
+                t_ids = bpe.encode(chunk_s).astype(np.uint16)
+                f_tok.write(t_ids.tobytes())
+                n_train_chars += len(chunk_s)
+                n_train_toks += int(t_ids.shape[0])
+                batch.clear()
+        if batch:
+            sep = "\n\n" if extra_train_prefix else ""
+            chunk_s = "\n\n".join(batch) + sep
+            f_ch.write(_encode_chars_bytes(chunk_s))
+            t_ids = bpe.encode(chunk_s).astype(np.uint16)
+            f_tok.write(t_ids.tobytes())
+            n_train_chars += len(chunk_s)
+            n_train_toks += int(t_ids.shape[0])
+            batch.clear()
+        elif n_train_stories_full > 0 and extra_train_prefix:
+            f_ch.write(_encode_chars_bytes("\n\n"))
+            t_ids = bpe.encode("\n\n").astype(np.uint16)
+            f_tok.write(t_ids.tobytes())
+            n_train_chars += 2
+            n_train_toks += int(t_ids.shape[0])
+        if extra_train_prefix:
+            f_ch.write(_encode_chars_bytes(extra_train_prefix))
+            t_ids = bpe.encode(extra_train_prefix).astype(np.uint16)
+            f_tok.write(t_ids.tobytes())
+            n_train_chars += len(extra_train_prefix)
+            n_train_toks += int(t_ids.shape[0])
+
+    n_hold_toks = bpe.encode_to_memmap(hold_text, hold_bin)
+    _write_char_memmap(hold_text, _encode_chars_bytes, hold_char_bin)
+    sha_hold = hashlib.sha256(hold_bin.read_bytes()).hexdigest()
+    meta = {
+        "tokenizer": "bpe",
+        "token_dtype": "uint16",
+        "vocab_size": bpe.vocab_size,
+        "vocab": bpe.vocab_display,
+        "char_vocab": char_vocab,
+        "token_char_lengths": bpe.token_char_lengths.tolist(),
+        "train_chars": n_train_chars,
+        "hold_chars": eff_hold_chars,
+        "train_tokens": n_train_toks,
+        "hold_tokens": n_hold_toks,
+        "chars_per_token": float(n_train_chars) / max(1.0, float(n_train_toks)),
+        "kept_stories": kept_count,
+        "dropped_stories": dropped_count,
+        "sha256_hold": sha_hold,
+    }
+    (out_dir / "corpus.meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return ShardedCorpus(
+        train_bin=train_bin,
+        hold_bin=hold_bin,
+        vocab=bpe.vocab_display,
+        train_chars=n_train_chars,
+        hold_chars=eff_hold_chars,
+        dropped_stories=dropped_count,
+        kept_stories=kept_count,
+        sha256_hold=sha_hold,
+        tokenizer="bpe",
+        token_dtype="uint16",
+        train_tokens=n_train_toks,
+        hold_tokens=n_hold_toks,
+        token_char_lengths=bpe.token_char_lengths,
+        bpe=bpe,
+        char_vocab=char_vocab,
+        train_char_bin=train_char_bin,
+        hold_char_bin=hold_char_bin,
+    )
+
+
 def prepare_sharded_corpus(
     source_paths: list[Path] | Path,
     out_dir: Path,
@@ -257,6 +532,17 @@ def prepare_sharded_corpus(
     if excluded_hashes is None:
         excluded_hashes = load_excluded_hashes()
 
+    total_bytes = sum(p.stat().st_size for p in paths)
+    if total_bytes > 64_000_000:
+        return _prepare_sharded_corpus_streaming(
+            paths,
+            Path(out_dir),
+            int(hold_chars),
+            excluded_hashes,
+            tok_mode=tok_mode,
+            bpe_vocab_size=int(bpe_vocab_size),
+        )
+
     kept_all: list[str] = []
     kept_count = 0
     dropped_count = 0
@@ -272,11 +558,7 @@ def prepare_sharded_corpus(
         hold_chars = max(64, len(full_text) // 10)
 
     char_vocab = sorted(set(full_text))
-    if len(char_vocab) > 255:
-        raise ValueError(f"uint8 character alphabet expects <= 255 distinct chars; got {len(char_vocab)}")
-    lut = np.zeros(65536, dtype=np.uint8)
-    for idx_i, ch in enumerate(char_vocab):
-        lut[ord(ch)] = idx_i
+    encode_chars_fn = _make_char_encoder(char_vocab)
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -288,8 +570,8 @@ def prepare_sharded_corpus(
     if tok_mode == "char":
         train_bin = out_dir / "train.u8.bin"
         hold_bin = out_dir / "hold.u8.bin"
-        _write_char_memmap(train_text, lut, train_bin)
-        _write_char_memmap(hold_text, lut, hold_bin)
+        _write_char_memmap(train_text, encode_chars_fn, train_bin)
+        _write_char_memmap(hold_text, encode_chars_fn, hold_bin)
         hold_bytes = hold_bin.read_bytes()
         sha_hold = hashlib.sha256(hold_bytes).hexdigest()
         meta = {
@@ -333,8 +615,8 @@ def prepare_sharded_corpus(
     # 48-character anti-parrot LCS work identically on BPE runs.
     train_char_bin = out_dir / "train.chars.u8.bin"
     hold_char_bin = out_dir / "hold.chars.u8.bin"
-    _write_char_memmap(train_text, lut, train_char_bin)
-    _write_char_memmap(hold_text, lut, hold_char_bin)
+    _write_char_memmap(train_text, encode_chars_fn, train_char_bin)
+    _write_char_memmap(hold_text, encode_chars_fn, hold_char_bin)
 
     sha_hold = hashlib.sha256(hold_bin.read_bytes()).hexdigest()
     meta = {

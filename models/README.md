@@ -6,10 +6,10 @@ same held-out **nats per character** yardstick ($\mathrm{bpc} = \ell / \ln 2$)
 and compiled without source edits across `sel`, `jax`, `numpy` (`float64`
 referee), and native Apple Silicon Metal (`sel2metal` in `f32` or `df64`).
 
-| File | Stream | Default $V$ (`tiny` / Ladder A) | Parameters (`tiny`) | Role |
+| File | Stream | Default $V$ (`tiny` / full TinyStories) | Parameters (`tiny` / `A0`) | Role |
 | --- | --- | ---: | ---: | --- |
-| [`char.sel`](char.sel) | `uint8` (`train.u8.bin`) | `65` / `96` | `111,360` | Raw character causal transformer (`Clen[c] == 1`) |
-| [`bpe.sel`](bpe.sel) | `uint16` (`train.u16.bin`) | `512` / `4,096` | `168,576` | Byte-level BPE causal transformer with exact `Clen[y[i]]` normalization |
+| [`char.sel`](char.sel) | `uint8` (`train.bin`) | `65` / `216` | `111,360` / `1,437,504` | Raw character causal transformer (`Clen[c] == 1`) |
+| [`bpe.sel`](bpe.sel) | `uint16` (`train.u16.bin`) | `512` / `4,096` | `168,576` / `2,927,424` | Byte-level BPE causal transformer (`3.94` chars/tok on `2.23 GB` TinyStories) |
 | [`taught.sel`](taught.sel) | `(Xtr, Ytr, Ptr)` | `65` | `34,112` | Soft-distillation student matching `babytalk`'s Q5.11 Verilog chip (`talk_lm.v`) |
 | [`grpo.sel`](grpo.sel) | `(Xtr, Ytr, OldNLL, RefNLL, Adv, RlMask, SftMask)` | `512` / `4,096` | `164,780` | Continual Predictive-Sentiment GRPO + Schulman KL + SFT anchor replay on `r2_08` |
 

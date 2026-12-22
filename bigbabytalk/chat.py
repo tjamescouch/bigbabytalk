@@ -1999,6 +1999,8 @@ class _Sel2MetalChunkRunner:
             opt_m=self.opt_m,
             opt_v=self.opt_v,
             opt_step=eff_opt_step,
+            opt_weight_decay=self.spec.weight_decay,
+            opt_grad_clip=self.spec.grad_clip,
             max_stream_tokens=window_cap,
             eval_windows=len(self.X_val),
         )

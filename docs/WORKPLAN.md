@@ -33,8 +33,8 @@ Status legend:
 | `sellab` | `main` @ `dbd0ec8` | Passing (`tests`, `pages`) | Green |
 | `owaveform` | `main` @ `9605aad` | Passing (`CI`, `pages`) | Green |
 | `babytalk` | `main` @ `408d871` | Passing (`ladder`, `synth`) | Stage 1 head proved overflow-free in Z3; Icarus + `owaveform` bit-exact |
-| `sel2metal` | `main` @ `fd41783` | Passing (`ci` on `macos-15`) | Device-resident Metal Adam/SGD ready on `perf-metal-device-resident-adam` |
-| `bigbabytalk` | `main` @ `d068bc5` | Failing Step 5 on `ubuntu-latest` | Fixed locally on `new-branch3` (`4fd7378`+); ready to push & merge |
+| `sel2metal` | `main` @ `48328f0` | Passing (`ci` on `macos-15`) | PR #20 (`bd5483f`) merged; PR #25 (`perf-metal-arena-simdgroup`) open with arena reuse + `simdgroup_matrix` GEMM + `AdamW`/`clip` + 4D `Permute` elimination |
+| `bigbabytalk` | `main` @ `5d96ce5` | Passing (`verify` on `ubuntu-latest`) | Full `2.23 GB` TinyStories sharded (`ts_char_full`, `ts_bpe_full`); Ladder A `A0` & `A1` (`char` + `bpe`) completed & verified; `A2` in progress |
 
 ## Phase 0 — Immediate CI Recovery & Device-Resident Metal Handoff
 
@@ -49,26 +49,31 @@ Goal: turn `bigbabytalk` GitHub Actions green on `ubuntu-latest`, validate devic
   - Emitted precision-polymorphic `k_util_adam_step` and `k_util_sgd_step` (`F32` and `DF64`, with `[lo, hi]` box-bound clamping) inside `src/msl_codegen.cpp` (`check-closed: PASS`).
   - Added `MetalCompiledGraph::run_first_order_steps` with a 2-slot double-buffered `MTLCommandBuffer` ring streaming 64-byte minibatch indices per step on `70M` (eliminating `7.3 GB`/step of host-CPU roundtrips), `vDSP` `f64 <-> f32` boundary conversions, automatic `grad_scratch` alias isolation (`u . v`), zero-copy streaming `write_npz_uncompressed`, and `> 64 KB` redundant `memset` elimination.
   - Rebased cleanly onto `667edb6` (matching `sel2metal` `main` `fd41783` and `sel` `origin/main` `3fd0418`), added explicit sibling-branch diagnostic when `$SEL_REPO/examples/files/benchmark/results.json` is behind `main`, and verified **25/25 C++20 test suites (`2536` assertions)** + clean `FORCE_GPU=1` build.
-- [/] **0.4 Push `bigbabytalk` CI fix & merge to `main`**:
-  - Gate: `new-branch3` GitHub Actions `verify` job (`unittest` + 3-way `sel == jax == numpy` parity + `simulate-ladder`) passes on `ubuntu-latest`, then merge into `main`.
-- [/] **0.5 Hardware M3 Ultra GPU parity & `70.04M` throughput benchmark**:
-  - Gate 1: `SEL2METAL_REQUIRE_GPU=1 ./build/test_sel2metal` passes all 25 suites (`MetalDF64` `< 1e-10` and `MetalF32` `< 2e-4` device-resident parity, box bounds, aliased gradients, and bit-exact chunked `.npz` resume) on Apple M3 Ultra.
-  - Gate 2: Benchmark `experiments/train_and_chat.py --corpus simplewiki --preset max --steps 60` (`70,036,224` params) against the pre-patch `883–916 ms/step` (~`100%` single-core CPU) baseline and confirm peak unified RAM remains `<= 50 GB` (`< 55%` of 96 GiB).
-  - Gate 3: Push `perf-metal-device-resident-adam` to `sel2metal` and verify `macos-15` CI passes.
+- [x] **0.4 Push `bigbabytalk` CI fix & merge to `main`**:
+  - Gate: `new-branch3` GitHub Actions `verify` job (`unittest` + 3-way `sel == jax == numpy` parity + `simulate-ladder`) passed on `ubuntu-latest` and merged into `main` (`5d96ce5`).
+- [x] **0.5 Hardware M3 Ultra GPU parity & `70.04M` throughput benchmark**:
+  - Gate 1: `SEL2METAL_REQUIRE_GPU=1 ./build/test_sel2metal` passed all suites (`25/25` on `bd5483f`, expanded to `29/29` / `96,868` assertions + `101/104` conformance on PR #25) on Apple M3 Ultra.
+  - Gate 2: Benchmarked `70.04M` (`--preset max`, `70,036,224` params): marginal GPU step time dropped `682.2 ms/step -> 400 ms/step` (PR #20) -> **`288.0 ms/step`** (`T_fixed = 3.83 s`, PR #25) within `< 55%` unified RAM.
+  - Gate 3: `perf-metal-device-resident-adam` (PR #20) passed `macos-15` CI (`157534240569`) and merged into `sel2metal` `main`.
 
 ## Phase 1 — Outstanding Compiler Performance & `bigbabytalk` Scaling Work
 
 Goal: close `sel2metal` `THESIS.md` Stage 3 performance items and `bigbabytalk` `docs/PLAN.md` solver/scaling gaps without compromising single-page `.sel` model readability.
 
-- [ ] **1.1 Disjoint live-range `MTLBuffer` arena reuse in `sel2metal`** (`src/msl_codegen.cpp`, `src/metal_runtime.mm`):
-  - Compute liveness intervals `[first_def, last_use]` over topologically sorted `KernelStep`s (excluding persistent `const`, `param`, `input`, and `output` buffers) and color/pack non-overlapping intermediate activation and VJP adjoint buffers into shared `MTLBuffer` slots.
-  - Target gate: cut `70.04M` (`--preset max`, `batch=16`, `L=256`) `fit` Metal memory from `~42 GB` to `< 20 GB` with bit-identical `F32` and `DF64` outputs (`test_fused_kernels_equal_one_kernel_per_node` extended to assert bit-identity with arena reuse on vs off), unlocking `batch=32` at `70M` or `120M+` models inside the `55%` RAM cap.
-- [ ] **1.2 Decoupled Weight Decay (`AdamW`) & On-GPU Global L2 Gradient Clipping in `sel2metal`** (`src/ast.hpp`, `src/parser.cpp`, `src/msl_codegen.cpp`, `src/solvers.cpp`):
-  - Close the `docs/PLAN.md` high-scale training gap so `sel2metal` natively supports decoupled weight decay on $\ge 2\text{D}$ weight tensors and global `||g||_2` norm clipping directly on Metal GPU (via a 256-thread sum-of-squares reduction buffer feeding `k_util_adam_step` scale) with zero CPU readback.
-  - Target gate: `< 1e-6` `float64` (`DF64`) / `< 2e-4` `float32` trajectory parity against `_JaxChunkRunner` and `_TorchChunkRunner` with `weight_decay=0.01, grad_clip=1.0`.
-- [ ] **1.3 Multi-Pass `70.04M` Human-Dialogue Run & TinyStories Ladder A (`A0`–`A4`) Receipts** (`bigbabytalk`):
-  - With device-resident Metal Adam + buffer reuse active, run `--preset max` (`70.04M`) on `simplewiki` (`SimpleWiki` + `OASST2` + `Dolly-15k`) from `0.40` tokens/param (`1.0283 nats/char` at 2 hours) out to `>= 1.5–2.0` full passes (`~150M–200M` tokens) and record untouched float64 `test_tail_nats_per_char` + `/trace` LCS provenance metrics in a dedicated human-dialogue receipt (strictly separate from TinyStories figures).
-  - Execute and record pre-registered TinyStories `2.23 GB` Ladder A rungs (`A1` context sweep, `A2` `1.4M..80M` scaling-law fit, `A3`/`A4` ceiling check) and `sel2metal` `THESIS.md` `T5` wall-clock step-time comparison against hand-written JAX/PyTorch/MLX.
+- [x] **1.1 Disjoint live-range `MTLBuffer` arena reuse & hardware `<metal_simdgroup_matrix>` GEMM in `sel2metal`** (`src/msl_codegen.cpp`, `src/metal_runtime.mm`, `src/lower.cpp` — PR #25):
+  - Computed liveness intervals `[first_step, last_step]` over topologically sorted `MetalStep`s (pinning `const`, `param`, `input`, `output`, and `Scan`/`ScanBwd` interface buffers) to pack non-overlapping intermediate activation and VJP adjoint buffers into shared `MTLBuffer` slots (`560 -> 211` `MTLBuffer`s, `5729 KB -> 1658 KB` = `3.46x` compression on 4-block VJP; bit-identical in `F32` and `DF64`).
+  - Added 8-simdgroup (`256`-thread) `64x64` and 4-simdgroup (`128`-thread) `32x32` `<metal_simdgroup_matrix>` (`simdgroup_float8x8`) GEMM & `BatchedMatMul` kernels using explicit named accumulators (`acc00..acc13`) with zero dynamic array indexing (zero stack spilling), cooperative `ScatterAdd`, simdgroup-coalesced row reductions/softmax, 16x16 tiled threadgroup `Permute`, and `preferred_batch_union` in `src/lower.cpp` eliminating all 6 forward+backward 4D `[B, NH, L, L]` attention transposes per block (`A1_512` `2,100 ms/step -> 82.1 ms/step`, `25.6x` faster).
+- [x] **1.2 Decoupled Weight Decay (`AdamW`) & On-GPU Global L2 Gradient Clipping in `sel2metal`** (`src/ir.hpp`, `src/lower.cpp`, `src/msl_codegen.cpp`, `src/metal_runtime.mm`, `src/solvers.cpp` — PR #25):
+  - Added native `wd` (`opt::weight_decay`, decoupled on $\ge 2\text{D}$ non-`posenc` weight tensors) and `clip` (`opt::grad_clip`, on-GPU `k_util_chunk_sum_sq` + `k_util_finalize_clip_scale` feeding `k_util_adam_step`/`k_util_sgd_step` with zero CPU readback), verified `< 1e-6` `MetalDF64` and `< 2e-4` `MetalF32` parity against `CpuRef`.
+- [/] **1.3 Multi-Pass `70.04M` Human-Dialogue Run & TinyStories Ladder A (`A0`–`A4`) Receipts** (`bigbabytalk`):
+  - Sharded full `2.23 GB` TinyStories (`2,189,793,913` train chars, `524,288` hold chars, `2,717,409` stories, `86` `babytalk` leaks dropped; exact holdout `1..4`-grams: `3.0583 / 2.2842 / 1.6523 / 1.2524 nats/char`) in O(1) streaming RAM across both `ts_char_full` (`V=216`, `uint8`) and `ts_bpe_full` (`V=4,096`, `uint16`, `3.94 chars/tok`).
+  - **Rung `A0` (`17.2M` chars) — PASS**: `A0_char` (`1.44M` params, SHA `430faf7c309fc825...`) `full=0.980565`, `tail=0.962944 nats/char` (`1.3892 bpc`, Metal-vs-NumPy `|diff|=2.19e-7`, char LCS `44`, `parrot=False`); `A0_bpe` (`2.93M` params, SHA `896bfb970ac84ae6...`) `full=0.855817`, `tail=0.832595 nats/char` (`1.2012 bpc`, `|diff|=1.27e-7`, `parrot=False`).
+  - **Rung `A1` (`{128, 256, 512, 1024}` at `110M` chars, full `524 KB` holdout `float64` NumPy) — PASS (both models select `L=128`)**:
+    - `models/char.sel`: `L=128` **`0.716977`** (`1.0344 bpc`, SHA `88474f1ae97cdadc...`), `L=256` `0.759999`, `L=512` `0.854863`, `L=1024` `1.004137 nats/char`.
+    - `models/bpe.sel`: `L=128` **`0.554228`** (`0.7996 bpc`, SHA `0c6aac9598900254...`), `L=256` `0.635604`, `L=512` `0.748938`, `L=1024` `0.796778 nats/char`.
+  - **Rung `A2` (`2.20B` chars = 1 full pass each at `A1`'s selected `L=128` on `models/bpe.sel`) — IN PROGRESS**:
+    - `A2_1M4` (`2,927,424` params, `34,058` steps, `58.1 min`, SHA `279d4e609efe8417...`): `full=0.439019`, **`strided_tail=0.405505 nats/char`** (`0.5850 bpc`, char LCS `46` across `2.19B` train chars, `parrot=False`).
+    - Next in active sweep: `A2_5M` (`6,856,192` params) -> `A2_20M` (`23,012,864` params) -> `A2_80M` (`84,288,768` params), fitting $L(N) = E_\infty + A N^{-\alpha}$ and multi-pass `70.04M` `simplewiki` continuation.
 - [ ] **1.4 Top-Level Zero-Arg DAG Memoization & ZIP64 `.npz` Archives** (`sel2metal`):
   - Memoize parameter-free shared tensor definitions per `IRGraph` in `src/lower.cpp` (`THESIS.md` Stage 3 item 2, accelerating `examples/teapot/teapot.sel` compile time).
   - Upgrade `src/npz.cpp` (`load_data_file` & `write_npz_uncompressed`) to emit/read ZIP64 extra fields automatically whenever an entry or archive exceeds `2^32 - 1` bytes, lifting `SEL2METAL_NPZ_MAX_PARAMS` past `150M` parameters.
@@ -154,3 +159,6 @@ Goal: bring machine-checked universal ($\forall$) proofs to `sel2metal`, `sel`, 
   - Fixed `Ctrl+C` child `sel2metal` `-SIGINT` checkpoint recovery (`64b5af0`) and Linux CI portability without `sel2metal` (`4fd7378`).
   - Implemented device-resident Metal GPU Adam & SGD (`k_util_adam_step`, `k_util_sgd_step`, double-buffered command ring, streaming `.npz` I/O) in `sel2metal` (`perf-metal-device-resident-adam`), verified across all 25 C++20 suites (`2536` assertions).
   - Created initial cross-repository engineering and formal verification work plan (`docs/WORKPLAN.md`).
+  - Verified `sel2metal` PR #20 (`bd5483f`) green on `macos-15` (`157534240569`) and merged into `main`.
+  - Opened `sel2metal` PR #25 (`perf-metal-arena-simdgroup`): disjoint live-range `MTLBuffer` arena (`3.46x` VJP buffer compression), named-register `simdgroup_float8x8` `64x64`/`32x32` GEMM & `BatchedMatMul`, `preferred_batch_union` 4D attention `Permute` elimination + `16x16` tiled shared-memory transposes, decoupled `AdamW` + on-GPU global L2 `clip` (`29/29` suites / `96,868` assertions + `101/104` conformance; `A1_512` `2,100 -> 82.1 ms/step`, `70.04M` `682.2 -> 288.0 ms/step`).
+  - Sharded full `2.23 GB` TinyStories (`2.19B` train chars, `524 KB` clean holdout dropping 86 `babytalk` leaks) and completed Ladder A **Rung `A0`** (`char`: `0.962944`, `bpe`: `0.832595 nats/char`) and **Rung `A1`** (`{128, 256, 512, 1024}` across both `char.sel` and `bpe.sel`; both select `L=128` at `0.716977` and `0.554228 nats/char`), rendering `figures/ladder_a_a0_progress.png` and `figures/ladder_a_a1_context_sweep.png`.

@@ -62,34 +62,36 @@ def forward_batch(params: dict[str, np.ndarray], X: np.ndarray) -> np.ndarray:
     if single:
         X = X[None, :]
     h = params["embed0.Em"][X] + params["posenc0.P"][None, :, :]
-    L = h.shape[1]
-    future = np.triu(np.ones((L, L), dtype=bool), 1)[None, None, :, :]
+    B, L, DM = h.shape
+    future_bias = np.triu(np.full((L, L), -1e9, dtype=h.dtype), 1)[None, None, :, :]
     b = 0
     while f"attn{b}.Wq" in params:
         Wq = params[f"attn{b}.Wq"]
         Wk = params[f"attn{b}.Wk"]
         Wv = params[f"attn{b}.Wv"]
         Wo = params[f"attn{b}.Wo"]
-        dk = Wq.shape[1]
+        nh, dk, _ = Wq.shape
         n, _ = _layernorm_fwd(h)
-        q = np.einsum("hkd,bid->bhik", Wq, n)
-        k = np.einsum("hkd,bjd->bhjk", Wk, n)
-        v = np.einsum("hkd,bjd->bhjk", Wv, n)
-        s = (np.einsum("bhik,bhjk->bhij", q, k) - 1e9 * future) / math.sqrt(dk)
-        att = np.einsum("bhij,bhjk->bhik", softmax(s), v)
-        h = h + np.einsum("hdk,bhik->bid", Wo, att)
+        n_2d = n.reshape(B * L, DM)
+        q = (n_2d @ Wq.reshape(nh * dk, DM).T).reshape(B, L, nh, dk).transpose(0, 2, 1, 3)
+        k = (n_2d @ Wk.reshape(nh * dk, DM).T).reshape(B, L, nh, dk).transpose(0, 2, 1, 3)
+        v = (n_2d @ Wv.reshape(nh * dk, DM).T).reshape(B, L, nh, dk).transpose(0, 2, 1, 3)
+        s = (q @ k.transpose(0, 1, 3, 2) + future_bias) * (1.0 / math.sqrt(dk))
+        att = (softmax(s) @ v).transpose(0, 2, 1, 3).reshape(B * L, nh * dk)
+        Wo_2d = Wo.transpose(1, 0, 2).reshape(DM, nh * dk)
+        h = h + (att @ Wo_2d.T).reshape(B, L, DM)
 
         W1 = params[f"ffn{b}.W1"]
         b1 = params[f"ffn{b}.b1"]
         W2 = params[f"ffn{b}.W2"]
         b2 = params[f"ffn{b}.b2"]
         n2, _ = _layernorm_fwd(h)
-        act = np.maximum(np.einsum("ud,bid->biu", W1, n2) + b1, 0.0)
-        h = h + np.einsum("du,biu->bid", W2, act) + b2
+        act = np.maximum((n2.reshape(B * L, DM) @ W1.T) + b1, 0.0)
+        h = h + (act @ W2.T).reshape(B, L, DM) + b2
         b += 1
 
     nf, _ = _layernorm_fwd(h)
-    logits = np.einsum("vd,bid->biv", params["out0.Wo"], nf)
+    logits = (nf.reshape(B * L, DM) @ params["out0.Wo"].T).reshape(B, L, -1)
     return logits[0] if single else logits
 
 
@@ -120,6 +122,33 @@ def tail_loss(params: dict[str, np.ndarray], X: np.ndarray, Y: np.ndarray, L2: i
     L = X.shape[1]
     start = (L // 2) if L2 is None else int(L2)
     return loss(params, X, Y, start_pos=start)
+
+
+def both_losses(
+    params: dict[str, np.ndarray],
+    X: np.ndarray,
+    Y: np.ndarray,
+    L2: int | None = None,
+    batch_chunk: int = 64,
+) -> tuple[float, float]:
+    """Compute (full_tok_loss, tail_tok_loss) in a single forward pass over (X, Y)."""
+    X = np.asarray(X, dtype=np.int64)
+    Y = np.asarray(Y, dtype=np.int64)
+    n = len(X)
+    L = X.shape[1]
+    start = (L // 2) if L2 is None else int(L2)
+    full_total = 0.0
+    tail_total = 0.0
+    for s in range(0, n, batch_chunk):
+        xb = X[s : s + batch_chunk]
+        yb = Y[s : s + batch_chunk]
+        logits = forward_batch(params, xb)
+        m = logits.max(axis=-1, keepdims=True)
+        logp = logits - m - np.log(np.exp(logits - m).sum(axis=-1, keepdims=True))
+        nll = -np.take_along_axis(logp, yb[:, :, None], axis=-1)[..., 0]
+        full_total += float(nll.mean(axis=-1).sum())
+        tail_total += float(nll[:, start:].mean(axis=-1).sum())
+    return full_total / n, tail_total / n
 
 
 def char_loss(
@@ -357,14 +386,65 @@ def ngram_loss(
 
     ctx_len = order - 1
     powers = vocab ** np.arange(ctx_len, -1, -1, dtype=np.int64)
+    dense_space = int(vocab) ** int(order)
 
     def encode_windows(arr: np.ndarray) -> np.ndarray:
         w = np.lib.stride_tricks.sliding_window_view(np.asarray(arr, dtype=np.int64), order)
         return w @ powers
 
+    # Fast dense O(N) C-level bincount path whenever vocab^order <= 16,777,216 (orders 2 & 3 on char V<=256)
+    if dense_space <= 16_777_216:
+        joint_dense = np.zeros(dense_space, dtype=np.int64)
+        n_tr = int(train_ids.shape[0])
+        step = max(order + 1, chunk_size * 4)
+        pos = 0
+        while pos + order <= n_tr:
+            end = min(n_tr, pos + step + ctx_len)
+            codes = encode_windows(train_ids[pos:end])
+            joint_dense += np.bincount(codes, minlength=dense_space)
+            pos += step
+        ctx_dense = joint_dense.reshape(dense_space // vocab, vocab).sum(axis=1)
+        tq = encode_windows(test_ids)
+        nats = -np.log((joint_dense[tq] + alpha) / (ctx_dense[tq // vocab] + alpha * vocab))
+        return float(nats.mean())
+
+    # Fast test-context-filtered C bincount path for order >= 4 whenever vocab^(order-1) <= 16,777,216
+    ctx_space = int(vocab) ** int(ctx_len)
+    tq = encode_windows(test_ids)
+    tq_ctx = tq // vocab
+    uniq_ctx, inv_te = np.unique(tq_ctx, return_inverse=True)
+    n_active_ctx = int(uniq_ctx.shape[0])
+    if ctx_space <= 16_777_216 and n_active_ctx * int(vocab) <= 33_554_432:
+        ctx_slot = np.zeros(ctx_space, dtype=np.int32)
+        ctx_slot[uniq_ctx] = np.arange(1, n_active_ctx + 1, dtype=np.int32)
+        ctx_powers = powers[:-1] // vocab
+        joint_active = np.zeros(n_active_ctx * int(vocab), dtype=np.int64)
+        n_tr = int(train_ids.shape[0])
+        step = max(order + 1, chunk_size * 4)
+        pos = 0
+        while pos + order <= n_tr:
+            end = min(n_tr, pos + step + ctx_len)
+            w = np.lib.stride_tricks.sliding_window_view(
+                np.asarray(train_ids[pos:end], dtype=np.int64), order
+            )
+            c_codes = w[:, :-1] @ ctx_powers
+            slots = ctx_slot[c_codes]
+            mask = slots > 0
+            if np.any(mask):
+                active_codes = (slots[mask].astype(np.int64) - 1) * int(vocab) + w[mask, -1]
+                joint_active += np.bincount(active_codes, minlength=n_active_ctx * int(vocab))
+            pos += step
+        ctx_totals = joint_active.reshape(n_active_ctx, int(vocab)).sum(axis=1)
+        te_last = np.asarray(test_ids[ctx_len:], dtype=np.int64)
+        te_joint_idx = inv_te * int(vocab) + te_last
+        nats = -np.log(
+            (joint_active[te_joint_idx] + alpha) / (ctx_totals[inv_te] + alpha * vocab)
+        )
+        return float(nats.mean())
+
     joint_counts: dict[int, int] = {}
     n_tr = int(train_ids.shape[0])
-    step = max(order + 1, chunk_size)
+    step = max(order + 1, chunk_size * 4)
     pos = 0
     while pos + order <= n_tr:
         end = min(n_tr, pos + step + ctx_len)
