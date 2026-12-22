@@ -41,7 +41,12 @@ from .grpo import (
     score_counterfactual_user_loglik_numpy,
 )
 from .rungs import RungSpec
-from .sentiment import SentimentEstimate, UserSentimentScorer
+from .sentiment import (
+    OASST2ContextualReactionProbe,
+    SentimentEstimate,
+    UserSentimentScorer,
+    apply_sentiment_deadzone,
+)
 
 
 USER_STOP_STRINGS: tuple[str, ...] = (CHAT_END_TAG, "\nBaby:", "\nUser:", "\nYou:")
@@ -61,6 +66,9 @@ class ContinualRLConfig:
     sft_anchor_rows: int = 8
     max_val_degradation_nats: float = 0.035
     sentiment_deadzone: float = 0.15
+    enable_sentiment_ema: bool = True
+    sentiment_ema_alpha: float = 0.22
+    sentiment_ema_max_shift: float = 0.28
     direct_credit_weight: float = 0.35
     sentiment_cal_weight: float = 0.35
     user_pred_neutral_floor: float = 0.25
@@ -177,6 +185,20 @@ class EpisodicGRPORingBuffer:
         return [buf[int(i)] for i in chosen]
 
 
+def _extract_last_user_utterance(prompt_text: str) -> str:
+    """Extract trailing `u_t` from `...User: <u_t>\\nBaby:` dialogue prompts."""
+    txt = (prompt_text or "").strip()
+    marker = "User:"
+    idx = txt.rfind(marker)
+    if idx == -1:
+        return ""
+    tail = txt[idx + len(marker) :]
+    b_idx = tail.find("\nBaby:")
+    if b_idx != -1:
+        tail = tail[:b_idx]
+    return tail.strip()
+
+
 @dataclass(frozen=True)
 class PendingTurnRollout:
     """Captured turn-`t` policy group and idle-time user-token prediction group."""
@@ -192,6 +214,7 @@ class PendingTurnRollout:
     predicted_user_ids: tuple[np.ndarray, ...]
     predicted_user_sentiments: np.ndarray
     rollout_params: dict[str, np.ndarray]
+    user_utterance: str = ""
 
 
 @dataclass(frozen=True)
@@ -297,7 +320,14 @@ class ContinualGRPOTrainer:
         self.sentiment_scorer = (
             sentiment_scorer
             if sentiment_scorer is not None
-            else UserSentimentScorer(params=self.params_ref, bpe=bpe, deadzone=cfg.sentiment_deadzone)
+            else UserSentimentScorer(
+                params=self.params_ref,
+                bpe=bpe,
+                deadzone=cfg.sentiment_deadzone,
+                enable_ema=cfg.enable_sentiment_ema,
+                ema_alpha=cfg.sentiment_ema_alpha,
+                max_ema_shift=cfg.sentiment_ema_max_shift,
+            )
         )
 
         self.baseline_val_nats_per_char = self.eval_val_nats_per_char(self.params)
@@ -333,6 +363,7 @@ class ContinualGRPOTrainer:
         decoder: ALiBiSwiGLUDecoder,
         prompt_text: str,
         *,
+        user_utterance: str | None = None,
         context_limit: int | None = None,
         max_new_tokens: int = 160,
         temperature: float = 0.72,
@@ -349,6 +380,11 @@ class ContinualGRPOTrainer:
         G = int(self.cfg.group_size)
         base_seed = int(self.rng.integers(0, 2**30)) if seed is None else int(seed)
         snap_params = {k: v.copy() for k, v in self.params.items()}
+        u_prev_txt = (
+            user_utterance.strip()
+            if user_utterance is not None
+            else _extract_last_user_utterance(prompt_text)
+        )
 
         p_ids = self.bpe.encode(prompt_text)
         if p_ids.size == 0:
@@ -381,7 +417,7 @@ class ContinualGRPOTrainer:
             cand_texts.append(rep_txt)
             cand_ids.append(r_ids)
 
-            # Fast 1-sample short user-reaction lookahead to rank candidate replies by expected user sentiment
+            # Fast 1-sample short user-reaction lookahead scored contextually without mutating EMA
             lookahead_prompt = f"{prompt_text} {rep_txt}\nUser:"
             pred_u_look = generate_reply(
                 decoder,
@@ -396,7 +432,15 @@ class ContinualGRPOTrainer:
                 strip_leading_space=True,
                 seed=base_seed + 1000 + g * 37,
             ).strip()
-            est_s = self.sentiment_scorer.score(pred_u_look).score if pred_u_look else 0.0
+            est_s = (
+                self.sentiment_scorer.peek_score(
+                    pred_u_look,
+                    prev_user_text=u_prev_txt,
+                    baby_reply=rep_txt,
+                ).score
+                if pred_u_look
+                else 0.0
+            )
             cand_exp_sent.append(est_s)
 
         chosen_idx = int(np.argmax(np.asarray(cand_exp_sent, dtype=np.float64)))
@@ -427,7 +471,13 @@ class ContinualGRPOTrainer:
             u_ids = self.bpe.encode(" " + u_txt)
             pred_u_texts.append(u_txt)
             pred_u_ids.append(u_ids)
-            pred_u_sents.append(self.sentiment_scorer.score(u_txt).score)
+            pred_u_sents.append(
+                self.sentiment_scorer.peek_score(
+                    u_txt,
+                    prev_user_text=u_prev_txt,
+                    baby_reply=chosen_reply,
+                ).score
+            )
 
         return PendingTurnRollout(
             turn_id=t_id,
@@ -441,6 +491,7 @@ class ContinualGRPOTrainer:
             predicted_user_ids=tuple(pred_u_ids),
             predicted_user_sentiments=np.asarray(pred_u_sents, dtype=np.float64),
             rollout_params=snap_params,
+            user_utterance=u_prev_txt,
         )
 
     def _enqueue_turn_windows(
@@ -539,15 +590,20 @@ class ContinualGRPOTrainer:
         """
         clean_u = (actual_user_text or "").strip()
         u_ids = self.bpe.encode(" " + clean_u) if clean_u else np.zeros((0,), dtype=np.int64)
+        # Evaluate contextual `(u_t, a_t, u_{t+1})` sentiment strictly ONCE per turn so
+        # per-user AdaptiveSentimentEMA updates exactly once per real human message!
         sent_est = self.sentiment_scorer.score(
             clean_u,
+            prev_user_text=pending.user_utterance,
+            baby_reply=pending.chosen_reply,
             explicit_override=explicit_sentiment,
             abrupt_reset=abrupt_reset,
+            update_ema=True,
         )
         gated_s = (
             sent_est.score
-            if explicit_sentiment is not None or abrupt_reset
-            else self.sentiment_scorer.gated_score(clean_u)
+            if (explicit_sentiment is not None or abrupt_reset)
+            else apply_sentiment_deadzone(sent_est.score, self.cfg.sentiment_deadzone)
         )
 
         if u_ids.size > 0:
@@ -793,6 +849,7 @@ class ContinualGRPOTrainer:
         return rec
 
     def status_summary(self) -> dict[str, object]:
+        rp = getattr(self.sentiment_scorer, "reaction_probe", None)
         return {
             "backend": self.backend_banner,
             "step": self.runner.cur_step,
@@ -804,6 +861,8 @@ class ContinualGRPOTrainer:
             "baseline_val_nats_per_char": self.baseline_val_nats_per_char,
             "current_val_nats_per_char": self.current_val_nats_per_char,
             "trust_ceiling_nats_per_char": self.baseline_val_nats_per_char + self.cfg.max_val_degradation_nats,
+            "sentiment_ema_baseline": self.sentiment_scorer.ema_baseline,
+            "reaction_probe_cv_corr": float(rp.cv_corr) if rp is not None else None,
         }
 
 
@@ -869,7 +928,6 @@ def build_continual_rl_trainer_from_bundle(
     from .checkpoint import latest_checkpoint_path, load_checkpoint
     from .corpus import make_eval_windows
     from .instruct_corpora import OASST2_FILENAME
-    from .sentiment import OASST2SentimentProbe
 
     info = dict(meta or {})
     has_chat = (
@@ -930,32 +988,38 @@ def build_continual_rl_trainer_from_bundle(
         fb_ids = bpe.encode(fallback_dialogue).astype(np.uint16)
         X_val, Y_val = make_eval_windows(fb_ids, spec.L, max_windows=4, stride=max(1, spec.L2))
 
-    # Load or fit cached Apache-2.0 OASST2 human-label probe if OASST2 is already present locally
-    probe: OASST2SentimentProbe | None = None
-    probe_cache = (Path(ckpt_dir) / "oasst2_sentiment_probe.npz") if ckpt_dir is not None else None
+    # Load or fit v2 contextual `(u_t, a_t, u_{t+1})` Apache-2.0 OASST2 reaction probe
+    # (stored under `oasst2_reaction_probe_v2.npz` so legacy v1 single-turn caches upgrade cleanly)
+    reaction_probe: OASST2ContextualReactionProbe | None = None
+    probe_cache = (Path(ckpt_dir) / "oasst2_reaction_probe_v2.npz") if ckpt_dir is not None else None
     if probe_cache is not None and probe_cache.exists():
         try:
-            cand = OASST2SentimentProbe.load(probe_cache)
-            if int(cand.weights.shape[0]) == spec.DM:
-                probe = cand
+            cand = OASST2ContextualReactionProbe.load(probe_cache)
+            if cand.matches_params(params):
+                reaction_probe = cand
         except Exception:
-            probe = None
-    if probe is None:
+            reaction_probe = None
+    if reaction_probe is None:
         cache_root = Path(os.environ.get("SEL_DATA_DIR", str(Path.home() / ".cache" / "sel"))).expanduser()
         oasst_gz = cache_root / OASST2_FILENAME
         if oasst_gz.exists():
             try:
-                probe = OASST2SentimentProbe.fit_from_oasst2_gz(oasst_gz, params, bpe, max_samples=512)
+                reaction_probe = OASST2ContextualReactionProbe.fit_from_oasst2_gz(
+                    oasst_gz, params, bpe, max_samples=640
+                )
                 if probe_cache is not None:
-                    probe.save(probe_cache)
+                    reaction_probe.save(probe_cache)
             except Exception:
-                probe = None
+                reaction_probe = None
 
     scorer = UserSentimentScorer(
-        probe=probe,
+        reaction_probe=reaction_probe,
         params=params,
         bpe=bpe,
         deadzone=cfg.sentiment_deadzone,
+        enable_ema=cfg.enable_sentiment_ema,
+        ema_alpha=cfg.sentiment_ema_alpha,
+        max_ema_shift=cfg.sentiment_ema_max_shift,
     )
     return ContinualGRPOTrainer(
         spec=spec,

@@ -3209,8 +3209,21 @@ def run_chat_repl(
     cur_max_tok = int(max_new_tokens)
 
     def _emit_rl_turn_report(rep) -> None:
+        comps = rep.sentiment.components
+        axes: list[str] = []
+        if abs(comps.get("valence", 0.0)) >= 0.01:
+            axes.append(f"val={comps['valence']:+.2f}")
+        if abs(comps.get("engagement", 0.0)) >= 0.01:
+            axes.append(f"eng={comps['engagement']:+.2f}")
+        if abs(comps.get("reask_penalty", 0.0)) >= 0.01:
+            axes.append(f"reask={comps['reask_penalty']:+.2f}")
+        if "ema_baseline" in comps and abs(comps["ema_baseline"]) >= 0.01:
+            axes.append(f"ema={comps['ema_baseline']:+.2f}")
+        axis_tag = f" [{', '.join(axes)}]" if axes else ""
+        gate_tag = " (deadzone)" if (rep.gated_sentiment == 0.0 and abs(rep.sentiment.score) > 0.0) else ""
         out.write(
-            f"[rl] turn #{rep.turn_id} | sentiment={rep.sentiment.score:+.2f} ({rep.sentiment.source}) | "
+            f"[rl] turn #{rep.turn_id} | sentiment={rep.sentiment.score:+.2f}{gate_tag} "
+            f"({rep.sentiment.source}{axis_tag}) | "
             f"user-pred F1={rep.best_user_pred_f1:.2f} | +win={rep.windows_added} (buf {rep.buffer_size})\n"
         )
         upd = rep.update_receipt
@@ -3278,14 +3291,25 @@ def run_chat_repl(
                 if active_rl is None:
                     out.write("[rl] continual GRPO is not active (launch with --continual-rl on a dialogue checkpoint)\n\n")
                 else:
+                    if arg.lower() == "reset-ema":
+                        active_rl.sentiment_scorer.reset_session()
+                        out.write("[rl] per-user sentiment EMA baseline reset to 0.00\n\n")
+                        out.flush()
+                        continue
                     st_rl = active_rl.status_summary()
+                    cv_tag = (
+                        f" | probe_loocv={st_rl['reaction_probe_cv_corr']:.2f}"
+                        if st_rl.get("reaction_probe_cv_corr") is not None
+                        else ""
+                    )
                     out.write(
                         f"[rl] backend={st_rl['backend']} | step={st_rl['step']:,} | "
                         f"turns={st_rl['scored_turns']} | buffer={st_rl['buffer_size']}/{st_rl['buffer_capacity']} | "
                         f"updates={st_rl['accepted_updates']} accepted, {st_rl['rolled_back_updates']} rolled back\n"
                         f"     val={st_rl['current_val_nats_per_char']:.4f} nats/c "
                         f"(baseline={st_rl['baseline_val_nats_per_char']:.4f}, "
-                        f"ceiling={st_rl['trust_ceiling_nats_per_char']:.4f})\n\n"
+                        f"ceiling={st_rl['trust_ceiling_nats_per_char']:.4f}) | "
+                        f"ema_baseline={st_rl['sentiment_ema_baseline']:+.3f}{cv_tag}\n\n"
                     )
                 out.flush()
                 continue
@@ -3499,6 +3523,7 @@ def run_chat_repl(
                 pending_rollout = active_rl.rollout_reply_and_user_predictions(
                     decoder,
                     full_prompt,
+                    user_utterance=msg,
                     context_limit=context_tokens,
                     max_new_tokens=cur_max_tok,
                     temperature=cur_temp,

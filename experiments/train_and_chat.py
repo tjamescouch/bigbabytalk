@@ -176,6 +176,23 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
         default=0.035,
         help="Max allowed held-out validation degradation (nats/char) before automatic rollback (default: 0.035)",
     )
+    ap.add_argument(
+        "--rl-deadzone",
+        type=float,
+        default=0.15,
+        help="Neutral sentiment deadzone |s| < tau where policy advantages are zeroed (default: 0.15)",
+    )
+    ap.add_argument(
+        "--rl-ema-alpha",
+        type=float,
+        default=0.22,
+        help="Per-user adaptive sentiment EMA smoothing factor (default: 0.22; 0 to disable)",
+    )
+    ap.add_argument(
+        "--rl-no-ema",
+        action="store_true",
+        help="Disable per-user adaptive sentiment EMA baseline centering",
+    )
     return ap
 
 
@@ -200,6 +217,9 @@ def _build_rl_cfg_from_args(args: argparse.Namespace):
         steps_per_update=int(args.rl_steps),
         update_every_turns=int(args.rl_update_every),
         max_val_degradation_nats=float(args.rl_max_val_drop),
+        sentiment_deadzone=float(args.rl_deadzone),
+        enable_sentiment_ema=(not bool(args.rl_no_ema)) and float(args.rl_ema_alpha) > 0.0,
+        sentiment_ema_alpha=float(args.rl_ema_alpha),
         grpo=GRPOConfig(
             eps=0.20,
             beta=float(args.rl_kl_beta),
