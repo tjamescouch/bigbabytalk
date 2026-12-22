@@ -318,6 +318,8 @@ def train_rung(
     if chosen.startswith("sel2metal"):
         return _train_via_sel2metal(
             spec, corpus, train_mm, Xte, Yte, params,
+            opt_m=opt_m,
+            opt_v=opt_v,
             model_name=model_name,
             backend_label=chosen,
             start_step=start_step,
@@ -605,6 +607,8 @@ def _train_via_sel2metal(
     Yte: np.ndarray,
     params: dict[str, np.ndarray],
     *,
+    opt_m: dict[str, np.ndarray] | None = None,
+    opt_v: dict[str, np.ndarray] | None = None,
     model_name: str,
     backend_label: str,
     start_step: int,
@@ -616,6 +620,7 @@ def _train_via_sel2metal(
     seed: int,
     history: list[dict],
     verbose: bool,
+    min_lr_ratio: float = 0.1,
 ) -> TrainResult:
     variant = get_model(model_name)
     s2m_backend = parse_sel2metal_backend_flag(backend_label)
@@ -627,7 +632,21 @@ def _train_via_sel2metal(
     expected_shapes = param_shapes(
         **{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")}
     )
-    out_dtype = np.float64 if spec.dtype == "f64" else np.float32
+    # Keep host master weights and Adam moments in float64 to match sel2metal's
+    # IEEE-754 double host optimizer state bit-for-bit across chunks and resumes.
+    params = {k: np.array(v, dtype=np.float64, copy=True) for k, v in params.items()}
+    cur_opt_m = {
+        k: np.array(opt_m[k], dtype=np.float64, copy=True)
+        if (opt_m is not None and k in opt_m)
+        else np.zeros_like(v, dtype=np.float64)
+        for k, v in params.items()
+    }
+    cur_opt_v = {
+        k: np.array(opt_v[k], dtype=np.float64, copy=True)
+        if (opt_v is not None and k in opt_v)
+        else np.zeros_like(v, dtype=np.float64)
+        for k, v in params.items()
+    }
 
     rem_steps = max(0, total_steps - start_step)
     chunk = max(1, min(int(eval_every), int(ckpt_every)))
@@ -645,29 +664,20 @@ def _train_via_sel2metal(
     cur_step = start_step
     ckpt_path: Path | None = None
     sha: str | None = None
+    first_pname = next(iter(expected_shapes))
 
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         for m_step in milestones:
             delta = m_step - cur_step
             if delta > 0:
-                if cur_step == 0 and m_step == horizon_steps:
-                    lr_eff = spec.lr
-                    wu_eff = spec.warmup_steps
-                    use_cos = True
-                else:
-                    mid_step = cur_step + max(1, (delta + 1) // 2)
-                    lr_eff = cosine_lr(spec.lr, mid_step, spec.warmup_steps, horizon_steps)
-                    wu_eff = max(0, min(delta, spec.warmup_steps - cur_step))
-                    use_cos = (cur_step + delta > spec.warmup_steps) and (delta >= 8)
-
                 via_clause = build_via_clause(
                     spec,
                     steps=delta,
                     batch=spec.batch,
-                    warmup_steps=wu_eff,
-                    lr=lr_eff,
-                    cosine_decay=use_cos,
+                    warmup_steps=spec.warmup_steps,
+                    lr=spec.lr,
+                    cosine_decay=True,
                     measure_rows=min(1024, len(Xte)),
                 )
                 payload = build_sel2metal_data(
@@ -679,6 +689,11 @@ def _train_via_sel2metal(
                     Yte=Yte,
                     clen=clen,
                     params=params,
+                    opt_m=cur_opt_m,
+                    opt_v=cur_opt_v,
+                    opt_step=cur_step,
+                    opt_horizon_steps=horizon_steps,
+                    opt_min_lr_ratio=min_lr_ratio,
                     max_stream_tokens=16_000_000,
                     eval_windows=len(Xte),
                 )
@@ -695,7 +710,7 @@ def _train_via_sel2metal(
                         "--via",
                         f"fit via {via_clause}",
                         "--seed",
-                        str(seed + cur_step),
+                        str(seed),
                         "--backend",
                         s2m_backend,
                         "--out",
@@ -705,14 +720,26 @@ def _train_via_sel2metal(
                 m_obj = _S2M_OBJ_RE.search(proc.stdout)
                 with np.load(out_npz, allow_pickle=False) as z:
                     params = {
-                        pname: np.asarray(z[f"fit.{pname}"], dtype=out_dtype).reshape(pshape)
+                        pname: np.asarray(z[f"fit.{pname}"], dtype=np.float64).reshape(pshape)
                         for pname, pshape in expected_shapes.items()
                     }
+                    if f"fit.opt_m.{first_pname}" in z.files:
+                        cur_opt_m = {
+                            pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=np.float64).reshape(pshape)
+                            for pname, pshape in expected_shapes.items()
+                        }
+                        cur_opt_v = {
+                            pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=np.float64).reshape(pshape)
+                            for pname, pshape in expected_shapes.items()
+                        }
                     metrics = {t: float(np.asarray(z[t]).reshape(-1)[0]) for t in eval_tgts}
                 held_l = metrics["loss"]
                 tail_l = metrics["tail_loss"]
                 held_tok = metrics.get("tok_loss", held_l * full_c_per_tok)
                 tail_tok = metrics.get("tok_tail_loss", tail_l * tail_c_per_tok)
+                lr_eff = cosine_lr(
+                    spec.lr, max(1, m_step), spec.warmup_steps, horizon_steps, min_lr_ratio=min_lr_ratio
+                )
                 tr_obj = float(m_obj.group(1)) if m_obj else held_tok
             else:
                 metrics = eval_on_sel2metal(
@@ -729,7 +756,9 @@ def _train_via_sel2metal(
                 tail_l = metrics["tail_loss"]
                 held_tok = metrics.get("tok_loss", held_l * full_c_per_tok)
                 tail_tok = metrics.get("tok_tail_loss", tail_l * tail_c_per_tok)
-                lr_eff = cosine_lr(spec.lr, max(1, m_step), spec.warmup_steps, horizon_steps)
+                lr_eff = cosine_lr(
+                    spec.lr, max(1, m_step), spec.warmup_steps, horizon_steps, min_lr_ratio=min_lr_ratio
+                )
                 tr_obj = held_tok
 
             tokens_seen = m_step * spec.batch * spec.L
@@ -763,6 +792,8 @@ def _train_via_sel2metal(
                     chars_seen=chars_seen,
                     seed=seed,
                     params=params,
+                    opt_m=cur_opt_m,
+                    opt_v=cur_opt_v,
                     history=history,
                     extra={
                         "model": model_name,
