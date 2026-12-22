@@ -879,6 +879,106 @@ def build_parser() -> argparse.ArgumentParser:
     p_fam.add_argument("--backend", default="auto", choices=sim_backends)
     p_fam.set_defaults(func=cmd_family_receipt)
 
+    from .chat import (
+        CHAT_PRESETS,
+        load_chat_bundle,
+        normalize_corpus_tier,
+        run_chat_repl,
+        train_r2_08_for_chat,
+    )
+
+    def _cmd_chat(args) -> int:
+        if args.ckpt is not None:
+            ckpt_dir = Path(args.ckpt)
+        elif normalize_corpus_tier(args.corpus) == "train":
+            ckpt_dir = PACKAGE_ROOT / "checkpoints" / "chat_r2_08_train"
+        else:
+            ckpt_dir = PACKAGE_ROOT / "checkpoints" / "chat_r2_08"
+
+        if args.chat_only:
+            params, bpe, meta = load_chat_bundle(
+                ckpt_dir,
+                bpe_override=Path(args.bpe) if args.bpe else None,
+            )
+            ctx = int(args.context) if args.context else int(meta.get("L", 192))
+            run_chat_repl(
+                params,
+                bpe,
+                context_tokens=ctx,
+                meta=meta,
+                temperature=args.temp,
+                top_p=args.top_p,
+                repetition_penalty=args.rep_penalty,
+                max_new_tokens=args.max_tokens,
+            )
+            return 0
+        summary, ws, spec, params = train_r2_08_for_chat(
+            preset_name=args.preset,
+            minutes=args.minutes,
+            max_steps=args.steps,
+            ckpt_dir=ckpt_dir,
+            work_dir=Path(args.work_dir),
+            explicit_input=args.input,
+            corpus_tier=args.corpus,
+            max_mb=args.max_mb,
+            backend=args.backend,
+            sel2metal_bin=args.sel2metal,
+            vocab_override=args.vocab_size,
+            batch_override=args.batch,
+            lr_override=args.lr,
+            context_override=args.context,
+            sample_every_chunks=args.sample_every,
+            resume=not args.no_resume,
+            seed=args.seed,
+        )
+        if not args.no_chat:
+            run_chat_repl(
+                params,
+                ws.bpe,
+                context_tokens=spec.L,
+                meta={
+                    "step": summary.step,
+                    "test_tail_nats_per_char": summary.test_tail_nats_per_char,
+                    "test_tail_bpc": summary.test_tail_bpc,
+                    "L": spec.L,
+                },
+                temperature=args.temp,
+                top_p=args.top_p,
+                repetition_penalty=args.rep_penalty,
+                max_new_tokens=args.max_tokens,
+            )
+        return 0
+
+    p_ch = sub.add_parser(
+        "chat",
+        help="Train top variant r2_08 (ALiBi + RMSNorm + SwiGLU) for --minutes 60 and chat interactively",
+    )
+    p_ch.add_argument("--preset", choices=tuple(CHAT_PRESETS.keys()), default="medium")
+    p_ch.add_argument("--corpus", choices=("valid", "train", "full"), default="valid")
+    p_ch.add_argument("--max-mb", type=float, default=None)
+    p_ch.add_argument("--minutes", type=float, default=60.0)
+    p_ch.add_argument("--steps", type=int, default=None)
+    p_ch.add_argument("--backend", default="auto")
+    p_ch.add_argument("--input", default=None)
+    p_ch.add_argument("--work-dir", default=str(PACKAGE_ROOT / "artifacts" / "chat_r2_08"))
+    p_ch.add_argument("--ckpt", default=None)
+    p_ch.add_argument("--vocab-size", type=int, default=None)
+    p_ch.add_argument("--context", type=int, default=None)
+    p_ch.add_argument("--batch", type=int, default=None)
+    p_ch.add_argument("--lr", type=float, default=None)
+    p_ch.add_argument("--seed", type=int, default=0)
+    p_ch.add_argument("--sel2metal", default=None)
+    p_ch.add_argument("--no-resume", action="store_true")
+    p_ch.add_argument("--chat-only", action="store_true")
+    p_ch.add_argument("--no-chat", action="store_true")
+    p_ch.add_argument("--bpe", default=None)
+    p_ch.add_argument("--temp", type=float, default=0.72)
+    p_ch.add_argument("--top-p", type=float, default=0.90)
+    p_ch.add_argument("--rep-penalty", type=float, default=1.12)
+    p_ch.add_argument("--max-tokens", type=int, default=220)
+    p_ch.add_argument("--sample-every", type=int, default=3)
+    p_ch.set_defaults(func=_cmd_chat)
+
     return ap
 
 
