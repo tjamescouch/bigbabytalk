@@ -868,14 +868,42 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
 
     def test_prototyping_summary_plot_and_merge(self) -> None:
         import json
-        from experiments import plot_prototyping
+        import re
+        from experiments import plot_prototyping, plot_results_gallery
 
         proto_doc = (PKG_ROOT / "results" / "prototyping" / "README.md").read_text(encoding="utf-8")
         self.assertIn("Preliminary: Algorithmic Prototyping in Selection Calculus", proto_doc)
         self.assertTrue((PKG_ROOT / "results" / "prototyping" / "prototyping.png").exists())
+        self.assertTrue((PKG_ROOT / "results" / "ladder" / "a2_prelim.png").exists())
+
+        # Verify all relative markdown links and <img src="..."> targets across the results/ gallery
+        md_files = [
+            PKG_ROOT / "README.md",
+            PKG_ROOT / "results" / "README.md",
+            *sorted((PKG_ROOT / "results").glob("*/README.md")),
+        ]
+        link_re = re.compile(r'\[[^\]]*\]\(([^)]+)\)|src="([^"]+)"|href="([^"]+)"')
+        for md_p in md_files:
+            txt = md_p.read_text(encoding="utf-8")
+            for m in link_re.finditer(txt):
+                raw = next(g for g in m.groups() if g is not None)
+                if raw.startswith(("http://", "https://", "mailto:", "#")):
+                    continue
+                rel_path = raw.split("#", 1)[0]
+                if not rel_path:
+                    continue
+                resolved = (md_p.parent / rel_path).resolve()
+                self.assertTrue(
+                    resolved.exists(),
+                    f"Broken gallery link {raw!r} in {md_p.relative_to(PKG_ROOT)} -> {resolved}",
+                )
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
+            a2_png = plot_results_gallery.render_ladder_a2_prelim_figure(td_path / "a2_prelim.png")
+            self.assertTrue(a2_png.exists())
+            self.assertGreater(a2_png.stat().st_size, 25_000)
+
             out_png = td_path / "prelim.png"
             mock_json = td_path / "summary.json"
             mock_json.write_text(

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Render deterministic gallery figures for `results/grpo/grpo.png` and
-`results/silicon/silicon.png` (and optionally regenerate all `results/` study
-figures in one command).
+"""Render deterministic gallery figures for `results/ladder/a2_prelim.png`,
+`results/grpo/grpo.png`, and `results/silicon/silicon.png` (and optionally
+regenerate all `results/` study figures in one command).
 
 Usage:
   python3 experiments/plot_results_gallery.py
@@ -319,15 +319,318 @@ def render_silicon_figure(out_png: Path) -> Path:
     return out_png
 
 
+def render_ladder_a2_prelim_figure(
+    out_png: Path,
+    *,
+    live_ckpt_root: Path | None = None,
+) -> Path:
+    """Render `results/ladder/a2_prelim.png`:
+      Left : Single-pass `2.20B`-character held-out strided-tail descent on
+             `models/bpe.sel` (`L = 128`, `505` chars) across `A2_1M4` (`2.93M`),
+             `A2_5M` (`6.86M`), and active `A2_20M` (`23.01M`).
+      Right: Fixed-model data scaling (`A0 -> A1 -> A2_1M4` at `2.93M` weights)
+             alongside 1-pass parameter scaling (`2.93M -> 6.86M`) and the
+             two-anchor pre-registered `L(N) = E_inf + A * N^(-alpha)` band
+             being tested by `A2_20M` (`23.01M`) and `A2_80M` (`84.29M`).
+    """
+    import json
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    # Verified receipts from Apple M3 Ultra `sel2metal-f32` + `float64` NumPy referee
+    a2_1m4_traj = [
+        (0.275048, 0.504301),
+        (0.550096, 0.467983),
+        (0.825143, 0.448547),
+        (1.100191, 0.435361),
+        (1.375239, 0.427445),
+        (1.650287, 0.415818),
+        (1.925335, 0.409481),
+        (2.199995, 0.405505),
+    ]
+    a2_5m_traj = [
+        (0.275048, 0.472458),
+        (0.550096, 0.430680),
+        (0.825143, 0.404833),
+        (1.100191, 0.391782),
+        (1.375239, 0.380679),
+        (1.650287, 0.371181),
+        (1.925335, 0.364222),
+        (2.199995, 0.359948),
+    ]
+    a2_20m_traj = [
+        (0.183387, 0.480121),
+        (0.366773, 0.419289),
+        (0.550160, 0.394670),
+    ]
+
+    if live_ckpt_root is not None:
+        latest_p = live_ckpt_root / "A2_20M_bpe" / "latest.json"
+        if latest_p.exists():
+            try:
+                latest_meta = json.loads(latest_p.read_text(encoding="utf-8"))
+                step_p = live_ckpt_root / "A2_20M_bpe" / str(latest_meta.get("latest", ""))
+                if step_p.exists():
+                    step_data = json.loads(step_p.read_text(encoding="utf-8"))
+                    hist = step_data.get("history", [])
+                    if hist:
+                        a2_20m_traj = [
+                            (float(h["chars_seen"]) / 1e9, float(h["tail_loss"]))
+                            for h in hist
+                        ]
+            except Exception:
+                pass
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.6, 5.25), dpi=180)
+    fig.patch.set_facecolor("white")
+
+    # Left panel: single-pass 2.20B-character trajectories
+    ax1.axhline(0.554228, color="#64748b", lw=1.0, ls="--", alpha=0.85)
+    ax1.text(
+        0.05,
+        0.5570,
+        "A1 @ 110M c (0.5542)",
+        ha="left",
+        va="bottom",
+        fontsize=7.35,
+        color="#475569",
+    )
+    shannon_nats = 0.60 * float(np.log(2.0))
+    ax1.axhline(shannon_nats, color="#b45309", lw=1.05, ls=":", alpha=0.9)
+    ax1.text(
+        2.28,
+        shannon_nats + 0.0032,
+        "Shannon ~0.60 bpc (0.4159)",
+        ha="right",
+        va="bottom",
+        fontsize=7.25,
+        color="#92400e",
+    )
+
+    ax1.plot(
+        [p[0] for p in a2_1m4_traj],
+        [p[1] for p in a2_1m4_traj],
+        "o-",
+        color="#3b82f6",
+        lw=2.0,
+        ms=4.6,
+        label="A2_1M4 (2.93M weights, 58m) -> 0.4055 nats/c (0.585 bpc)",
+        zorder=3,
+    )
+    ax1.plot(
+        [p[0] for p in a2_5m_traj],
+        [p[1] for p in a2_5m_traj],
+        "s-",
+        color="#0f766e",
+        lw=2.2,
+        ms=4.8,
+        label="A2_5M (6.86M weights, 131m) -> 0.3599 nats/c (0.519 bpc)",
+        zorder=4,
+    )
+    last_20m_c, last_20m_l = a2_20m_traj[-1]
+    ax1.plot(
+        [p[0] for p in a2_20m_traj],
+        [p[1] for p in a2_20m_traj],
+        "D-",
+        color="#7c3aed",
+        lw=2.2,
+        ms=5.2,
+        label=f"A2_20M (23.01M weights, live) -> {last_20m_l:.4f} @ {last_20m_c:.2f}B c",
+        zorder=5,
+    )
+
+    ax1.annotate(
+        "A2_5M crosses 0.4055 at 0.82B chars\n"
+        "(2.7x less text than A2_1M4)\n"
+        "and finishes at 0.3599 nats/c\n"
+        "(LCS 43c < 48c, 26.0% novel 16-g)",
+        xy=(2.20, 0.359948),
+        xytext=(0.98, 0.320),
+        fontsize=7.45,
+        color="#115e59",
+        bbox={"boxstyle": "round,pad=0.30", "fc": "#f0fdfa", "ec": "#5eead4", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#0f766e", "lw": 1.0},
+    )
+
+    ax1.set_xlim(0.0, 2.32)
+    ax1.set_ylim(0.305, 0.580)
+    ax1.set_xlabel("Streamed training characters across 2.23 GB TinyStories (billions)", fontsize=8.9)
+    ax1.set_ylabel("Held-out strided tail loss (nats / char)", fontsize=8.9)
+    ax1.set_title(
+        "1. Single-pass 2.20B-char descent (models/bpe.sel, L = 128)",
+        fontsize=9.7,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax1.grid(True, alpha=0.25)
+    ax1.legend(loc="upper right", fontsize=7.25, framealpha=0.95)
+
+    # Right panel: fixed-model data drop + 1-pass parameter scaling envelope
+    n1, l1 = 2_927_424.0, 0.405505
+    n2, l2 = 6_856_192.0, 0.359948
+    n3 = 23_012_864.0
+    n4 = 84_288_768.0
+
+    xs = np.geomspace(2.2e6, 1.05e8, 260)
+
+    def _two_point_curve(e_inf: float) -> np.ndarray:
+        alpha = -np.log((l2 - e_inf) / (l1 - e_inf)) / np.log(n2 / n1)
+        coeff_a = (l1 - e_inf) * (n1 ** alpha)
+        return e_inf + coeff_a * (xs ** (-alpha))
+
+    y_shallow = _two_point_curve(0.22)  # alpha ~ 0.331
+    y_steep = _two_point_curve(0.28)    # alpha ~ 0.530
+    y_mid = _two_point_curve(0.25)      # alpha ~ 0.415
+
+    ax2.fill_between(
+        xs,
+        np.minimum(y_shallow, y_steep),
+        np.maximum(y_shallow, y_steep),
+        color="#ccfbf1",
+        alpha=0.65,
+        zorder=1,
+        label="2-pt power-law band (E_inf in 0.22..0.28 nats/c)",
+    )
+    ax2.plot(xs, y_mid, "--", color="#0d9488", lw=1.4, zorder=2, label="Midpoint projection (E_inf = 0.25, alpha = 0.42)")
+
+    # Fixed-N data scaling stack at N = 2.93M (`A0 -> A1 -> A2_1M4`)
+    ax2.plot(
+        [n1, n1, n1],
+        [0.832595, 0.554228, l1],
+        ":",
+        color="#64748b",
+        lw=1.3,
+        zorder=2,
+    )
+    ax2.scatter(
+        [n1, n1],
+        [0.832595, 0.554228],
+        s=36,
+        facecolors="white",
+        edgecolors="#3b82f6",
+        linewidths=1.5,
+        zorder=4,
+        label="Same 2.93M model @ A0 (17.2M c) & A1 (110M c)",
+    )
+    ax2.text(n1 * 1.07, 0.8326, "A0 (17.2M c): 0.8326", fontsize=7.3, va="center", color="#334155")
+    ax2.text(n1 * 1.07, 0.5542, "A1 (110M c): 0.5542", fontsize=7.3, va="center", color="#334155")
+
+    # Verified 1-pass `2.20B`-char points
+    ax2.plot([n1, n2], [l1, l2], "-", color="#0f766e", lw=2.4, zorder=4)
+    ax2.scatter(
+        [n1, n2],
+        [l1, l2],
+        s=58,
+        color=["#3b82f6", "#0f766e"],
+        edgecolors="#0f172a",
+        linewidths=0.9,
+        zorder=5,
+        label="Verified 1-pass 2.20B-char float64 holdout",
+    )
+    ax2.text(n1 * 1.05, l1 + 0.020, "A2_1M4\n0.4055", fontsize=7.5, fontweight="bold", color="#1e3a8a")
+    ax2.text(n2 * 1.05, l2 + 0.018, "A2_5M\n0.3599", fontsize=7.5, fontweight="bold", color="#115e59")
+
+    # Active A2_20M early checkpoint + target band & queued A2_80M target band
+    def _pred_at(n_val: float, e_inf: float) -> float:
+        alpha = -np.log((l2 - e_inf) / (l1 - e_inf)) / np.log(n2 / n1)
+        coeff_a = (l1 - e_inf) * (n1 ** alpha)
+        return float(e_inf + coeff_a * (n_val ** (-alpha)))
+
+    p20_lo, p20_hi = _pred_at(n3, 0.22), _pred_at(n3, 0.28)
+    p80_lo, p80_hi = _pred_at(n4, 0.22), _pred_at(n4, 0.28)
+
+    ax2.scatter([n3], [last_20m_l], marker="D", s=46, color="#7c3aed", zorder=5, label=f"A2_20M live ({100.0 * last_20m_c / 2.20:.0f}% pass)")
+    ax2.annotate(
+        "",
+        xy=(n3, 0.5 * (p20_lo + p20_hi) + 0.008),
+        xytext=(n3, last_20m_l - 0.010),
+        arrowprops={"arrowstyle": "->", "color": "#7c3aed", "lw": 1.3, "ls": "--"},
+    )
+    ax2.errorbar(
+        [n3, n4],
+        [0.5 * (p20_lo + p20_hi), 0.5 * (p80_lo + p80_hi)],
+        yerr=[0.5 * abs(p20_hi - p20_lo), 0.5 * abs(p80_hi - p80_lo)],
+        fmt="o",
+        mfc="white",
+        mec="#0f766e",
+        ecolor="#0f766e",
+        elinewidth=1.4,
+        capsize=3.5,
+        zorder=4,
+    )
+    ax2.text(
+        n3,
+        min(p20_lo, p20_hi) - 0.016,
+        f"A2_20M (23.0M)\npred {p20_lo:.3f}–{p20_hi:.3f}",
+        fontsize=7.25,
+        ha="center",
+        va="top",
+        color="#115e59",
+    )
+    ax2.text(
+        n4 * 1.02,
+        max(p80_lo, p80_hi) + 0.022,
+        f"A2_80M (84.3M)\npred {p80_lo:.3f}–{p80_hi:.3f}",
+        fontsize=7.25,
+        ha="right",
+        va="bottom",
+        color="#115e59",
+    )
+
+    ax2.set_xscale("log")
+    ax2.set_xlim(2.1e6, 1.12e8)
+    ax2.set_ylim(0.24, 0.89)
+    ax2.set_xlabel("Parameters N in models/bpe.sel (log scale, V = 4,096)", fontsize=8.9)
+    ax2.set_ylabel("Full-holdout strided tail (nats / char)", fontsize=8.9)
+    ax2.set_title(
+        "2. Data scaling (-0.427) & 1-pass size scaling across N",
+        fontsize=9.7,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax2.grid(True, which="both", alpha=0.22)
+    ax2.legend(loc="upper right", fontsize=7.05, framealpha=0.95)
+
+    ax2_bpc = ax2.twinx()
+    y0, y1 = ax2.get_ylim()
+    ax2_bpc.set_ylim(y0 / float(np.log(2.0)), y1 / float(np.log(2.0)))
+    ax2_bpc.set_ylabel("bits / char (bpc)", fontsize=8.5, color="#475569")
+    ax2_bpc.tick_params(axis="y", labelsize=7.8, colors="#475569")
+
+    fig.suptitle(
+        "Preliminary Ladder A · Rung A2 on 2.23 GB TinyStories: single-pass 2.20B-char descent & scaling envelope",
+        fontsize=10.5,
+        fontweight="bold",
+        y=0.985,
+    )
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.945])
+    fig.savefig(out_png)
+    plt.close(fig)
+    return out_png
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Render results/ gallery figures")
+    ap.add_argument("--a2-out", default=str(REPO_ROOT / "results" / "ladder" / "a2_prelim.png"))
     ap.add_argument("--grpo-out", default=str(REPO_ROOT / "results" / "grpo" / "grpo.png"))
     ap.add_argument("--silicon-out", default=str(REPO_ROOT / "results" / "silicon" / "silicon.png"))
+    ap.add_argument(
+        "--live-checkpoints",
+        action="store_true",
+        help="Overlay latest local checkpoints/A2_20M_bpe history when available",
+    )
     ap.add_argument("--all", action="store_true", help="Also regenerate prototyping and provenance figures")
     args = ap.parse_args(argv)
 
+    ckpt_root = (REPO_ROOT / "checkpoints") if args.live_checkpoints else None
+    a2_png = render_ladder_a2_prelim_figure(Path(args.a2_out), live_ckpt_root=ckpt_root)
     g_png = render_grpo_figure(Path(args.grpo_out))
     s_png = render_silicon_figure(Path(args.silicon_out))
+    print(f"Wrote Ladder A2 fig  -> {a2_png}")
     print(f"Wrote GRPO figure    -> {g_png}")
     print(f"Wrote Silicon figure -> {s_png}")
 

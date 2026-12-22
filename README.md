@@ -68,13 +68,14 @@ exact greedy LZ77 verbatim provenance audit. Synthetic TinyStories prose and
 | Ladder A · `A1` (`L=128` winner) | `char.sel` $\to$ `bpe.sel` | `1.44M` $\to$ `2.93M` | `110.0M` TinyStories | `0.7170` $\to$ **`0.5542`** | `0.7996` | [`results/tokenizer/`](results/tokenizer/README.md) |
 | Ladder A · `A2_1M4` (1 full pass) | `bpe.sel` | `2,927,424` | `2,200.0M` TinyStories | **`0.4055`** | **`0.5850`** | [`results/ladder/`](results/ladder/README.md) |
 | **Ladder A · `A2_5M` (1 full pass)** | **`bpe.sel`** | **`6,856,192`** | **`2,200.0M` TinyStories** | **`0.3599`** | **`0.5193`** | [`results/ladder/`](results/ladder/README.md) |
+| *Ladder A · `A2_20M` / `A2_80M` (prelim)* | *`bpe.sel`* | *`23.0M` / `84.3M`* | *`2,200.0M` TinyStories (live)* | *`0.3947` @ `25%` pass* | *`pred 0.41–0.47`* | [`results/ladder/`](results/ladder/README.md) |
 | Human drama (`113` CC0 plays) | `r2_08` `large` | `4,201,816` | `43.0M` (`2.71x`, `CC0-1.0`) | **`1.1647`** (`0% >= 48c`) | **`1.6804`** | [`results/plays/`](results/plays/README.md) |
 | Human trees (`OpenAssistant/oasst2`) | `r2_08` `large` | `4,201,816` | `124.5M` (`8.10x`, `Apache-2.0`) | **`1.0049`** (`0% >= 48c`) | **`1.4498`** | [`results/oasst2/`](results/oasst2/README.md) |
 | Human encyclopedic + chat (`max`) | `r2_08` `max` | `70,036,224` | `87.4M` (`SimpleWiki` + `oasst2`) | **`0.9889`** (`test 1.0283`) | **`1.4267`** | [`results/oasst2/`](results/oasst2/README.md) |
 
 <table align="center">
   <tr>
-    <td align="center"><a href="results/ladder/README.md"><img src="results/ladder/ladder.png" width="420" alt="Ladder A context sweep picking L = 128 across char.sel and bpe.sel on 2.23 GB TinyStories"></a></td>
+    <td align="center"><a href="results/ladder/README.md"><img src="results/ladder/a2_prelim.png" width="420" alt="Preliminary Ladder A Rung A2 single-pass 2.20B-character descent and scaling envelope on 2.23 GB TinyStories"></a></td>
     <td align="center"><a href="results/prototyping/README.md"><img src="results/prototyping/prototyping.png" width="420" alt="55-run Selection Calculus prototyping ablation on Apple Silicon Metal"></a></td>
   </tr>
   <tr>

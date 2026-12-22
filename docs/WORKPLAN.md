@@ -34,7 +34,7 @@ Status legend:
 | `owaveform` | `main` @ `9605aad` | Passing (`CI`, `pages`) | Green |
 | `babytalk` | `main` @ `408d871` | Passing (`ladder`, `synth`) | Stage 1 head proved overflow-free in Z3; Icarus + `owaveform` bit-exact |
 | `sel2metal` | `main` @ `48328f0` | Passing (`ci` on `macos-15`) | PR #20 (`bd5483f`) merged; PR #25 (`perf-metal-arena-simdgroup`) open with arena reuse + `simdgroup_matrix` GEMM + `AdamW`/`clip` + 4D `Permute` elimination |
-| `bigbabytalk` | `main` @ `5d96ce5` | Passing (`verify` on `ubuntu-latest`) | Full `2.23 GB` TinyStories sharded (`ts_char_full`, `ts_bpe_full`); Ladder A `A0` & `A1` (`char` + `bpe`) completed & verified; `A2` in progress |
+| `bigbabytalk` | `main` @ `f622f30` | Passing (`verify` on `ubuntu-latest`) | PRs #22, #23 (`plays`), and #24 (`results/` gallery) merged; Ladder A `A0`, `A1`, `A2_1M4`, and `A2_5M` (`0.3599 nats/c`) verified; `A2_20M` & `A2_80M` running |
 
 ## Phase 0 — Immediate CI Recovery & Device-Resident Metal Handoff
 
@@ -71,9 +71,10 @@ Goal: close `sel2metal` `THESIS.md` Stage 3 performance items and `bigbabytalk` 
   - **Rung `A1` (`{128, 256, 512, 1024}` at `110M` chars, full `524 KB` holdout `float64` NumPy) — PASS (both models select `L=128`)**:
     - `models/char.sel`: `L=128` **`0.716977`** (`1.0344 bpc`, SHA `88474f1ae97cdadc...`), `L=256` `0.759999`, `L=512` `0.854863`, `L=1024` `1.004137 nats/char`.
     - `models/bpe.sel`: `L=128` **`0.554228`** (`0.7996 bpc`, SHA `0c6aac9598900254...`), `L=256` `0.635604`, `L=512` `0.748938`, `L=1024` `0.796778 nats/char`.
-  - **Rung `A2` (`2.20B` chars = 1 full pass each at `A1`'s selected `L=128` on `models/bpe.sel`) — IN PROGRESS**:
-    - `A2_1M4` (`2,927,424` params, `34,058` steps, `58.1 min`, SHA `279d4e609efe8417...`): `full=0.439019`, **`strided_tail=0.405505 nats/char`** (`0.5850 bpc`, char LCS `46` across `2.19B` train chars, `parrot=False`).
-    - Next in active sweep: `A2_5M` (`6,856,192` params) -> `A2_20M` (`23,012,864` params) -> `A2_80M` (`84,288,768` params), fitting $L(N) = E_\infty + A N^{-\alpha}$ and multi-pass `70.04M` `simplewiki` continuation.
+  - **Rung `A2` (`2.20B` chars = 1 full pass each at `A1`'s selected `L=128` on `models/bpe.sel`) — IN PROGRESS (`2/4` done, `A2_20M` @ 25%)**:
+    - `A2_1M4` (`2,927,424` params, `34,058` steps, `58.1 min`, SHA `279d4e609efe8417...`): `full=0.439019`, **`strided_tail=0.405505 nats/char`** (`0.5850 bpc`, char LCS `46` across `2.19B` train chars, `18.8%` novel 16-grams, `parrot=False`).
+    - `A2_5M` (`6,856,192` params, `34,058` steps, `130.6 min`, SHA `5a11398884b8c2cf...`): `full=0.397700`, **`strided_tail=0.359948 nats/char`** (`0.5193 bpc`, char LCS `43` across `2.19B` train chars, `26.0%` novel 16-grams, `parrot=False`).
+    - Next in active sweep: `A2_20M` (`23,012,864` params — `0.3947 nats/char` at `step 8,517/34,058`, `550.2M` chars) -> `A2_80M` (`84,288,768` params), fitting $L(N) = E_\infty + A N^{-\alpha}$ and multi-pass `70.04M` `simplewiki` continuation.
 - [ ] **1.4 Top-Level Zero-Arg DAG Memoization & ZIP64 `.npz` Archives** (`sel2metal`):
   - Memoize parameter-free shared tensor definitions per `IRGraph` in `src/lower.cpp` (`THESIS.md` Stage 3 item 2, accelerating `examples/teapot/teapot.sel` compile time).
   - Upgrade `src/npz.cpp` (`load_data_file` & `write_npz_uncompressed`) to emit/read ZIP64 extra fields automatically whenever an entry or archive exceeds `2^32 - 1` bytes, lifting `SEL2METAL_NPZ_MAX_PARAMS` past `150M` parameters.
