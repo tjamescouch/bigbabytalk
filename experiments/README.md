@@ -41,11 +41,15 @@ characters).
 To keep pass count under `docs/PLAN.md`'s 4-epoch ceiling—or strictly single-pass
 (`< 0.5x`)—use `--corpus train` with `--max-mb` or `--corpus full`:
 
-| Command | Raw corpus | Train stories | Passes in 60 min (`medium`, M3 Ultra) | Default checkpoint dir |
-| --- | ---: | ---: | ---: | --- |
-| `python3 experiments/train_and_chat.py --minutes 60` | `22.5 MB` (`valid`) | `26,900` | `~45x` | `checkpoints/chat_r2_08` |
-| `python3 experiments/train_and_chat.py --corpus train --max-mb 400 --minutes 60` | `400 MB` (`train` slice) | `~490,000` | `~2.5–3x` | `checkpoints/chat_r2_08_train` |
-| `python3 experiments/train_and_chat.py --corpus full --minutes 60` | `2.23 GB` (`train` full) | `~2,700,000` | `< 0.5x` | `checkpoints/chat_r2_08_train` |
+| Command | Raw corpus | Source & license (downloaded to `~/.cache/sel`, never in git) | Default checkpoint dir |
+| --- | ---: | --- | --- |
+| `python3 experiments/train_and_chat.py --minutes 60` | `22.5 MB` | `TinyStoriesV2-GPT4-valid` (`CDLA-Sharing-1.0`, ~45x passes/hr) | `checkpoints/chat_r2_08` |
+| `python3 experiments/train_and_chat.py --corpus train --max-mb 400 --minutes 60` | `400 MB` | `TinyStoriesV2-GPT4-train` slice (`CDLA-Sharing-1.0`, ~2.4x passes/hr) | `checkpoints/chat_r2_08_train` |
+| `python3 experiments/train_and_chat.py --corpus full --minutes 60` | `2.23 GB` | `TinyStoriesV2-GPT4-train` full (`CDLA-Sharing-1.0`, `< 0.5x` pass/hr) | `checkpoints/chat_r2_08_train` |
+| `python3 experiments/train_and_chat.py --corpus oasst2 --minutes 60` | `54.4 MB` `.gz` | **100% human-authored** `OpenAssistant/oasst2` multi-turn Q&A/reasoning (**`Apache-2.0`**, zero LLM distillation) | `checkpoints/chat_r2_08_oasst2` |
+| `python3 experiments/train_and_chat.py --corpus simplewiki --minutes 60` | `~430 MB` `.bz2`/`.gz` | **100% human-authored** Simple English Wikipedia (`CC-BY-SA-4.0`) + `oasst2` (`Apache-2.0`) + `databricks-dolly-15k` (`CC-BY-SA-3.0`) | `checkpoints/chat_r2_08_simplewiki` |
+
+*License audit note:* `allenai/soda` (distilled from OpenAI `text-davinci-002`/`003`, subject to OpenAI API Terms of Use) and `HuggingFaceTB/smoltalk` / `smol-smoltalk` (generated from `Llama-3.1-405B-Instruct` under Meta's Llama 3.1 Community License derivative-naming rules plus `OpenHermes-2.5` GPT-4 outputs) are intentionally excluded. No third-party datasets or tokenized shards are stored or redistributed in this repository; downloads go directly to the user's local `~/.cache/sel/` and gitignored `artifacts/`.
 
 Corpora larger than `64 MB` use a two-pass constant-RAM streaming tokenizer and
 rotate `8M`-token (`~25 MB`) `memmap` slices across `sel2metal` chunks so the

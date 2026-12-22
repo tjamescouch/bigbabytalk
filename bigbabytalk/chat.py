@@ -83,14 +83,28 @@ CORPUS_TIERS: dict[str, dict] = {
         "url": TINYSTORIES_URL,
         "sha256": TINYSTORIES_SHA256,
         "bytes": TINYSTORIES_EXPECTED_BYTES,
-        "label": "TinyStoriesV2-GPT4-valid (22.5 MB, ~27.6k stories)",
+        "label": "TinyStoriesV2-GPT4-valid (22.5 MB, ~27.6k stories, CDLA-Sharing-1.0)",
     },
     "train": {
         "filename": "tinystories_train.txt",
         "url": TINYSTORIES_TRAIN_URL,
         "sha256": TINYSTORIES_TRAIN_SHA256,
         "bytes": TINYSTORIES_TRAIN_EXPECTED_BYTES,
-        "label": "TinyStoriesV2-GPT4-train (2.23 GB, ~2.7M stories)",
+        "label": "TinyStoriesV2-GPT4-train (2.23 GB, ~2.7M stories, CDLA-Sharing-1.0)",
+    },
+    "oasst2": {
+        "filename": "2023-11-05_oasst2_ready.trees.jsonl.gz",
+        "url": "https://huggingface.co/datasets/OpenAssistant/oasst2",
+        "sha256": None,
+        "bytes": 54_400_000,
+        "label": "OpenAssistant OASST2 (100% human multi-turn Q&A/reasoning, Apache-2.0)",
+    },
+    "simplewiki": {
+        "filename": "simplewiki-latest-pages-articles.xml.bz2",
+        "url": "https://dumps.wikimedia.org/simplewiki/latest/",
+        "sha256": None,
+        "bytes": 362_000_000,
+        "label": "SimpleWiki + OASST2 + Dolly-15k (100% human explanatory + Q&A, CC-BY-SA + Apache-2.0)",
     },
 }
 
@@ -360,8 +374,12 @@ def normalize_corpus_tier(corpus_tier: str = "valid") -> str:
     key = (corpus_tier or "valid").strip().lower()
     if key == "full":
         return "train"
+    if key == "instruct":
+        return "simplewiki"
     if key not in CORPUS_TIERS:
-        raise ValueError(f"Unknown --corpus {corpus_tier!r}; expected 'valid', 'train', or 'full'")
+        raise ValueError(
+            f"Unknown --corpus {corpus_tier!r}; expected 'valid', 'train', 'full', 'oasst2', or 'simplewiki'"
+        )
     return key
 
 
@@ -866,18 +884,211 @@ def prepare_chat_workspace(
                 dropped_leaks=int(meta["dropped_leaks"]),
             )
 
-    src_path = ensure_tinystories_file(explicit_input, corpus_tier=tier, max_mb=max_mb)
-    max_bytes = int(round(float(max_mb) * 1_000_000)) if (max_mb is not None and float(max_mb) > 0) else None
-    eff_bytes = min(src_path.stat().st_size, max_bytes) if max_bytes is not None else src_path.stat().st_size
-
     t0 = time.time()
-    excluded = load_excluded_hashes()
     shards_dir.mkdir(parents=True, exist_ok=True)
     train_bin = shards_dir / "train.u16.bin"
     val_bin = shards_dir / "val.u16.bin"
     test_bin = shards_dir / "test.u16.bin"
     chat_train_bin = shards_dir / "chat_train.u16.bin"
     chat_val_bin = shards_dir / "chat_val.u16.bin"
+
+    if explicit_input is None and tier in ("oasst2", "simplewiki"):
+        from .instruct_corpora import (
+            INSTRUCT_LICENSE_SPECS,
+            ensure_instruct_raw_files,
+            iter_simplewiki_articles_bz2,
+            parse_dolly_jsonl,
+            parse_oasst2_trees_gz,
+        )
+
+        raw_files = ensure_instruct_raw_files(tier, max_mb=max_mb)
+        lic_spec = INSTRUCT_LICENSE_SPECS[tier]
+        print(f"[prep] parsing human-authored OASST2 English conversation trees from {raw_files['oasst2']} ...", flush=True)
+        bundles = parse_oasst2_trees_gz(raw_files["oasst2"], lang="en")
+        if len(bundles) < 12:
+            raise ValueError(f"Too few valid English OASST2 trees ({len(bundles)}) in {raw_files['oasst2']}")
+
+        rng = np.random.default_rng(seed)
+        perm = rng.permutation(len(bundles))
+        bundles = [bundles[int(i)] for i in perm]
+        n_val_t = min(val_stories_target, max(2, len(bundles) // 20))
+        n_test_t = min(test_stories_target, max(2, len(bundles) // 20))
+        n_tr_t = len(bundles) - n_val_t - n_test_t
+        tr_bundles = bundles[:n_tr_t]
+        va_bundles = bundles[n_tr_t : n_tr_t + n_val_t]
+        te_bundles = bundles[n_tr_t + n_val_t :]
+
+        chat_tr_blocks: list[str] = [b.primary_dialogue for b in tr_bundles]
+        all_oasst_tr: list[str] = []
+        for b in tr_bundles:
+            all_oasst_tr.append(b.primary_dialogue)
+            all_oasst_tr.extend(b.extra_dialogues)
+        chat_va_blocks: list[str] = [b.primary_dialogue for b in va_bundles]
+        te_blocks: list[str] = [b.primary_dialogue for b in te_bundles]
+
+        if tier == "oasst2":
+            train_text = "\n\n".join(all_oasst_tr)
+            val_text = "\n\n".join(chat_va_blocks)
+            test_text = "\n\n".join(te_blocks)
+            chat_train_text = "\n\n".join(chat_tr_blocks)
+            chat_val_text = val_text
+            bpe = BPETokenizer.train(train_text, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
+            bpe.save(bpe_path)
+            n_tr_tok = bpe.encode_to_memmap(train_text, train_bin)
+            n_va_tok = bpe.encode_to_memmap(val_text, val_bin)
+            n_te_tok = bpe.encode_to_memmap(test_text, test_bin)
+            n_ctr_tok = bpe.encode_to_memmap(chat_train_text, chat_train_bin)
+            n_cva_tok = bpe.encode_to_memmap(chat_val_text, chat_val_bin)
+            n_tr_chars = len(train_text)
+            n_va_chars = len(val_text)
+            n_te_chars = len(test_text)
+            kept_total = len(bundles)
+            src_desc = str(raw_files["oasst2"])
+        else:
+            dolly_blocks = parse_dolly_jsonl(raw_files["dolly"])
+            d_perm = rng.permutation(len(dolly_blocks))
+            dolly_blocks = [dolly_blocks[int(i)] for i in d_perm]
+            d_val = min(200, max(2, len(dolly_blocks) // 25)) if len(dolly_blocks) >= 10 else 0
+            d_test = min(200, max(2, len(dolly_blocks) // 25)) if len(dolly_blocks) >= 10 else 0
+            d_tr = dolly_blocks[: len(dolly_blocks) - d_val - d_test]
+            d_va = dolly_blocks[len(d_tr) : len(d_tr) + d_val]
+            d_te = dolly_blocks[len(d_tr) + d_val :]
+
+            sft_tr_all = chat_tr_blocks + d_tr
+            rng.shuffle(sft_tr_all)
+            chat_va_all = chat_va_blocks + d_va
+            chat_te_all = te_blocks + d_te
+
+            max_wiki_bytes = int(round(float(max_mb) * 1_000_000)) if (max_mb is not None and float(max_mb) > 0) else None
+            print(f"[prep] streaming plain-English articles from {raw_files['simplewiki']} ...", flush=True)
+            wiki_val_hold: list[str] = []
+            wiki_test_hold: list[str] = []
+            bpe_wiki_sample: list[str] = []
+            bpe_wiki_chars = 0
+            wiki_count = 0
+            for art in iter_simplewiki_articles_bz2(raw_files["simplewiki"], max_text_bytes=max_wiki_bytes):
+                wiki_count += 1
+                if len(wiki_val_hold) < 200 and (wiki_count % 7 == 1):
+                    wiki_val_hold.append(art)
+                elif len(wiki_test_hold) < 200 and (wiki_count % 7 == 2):
+                    wiki_test_hold.append(art)
+                elif bpe_wiki_chars < 6_000_000:
+                    bpe_wiki_sample.append(art)
+                    bpe_wiki_chars += len(art) + 2
+                if bpe_wiki_chars >= 6_000_000 and len(wiki_val_hold) >= 200 and len(wiki_test_hold) >= 200:
+                    break
+
+            sft_sample_txt = "\n\n".join(sft_tr_all[:2500])
+            bpe_train_txt = "\n\n".join(bpe_wiki_sample) + "\n\n" + sft_sample_txt
+            bpe = BPETokenizer.train(bpe_train_txt, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
+            bpe.save(bpe_path)
+
+            val_hold_set = set(wiki_val_hold) | set(wiki_test_hold)
+            n_tr_tok = 0
+            n_tr_chars = 0
+            art_batch: list[str] = []
+            art_seen = 0
+            sft_cursor = 0
+            with open(train_bin, "wb") as f_tr:
+                for art in iter_simplewiki_articles_bz2(raw_files["simplewiki"], max_text_bytes=max_wiki_bytes):
+                    if art in val_hold_set:
+                        continue
+                    art_seen += 1
+                    art_batch.append(art)
+                    # Interleave 1 human Q&A/dialogue every 4 articles in Phase 1 so dialog syntax warms up early
+                    if art_seen % 4 == 0 and sft_tr_all:
+                        art_batch.append(sft_tr_all[sft_cursor % len(sft_tr_all)])
+                        sft_cursor += 1
+                    if len(art_batch) >= 600:
+                        chunk_s = "\n\n".join(art_batch) + "\n\n"
+                        n_tr_chars += len(chunk_s)
+                        ids = bpe.encode(chunk_s).astype(np.uint16)
+                        f_tr.write(ids.tobytes())
+                        n_tr_tok += int(ids.shape[0])
+                        art_batch.clear()
+                # Append remaining human dialogues so Phase 1 always covers full reasoning + article mix
+                while sft_cursor < len(all_oasst_tr):
+                    art_batch.append(all_oasst_tr[sft_cursor])
+                    sft_cursor += 1
+                for d_item in d_tr:
+                    art_batch.append(d_item)
+                if art_batch:
+                    chunk_s = "\n\n".join(art_batch)
+                    n_tr_chars += len(chunk_s)
+                    ids = bpe.encode(chunk_s).astype(np.uint16)
+                    f_tr.write(ids.tobytes())
+                    n_tr_tok += int(ids.shape[0])
+                    art_batch.clear()
+
+            val_text = "\n\n".join(wiki_val_hold + chat_va_all[:100])
+            test_text = "\n\n".join(wiki_test_hold + chat_te_all[:100])
+            chat_train_text = "\n\n".join(sft_tr_all)
+            chat_val_text = "\n\n".join(chat_va_all)
+            n_va_tok = bpe.encode_to_memmap(val_text, val_bin)
+            n_te_tok = bpe.encode_to_memmap(test_text, test_bin)
+            n_ctr_tok = bpe.encode_to_memmap(chat_train_text, chat_train_bin)
+            n_cva_tok = bpe.encode_to_memmap(chat_val_text, chat_val_bin)
+            n_va_chars = len(val_text)
+            n_te_chars = len(test_text)
+            kept_total = art_seen + len(bundles) + len(dolly_blocks)
+            src_desc = f"{raw_files['simplewiki']} + {raw_files['oasst2']} + {raw_files['dolly']}"
+
+        cpt = float(n_tr_chars) / max(1.0, float(n_tr_tok))
+        meta = {
+            "corpus_tier": tier,
+            "max_mb": max_mb,
+            "vocab_size": bpe.vocab_size,
+            "license": lic_spec["license"],
+            "share_alike": lic_spec["share_alike"],
+            "human_authored": lic_spec["human_authored"],
+            "llm_distilled": lic_spec["llm_distilled"],
+            "attribution": lic_spec["attribution"],
+            "upstream_urls": lic_spec["urls"],
+            "kept_stories": kept_total,
+            "dropped_leaks": 0,
+            "train_chars": n_tr_chars,
+            "val_chars": n_va_chars,
+            "test_chars": n_te_chars,
+            "train_tokens": n_tr_tok,
+            "val_tokens": n_va_tok,
+            "test_tokens": n_te_tok,
+            "chat_train_tokens": n_ctr_tok,
+            "chat_val_tokens": n_cva_tok,
+            "chars_per_token": cpt,
+            "source_file": src_desc,
+        }
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"[prep] ready in {time.time() - t0:.1f}s ({tier}, license={lic_spec['license']}): "
+            f"{kept_total:,} items, V={bpe.vocab_size} ({cpt:.2f} chars/tok), "
+            f"{n_tr_tok:,} pretrain + {n_ctr_tok:,} human-SFT tokens",
+            flush=True,
+        )
+        return PreparedChatWorkspace(
+            work_dir=shards_dir,
+            bpe=bpe,
+            train_bin=train_bin,
+            val_bin=val_bin,
+            test_bin=test_bin,
+            chat_train_bin=chat_train_bin,
+            chat_val_bin=chat_val_bin,
+            train_tokens=n_tr_tok,
+            val_tokens=n_va_tok,
+            test_tokens=n_te_tok,
+            chat_train_tokens=n_ctr_tok,
+            chat_val_tokens=n_cva_tok,
+            train_chars=n_tr_chars,
+            val_chars=n_va_chars,
+            test_chars=n_te_chars,
+            chars_per_token=cpt,
+            kept_stories=kept_total,
+            dropped_leaks=0,
+        )
+
+    src_path = ensure_tinystories_file(explicit_input, corpus_tier=tier, max_mb=max_mb)
+    max_bytes = int(round(float(max_mb) * 1_000_000)) if (max_mb is not None and float(max_mb) > 0) else None
+    eff_bytes = min(src_path.stat().st_size, max_bytes) if max_bytes is not None else src_path.stat().st_size
+    excluded = load_excluded_hashes()
 
     # Fast streaming O(1)-RAM path for large corpora (> 64 MB, e.g. 2.23 GB TinyStories train)
     if eff_bytes > 64_000_000:
