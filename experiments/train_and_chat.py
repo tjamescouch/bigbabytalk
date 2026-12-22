@@ -126,6 +126,11 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--sel2metal", default=None, help="Explicit path to sel2metal binary")
     ap.add_argument("--no-resume", action="store_true", help="Train from scratch even if --ckpt exists")
     ap.add_argument(
+        "--use-latest",
+        action="store_true",
+        help="Evaluate and open the REPL on the final step instead of the lowest-val best checkpoint",
+    )
+    ap.add_argument(
         "--chat-only",
         action="store_true",
         help="Skip training and open the interactive streaming chat REPL directly from --ckpt",
@@ -248,10 +253,12 @@ def _build_rl_cfg_from_args(args: argparse.Namespace):
 def run_from_args(args: argparse.Namespace) -> int:
     ckpt_dir = resolve_default_ckpt(args.ckpt, args.corpus)
     rl_cfg = _build_rl_cfg_from_args(args)
+    prefer_best = not bool(getattr(args, "use_latest", False))
     if args.chat_only:
         params, bpe, meta = load_chat_bundle(
             ckpt_dir,
             bpe_override=Path(args.bpe) if args.bpe else None,
+            prefer_best=prefer_best,
         )
         ctx = int(args.context) if args.context else int(meta.get("L", 192))
         run_chat_repl(
@@ -290,6 +297,7 @@ def run_from_args(args: argparse.Namespace) -> int:
         max_ram_fraction=args.max_ram_frac,
         sample_every_chunks=args.sample_every,
         resume=not args.no_resume,
+        prefer_best=prefer_best,
         seed=args.seed,
     )
 
