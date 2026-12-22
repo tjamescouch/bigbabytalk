@@ -1,17 +1,27 @@
-# 100%-human assistant trees & `70M`-parameter scaling (`oasst2` & `simplewiki`)
+# OASST2 conversation trees & a `0.20`-pass `70M` throughput run (single runs)
 
-Real human Q&A and encyclopedic prose carry more than twice the per-character
-entropy of synthetic children's stories (`~1.0 nats/char` vs. `0.36–0.42 nats/char`).
-Kept strictly separate from TinyStories, `train_and_chat.py` activates
-`User:` / `Baby:` dialogue SFT and chat REPL framing **only** on 100%-human
-corpora: `OpenAssistant/oasst2` (`Apache-2.0`), Simple English Wikipedia
-(`CC-BY-SA-4.0`), `databricks-dolly-15k` (`CC-BY-SA-3.0`), and
-[`plays/`](../plays/README.md) (`CC0-1.0`).
+Dialogue and encyclopedic text carry higher per-character entropy than synthetic
+TinyStories (`~1.0 nats/char` vs. `0.36–0.42 nats/char`). Kept separate from
+TinyStories, `train_and_chat.py` enables `User:` / `Baby:` dialogue SFT and chat
+REPL framing on corpora **labeled human-authored according to each dataset's
+card** (`OpenAssistant/oasst2` under `Apache-2.0`, Simple English Wikipedia under
+`CC-BY-SA-4.0`, `databricks-dolly-15k` under `CC-BY-SA-3.0`, and
+[`plays/`](../plays/README.md) under `CC0-1.0`; crowdworker submissions in
+`oasst2` and employee submissions in `Dolly-15k` have not been independently
+verified for pasted model output).
+
+This folder records two **separate single-seed runs** (`bigbabytalk.chat.eval_r2_08_loss_numpy`):
+1. A 60-minute multi-epoch curve of `r2_08` `large` (`4,201,816` weights) on
+   `OpenAssistant/oasst2` alone (`15.37M` training characters, `45.24x` passes).
+2. A 2-hour `0.20`-pass throughput run of `r2_08` `max` (`70,036,224` weights) on
+   a different mixed corpus (`SimpleWiki + Dolly-15k + oasst2`). Because both the
+   corpus and the pass count differ from (1), these two runs are not a model-size
+   scaling comparison.
 
 ```math
-\ell_{\mathrm{val}}(\text{oasst2},\; 8.1\times\text{ passes}) \;=\; 1.0049\ \mathrm{nats/char},
+\ell_{\mathrm{val}}(\text{oasst2},\; 8.1\times\text{ passes}) \;=\; 1.005\ \mathrm{nats/char},
 \qquad
-\ell_{\mathrm{val}}(\text{simplewiki max},\; 70.04\mathrm{M}) \;=\; 0.9889\ \mathrm{nats/char}
+\ell_{\mathrm{val}}(\text{simplewiki mix},\; 0.20\times\text{ pass},\; 70.04\mathrm{M}) \;=\; 0.989\ \mathrm{nats/char}
 ```
 
 ```sh
@@ -20,44 +30,52 @@ python3 experiments/train_and_chat.py --corpus simplewiki --preset max --minutes
 python3 experiments/trace_provenance.py --oasst2-only
 ```
 
-<img src="oasst2.png" width="880" alt="1-hour Apple M3 Ultra training and multi-epoch overfitting curve on 100% human OpenAssistant OASST2">
+<img src="oasst2.png" width="880" alt="1-hour Apple M3 Ultra training and multi-epoch overfitting curve on OpenAssistant OASST2">
 
-## 1. Multi-epoch elbow vs. single-pass `70.04M` scaling
+## 1. Two separate single runs (`oasst2` multi-epoch curve & `70.04M` `simplewiki` `0.20`-pass run)
 
-| Human dialogue run (`r2_08` on M3 Ultra `metal-f32`) | Params $N$ | Corpus & license | Chars read (passes) | Best held-out `val` ($\mathrm{nats/c}$) | Best `chat_val` ($\mathrm{nats/c}$) | Untouched `float64` `test` | Max `>= 48c` verbatim |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| `--corpus oasst2 --preset large` (`10:45` elbow) | `4,201,816` | `OpenAssistant/oasst2` (`4,768` trees, `Apache-2.0`) | `124.5M` (`8.10x`) | **`1.0049`** (`1.450 bpc`) | **`0.9913`** | — | **0%** |
-| `--corpus oasst2 --preset large` (`60:00` overfit) | `4,201,816` | `OpenAssistant/oasst2` (`15.37M` train chars) | `695.4M` (`45.24x`) | `1.2484` (`1.801 bpc`) | `1.2290` | `1.3836` (`1.996 bpc`) | **0%** (max `38c`) |
-| **`--corpus simplewiki --preset max`** (`120:05`) | **`70,036,224`** | `SimpleWiki` (`CC-BY-SA-4.0`) + `Dolly-15k` + `oasst2` | **`87.4M` (`0.20x`)** | **`0.9889`** (`1.427 bpc`) | **`0.9966`** | **`1.0283` (`1.4835 bpc`)** | **0%** |
+| Run (`r2_08` on M3 Ultra `metal-f32`, `seed = 0`) | Params $N$ | Corpus & license | Chars read (passes) | In-loop `val` ($\mathrm{nats/c}$) | `chat_val` ($\mathrm{nats/c}$) | Exit `float64` `val` / `test` `[95% CI]` |
+| --- | ---: | --- | ---: | ---: | ---: | --- |
+| `oasst2` `large` (`10:45` min `val`, single run) | `4,201,816` | `OpenAssistant/oasst2` (`4,768` trees, `Apache-2.0`) | `124.5M` (`8.10x`) | `1.005` (`1.450 bpc`) | `0.991` | *(checkpoint overwritten by 60m run)* |
+| `oasst2` `large` (`60:00` overfit end, single run) | `4,201,816` | `OpenAssistant/oasst2` (`15.37M` train chars) | `695.4M` (`45.24x`) | `1.248` (`96` win) | `1.229` | `val 1.234 [1.214, 1.254]` / `test 1.318 [1.292, 1.344]` |
+| `simplewiki` `max` (`120:05` throughput run, single run) | `70,036,224` | `SimpleWiki` (`CC-BY-SA-4.0`) + `Dolly-15k` + `oasst2` | `87.4M` (`0.20x`) | `0.989` (`24` win) | `0.997` | `128`-win `test 1.028` (`1.484 bpc`) |
 
-On compact `15.37M`-character `oasst2` (`3.66` training characters per parameter
-at `4.20M` weights), held-out `val` reaches its minimum at **`10:45`** (`step 4,984`,
-`8.10x` passes) before climbing to `1.2484` across `45.24` passes — the same
-small-corpus multi-epoch curve seen at `2.71x` passes on
-[`plays/`](../plays/README.md). Scaling both corpus diversity (`~445M` human
-characters in `simplewiki`) and model width (`70.04M` weights: $L = 256, d_m = 768,
-N_H = 12, N_L = 9, d_{hg} = 2048, V = 4096$) eliminates multi-epoch drift and
-pushes untouched `float64` `test` down to **`1.0283 nats/char` (`1.4835 bpc`)**
-in 2 hours (`6,886` steps, `0.40` tokens/weight).
+- **`oasst2` (`4.20M` weights):** on `15.37M` training characters (`3.66`
+  characters/weight), `96`-window in-loop `val` reached its minimum (`1.005`
+  nats/char) at `10:45` (`step 4,984`, `8.10x` passes), then climbed to `1.248`
+  by `60:00` (`45.24x` passes). Scored across all strided windows in `float64` at
+  step `27,826`, `val` (`1,206` windows, `238` trees) is `1.234` `[1.214, 1.254]`
+  and `test` (`1,246` windows, `238` trees) is `1.318` `[1.292, 1.344]`; tree-level
+  heterogeneity across the `238`-tree splits plus `96`-window vs. `128`-window
+  subsampling accounted for the `1.248` vs. `1.384` summary gap.
+- **`simplewiki` `max` (`70.04M` weights: $L = 256, d_m = 768, N_H = 12, N_L = 9,
+  d_{hg} = 2048, V = 4096$):** a `0.20`-pass (`6,886`-step, `87.4M`-character,
+  `0.40` tokens/weight) 2-hour throughput run on `SimpleWiki + Dolly-15k + oasst2`
+  reaching `24`-window `val = 0.989` and `128`-window `float64` `test = 1.028
+  nats/char`. Comparing model sizes on `simplewiki` requires running the `4.20M`
+  model on the same `simplewiki` shards and running `70.04M` for at least one
+  full pass (Phase 2).
 
 ---
 
-## 2. Exact greedy LZ77 provenance on `oasst2` (`45.24x` passes)
+## 2. Greedy LZ77 provenance on five `oasst2` REPL turns (`45.24x` passes)
 
-Even at the maximally overfit 60-minute `oasst2` checkpoint (`step 27,826`,
-`weights_sha256 = f176cba30a75d7eed797d38421565aedc5099e5950058728ac2c8fcd973d2d2e`),
-**zero** generated characters fall inside `>= 48`-character verbatim spans across
-all `15,373,734` training characters:
+Because the 60-minute `oasst2` run pre-dated automatic `best.npz` saving, the
+interactive REPL ran on the overfit terminal checkpoint (`step 27,826`,
+`weights_sha256 = f176cba30a75d7eed797d38421565aedc5099e5950058728ac2c8fcd973d2d2e`).
+Decomposing those five REPL turns with `bigbabytalk.provenance.trace_text_provenance`
+against all `15,373,734` training characters finds `0%` of characters in
+`>= 48`-character verbatim spans (`max = 38c`):
 
 <img src="oasst2_provenance.png" width="880" alt="Unedited 5-turn REPL session on OpenAssistant OASST2 shaded by verbatim training-data span length">
 
 | Turn | Prompt (`You >`) | Reply chars | Greedy LZ factors | Seen `train` max LCS (`15.37M` c) | Unseen `val+test` max LCS (`0.96M` c) | Chars in `>= 48c` spans | Novel 16-grams | Novel 32-grams |
-| ---: | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | `Hi. I'm James.` | 64 | 5 | **23c** (`" are you interested in?"`) | **22c** | **0%** (`0 / 64`) | 73.5% | **100.0%** |
-| 2 | `Around 150lbs usually.` | 559 | 62 | **38c** (`"s important to consider the following "`) | **28c** | **0%** (`0 / 559`) | 78.7% | **97.5%** |
-| 3 | `Are you OK little one?` | 304 | 29 | **22c** (`" for the rest of your "`) | **16c** | **0%** (`0 / 304`) | 89.3% | **100.0%** |
-| 4 | `Say goodnight!` | 26 | 2 | **17c** (`"You are welcome, "`) | **15c** | **0%** (`0 / 26`) | 81.8% | **100.0%** |
-| 5 | `Bye.` | 165 | 12 | **34c** (`" Can you please provide me with a "`) | **28c** | **0%** (`0 / 165`) | 68.0% | **97.0%** |
+| ---: | --- | ---: | ---: | --- | --- | ---: | ---: | ---: |
+| 1 | `Hi. I'm James.` | 64 | 5 | `23c` (`" are you interested in?"`) | `22c` | `0%` (`0 / 64`) | 73.5% | `100.0%` |
+| 2 | `Around 150lbs usually.` | 559 | 62 | `38c` (`"s important to consider the following "`) | `28c` | `0%` (`0 / 559`) | 78.7% | `97.5%` |
+| 3 | `Are you OK little one?` | 304 | 29 | `22c` (`" for the rest of your "`) | `16c` | `0%` (`0 / 304`) | 89.3% | `100.0%` |
+| 4 | `Say goodnight!` | 26 | 2 | `17c` (`"You are welcome, "`) | `15c` | `0%` (`0 / 26`) | 81.8% | `100.0%` |
+| 5 | `Bye.` | 165 | 12 | `34c` (`" Can you please provide me with a "`) | `28c` | `0%` (`0 / 165`) | 68.0% | `97.0%` |
 
 **Turn 1 (`oasst2`) — `You > Hi. I'm James.`**
 
@@ -81,11 +99,11 @@ No problem! If <sub>15c·5×</sub> **∣** my friend! <sub>11c·3×</sub> **∣*
 
 ## The checks
 
-- **Conversation-tree split isolation:** `oasst2` splits entire multi-turn
-  conversation trees (`message_tree_id`) into `90% train / 5% val / 5% test`
-  so sibling responses to the same prompt never cross splits.
-- **License gate:** `allenai/soda` and `HuggingFaceTB/smoltalk` are blocked by
-  policy; every admitted corpus carries an explicit open human-authored license
-  recorded in shard metadata.
-- **Independent `float64` referee:** untouched `test` splits re-evaluated in
-  pure `float64` NumPy (`1.0283 nats/char` on `70.04M` `simplewiki`).
+- **Conversation-tree split isolation (`bigbabytalk.instruct_corpora.parse_oasst2_trees_gz`):**
+  `oasst2` splits whole conversation trees (`message_tree_id`) into `90% train /
+  5% val / 5% test` so sibling branches do not cross splits.
+- **License policy (`bigbabytalk.instruct_corpora.INSTRUCT_LICENSE_SPECS`):**
+  `allenai/soda` and `HuggingFaceTB/smoltalk` are excluded; admitted datasets
+  record upstream licenses in `workspace.meta.json`.
+- **Independent `float64` referee (`bigbabytalk.chat.eval_r2_08_loss_numpy`):**
+  re-evaluates held-out windows in `float64` NumPy.

@@ -1,12 +1,17 @@
-# Continual Predictive-Sentiment GRPO during live chat (`grpo.sel`)
+# Continual Predictive-Sentiment GRPO (`grpo.sel`): mechanism implemented; no measured effect yet
 
-[`models/grpo.sel`](../../models/grpo.sel) turns an interactive REPL conversation
-into an online reinforcement learning loop — without a separate critic network
-and without leaving Selection Calculus. At each turn $t$, `Baby` samples a group
-of $G$ candidate `[Baby: a_t^{(g)} \n User: \hat u_{t+1}^{(g)}]` trajectories,
-speaks $a_t^{(1)}$, and waits for the user's real next utterance $u_{t+1}$ to
-score both **how the user reacted** and **how accurately each rollout predicted
-what the user would say**.
+Status: **mechanism only — implemented and unit-tested across Metal, PyTorch, JAX,
+and `float64` NumPy; no controlled multi-turn benchmark against a shuffled-reward
+baseline has been run yet.**
+
+[`models/grpo.sel`](../../models/grpo.sel) expresses an online Group Relative
+Policy Optimization (GRPO) objective with Schulman reverse-KL regularization and
+SFT anchor replay in Selection Calculus. At turn $t$ (`bigbabytalk.continual_rl.ContinualGRPOTrainer`),
+the REPL samples a group of $G$ candidate `[Baby: a_t^{(g)} \n User: \hat u_{t+1}^{(g)}]`
+continuations, displays the chosen reply $a_t^{(g^*)}$, and once the user enters
+$u_{t+1}$, computes two separate masked advantage groups (`bigbabytalk/grpo.py`):
+Group A on the `\nUser:` next-turn prediction tokens and Group B on the `Baby:`
+reply action tokens.
 
 ```math
 \ell_{\mathrm{GRPO}}(n_i, o_i, r^{\mathrm{ref}}_i, A_i) \;=\; \max\!\big(-\rho_i A_i,\; -\mathrm{clip}(\rho_i,\, 1-\epsilon,\, 1+\epsilon)\,A_i\big) \;+\; \beta\big(\exp(n_i - r^{\mathrm{ref}}_i) - (n_i - r^{\mathrm{ref}}_i) - 1\big)
@@ -17,17 +22,18 @@ python3 experiments/train_and_chat.py --chat-only --ckpt checkpoints/chat_r2_08_
 python3 experiments/plot_results_gallery.py
 ```
 
-<img src="grpo.png" width="880" alt="Continual Predictive-Sentiment GRPO: contextual reaction triad vs static word polarity, and the exact models/grpo.sel clipped surrogate + Schulman KL landscape">
+<img src="grpo.png" width="880" alt="Continual Predictive-Sentiment GRPO mechanism: contextual reaction dynamics vs static word polarity, and the models/grpo.sel clipped surrogate + Schulman KL objective">
 
-## 1. One `.sel` objective: clipped GRPO + Schulman KL + SFT anchor replay
+## 1. `.sel` objective and dual-group advantage functions (`bigbabytalk/grpo.py`)
 
-Let $n_i = \mathrm{xent}(\mathrm{net}_\theta(x)_i, y_i)$ denote the live token
-negative log-likelihood, $o_i$ the rollout policy's NLL, and $r^{\mathrm{ref}}_i$
-the frozen reference checkpoint's NLL. Importance ratio
-$\rho_i = \exp(o_i - n_i)$ and Schulman's non-negative reverse-KL estimator
-$\exp(n_i - r^{\mathrm{ref}}_i) - (n_i - r^{\mathrm{ref}}_i) - 1 \ge 0$ compile
-straight to Apple Silicon Metal alongside `ALPHA_SFT`-weighted human-dialogue
-anchor replay (`m_sft`):
+### Token surrogate (`models/grpo.sel`, `bigbabytalk.grpo.grpo_token_loss_from_nll`)
+
+Let $n_i = \mathrm{xent}(\mathrm{net}_\theta(x)_i, y_i)$ (`token_nll_r2_08_numpy`),
+$o_i$ be the rollout policy's NLL, and $r^{\mathrm{ref}}_i$ be the frozen
+reference checkpoint's NLL. With clamped importance ratio
+$\rho_i = \exp(\mathrm{clip}(o_i - n_i, -10, 10))$ and Schulman's reverse-KL
+estimator (`schulman_kl_from_nll`), [`models/grpo.sel`](../../models/grpo.sel)
+minimizes:
 
 ```sel
 clip(u, lo, hi) = lo + relu(u - lo) - relu(u - hi)
@@ -44,70 +50,93 @@ fit = @ E[(x, y, onll, rnll, adv, m_rl, m_sft) ~ Dtr]
         nll[i] = xent(logits[i], y[i])
 ```
 
-Group-relative advantage normalization (`bigbabytalk/grpo.py`) centers and scales
-each $G$-rollout group $(R^{(1)}, \dots, R^{(G)})$ with zero learned value head:
+### Dual-group advantages (`compute_user_prediction_advantages` & `compute_policy_action_advantages`)
+
+Let $s \in [-1, 1]$ be the user reaction score on $u_{t+1}$ and
+$\mathrm{zscore}(v)^{(g)} = (v^{(g)} - \mu_v) / (\sigma_v + \epsilon)$ (`_group_zscore`,
+returning $0$ when $\sigma_v \le \epsilon$). The two token spans receive distinct
+advantages (`pack_span_grpo_window`):
+
+1. **Group A — `\nUser:` prediction span (`bigbabytalk.grpo.compute_user_prediction_advantages`):**
+   combines character-weighted BPE token F1 (`char_weighted_bpe_f1`) with
+   sentiment-prediction calibration ($\lambda_{\mathrm{cal}} = 0.35$,
+   $\alpha_0 = 0.25$), normalized across the $G$ predictions first and scaled
+   outside by unsigned salience:
 
 ```math
-R_t^{(g)} \;=\; s_{\mathrm{ctx}}(u_t,\, a_t^{(1)},\, u_{t+1}) \;+\; \lambda_{\mathrm{pred}}\,\mathrm{F1}\!\big(\hat u_{t+1}^{(g)},\; u_{t+1}\big),
+R_{\mathrm{pred}}^{(g)} \;=\; \mathrm{F1}_{\mathrm{char}}\!\big(\hat u_{t+1}^{(g)},\, u_{t+1}\big) \;+\; \lambda_{\mathrm{cal}}\!\Big(1 - \tfrac{1}{2}\big\lvert \hat s^{(g)} - s\big\rvert\Big),
 \qquad
-A_t^{(g)} \;=\; \frac{R_t^{(g)} - \mu_R}{\sigma_R + 10^{-6}}
+A_{\mathrm{pred}}^{(g)} \;=\; \big(\alpha_0 + (1 - \alpha_0)\lvert s\rvert\big)\,\mathrm{zscore}(R_{\mathrm{pred}})^{(g)}
 ```
+
+2. **Group B — `Baby:` reply action span (`bigbabytalk.grpo.compute_policy_action_advantages`):**
+   evaluates counterfactual conditional user log-likelihood $\ell_{\mathrm{user}}^{(g)} \le 0$
+   (`score_counterfactual_user_loglik_numpy`), blends $\mathrm{zscore}(\ell_{\mathrm{user}})$
+   with centered direct credit $d^{(g)} = \mathbb{I}[g = g^*] - \tfrac{1}{G}$
+   ($\gamma = 0.35$), re-centers to zero mean, and **multiplies deadzoned
+   sentiment $g_{\mathrm{dz}}(s)$ outside the group z-score** ($\tau_{\mathrm{dz}} = 0.15$):
+
+```math
+\tilde u^{(g)} \;=\; \gamma d^{(g)} + (1 - \gamma)\,\mathrm{zscore}(\ell_{\mathrm{user}})^{(g)} - \frac{1}{G}\sum_{k=1}^{G}\Big(\gamma d^{(k)} + (1 - \gamma)\,\mathrm{zscore}(\ell_{\mathrm{user}})^{(k)}\Big),
+\qquad
+A_{\mathrm{act}}^{(g)} \;=\;
+\begin{cases}
+0, & \lvert s\rvert \lt \tau_{\mathrm{dz}} \\
+s \cdot \tilde u^{(g)}, & \lvert s\rvert \ge \tau_{\mathrm{dz}}
+\end{cases}
+```
+
+Multiplying $s$ outside the z-score ensures neutral turns ($\lvert s\rvert \lt 0.15$)
+emit exact-zero policy-action advantages instead of amplifying small likelihood
+differences to unit variance, and flips the sign when $s \lt 0$.
 
 ---
 
-## 2. Four-signal contextual reaction scorer (`bigbabytalk/sentiment.py`)
+## 2. Contextual reaction scorer (`bigbabytalk/sentiment.py`)
 
-A naive word-polarity lexicon misreads *"Write a story about a terrible monster"*
-as `-0.62` punishment and misses polite re-asks (*"Why does ice float on liquid
-water?"* repeated verbatim after a non-answer). `UserSentimentScorer` combines
-four local, `Apache-2.0`-clean signals:
+`UserSentimentScorer` combines four local signals:
 
-1. **Contextual Triad Reaction Probe (`OASST2ContextualReactionProbe`, v2):**
-   ridge probe trained on `OpenAssistant/oasst2` human-rated reaction triads
-   $(u_t, a_t, u_{t+1}) \mapsto \text{satisfaction}(a_t)$ over a single causal
-   `r2_08` forward pass `[User: u_t \n Baby: a_t \n User: u_{t+1}]`, empirically
-   mean-centered so ordinary user questions score `0.00` instead of drifting
-   negative.
+1. **Contextual triad probe (`OASST2ContextualReactionProbe`):** ridge probe
+   fitted on `OpenAssistant/oasst2` reaction triads $(u_t, a_t, u_{t+1})$ over a
+   single `r2_08` forward pass (`extract_r2_08_triad_features_numpy`), mean-centered
+   so ordinary user questions center near `0.00`.
 2. **Target-aware conversational dynamics (`analyze_conversational_dynamics`):**
-   separates second-person critique aimed at `Baby` (*"your answer makes no
-   sense"* $\to -0.91$) from dark topic adjectives inside user requests
-   (*"write a scary story about a terrible monster"* $\to +0.11$, suppressed
-   inside the `|s| < 0.15` deadzone), rewards voluntary follow-up curiosity
-   (*"tell me more"* $\to +1.00$), and penalizes unanswered re-ask repetition
-   ($\mathrm{sim}(u_{t+1}, u_t) \to -0.85$).
-3. **Winsorized & clamped per-user EMA (`AdaptiveSentimentEMA`):** adapts to a
-   user's baseline tone within `[-0.30, +0.30]` without washing out sustained
-   praise or sustained frustration (preventing hedonic-treadmill collapse).
+   distinguishes second-person critique aimed at `Baby` (*"No, your answer makes
+   no sense at all — that is completely wrong."* $\to -0.91$) from negative topic
+   words inside user requests (*"Write a scary story about a terrible, awful
+   monster in a dark cave."* $\to +0.11$, inside the `|s| < 0.15` deadzone),
+   scores follow-up curiosity (*"...Tell me more about the slopes."* $\to +1.00$),
+   and penalizes unanswered re-ask repetition ($\mathrm{sim}(u_{t+1}, u_t) \to -0.85$).
+3. **Clamped per-user EMA (`AdaptiveSentimentEMA`):** tracks baseline tone offset
+   within `[-0.30, +0.30]`.
 4. **Explicit REPL overrides:** `/good`, `/bad`, `/predict`, and `/rl`.
 
 ---
 
-## 3. Stability gates & live M3 Ultra REPL receipt
+## 3. Trust-region guards & required Phase 2 controls
 
-Continual online RL on small (`4.20M`-weight) models collapses quickly without
-trust-region guards. [`bigbabytalk/continual_rl.py`](../../bigbabytalk/continual_rl.py)
-enforces four invariants around every GPU update:
+[`bigbabytalk/continual_rl.py`](../../bigbabytalk/continual_rl.py) wraps each GPU
+update in a 50/50 SFT anchor replay batch (`rl = 8, sft = 8`), frozen-$\pi_{\mathrm{ref}}$
+Schulman KL (`BETA = 0.04`), and a held-out validation rollback check
+(`--rl-max-val-drop`). A single smoke update during an interactive session
+confirmed the Metal execution path runs end-to-end (`step=27,830 | obj=0.3539 |
+kl=0.0013 | val=1.3469 nats/c | ACCEPTED`), **but does not measure whether the
+policy improves**.
 
-- **Neutral deadzone (`|s| < 0.15`):** ordinary factual turns contribute zero
-  spurious policy-gradient drift unless user-prediction F1 separates candidates.
-- **50/50 SFT anchor replay (`ALPHA_SFT`):** every microbatch pairs `rl = 8`
-  episodic ring-buffer windows with `sft = 8` human-dialogue shard windows.
-- **Frozen $\pi_{\mathrm{ref}}$ Schulman KL (`BETA = 0.04`):** anchors the live
-  checkpoint to the initial dialogue model throughout the session.
-- **Held-out validation rollback gate (`--rl-max-val-drop`):** evaluates
-  held-out `val` after each Metal update and automatically restores the pre-step
-  weights if validation cross-entropy degrades past the budget:
-
-```text
-[rl] turn #2 | sentiment=-0.07 (hybrid_oasst2_lexicon) | user-pred F1=0.20 | +win=6 (buf 18)
-[rl:update] ACCEPTED step=27,830 | obj=0.3539 | kl=0.0013 | val=1.3469 nats/c (rl=8, sft=8, 13588 ms)
-```
+Before claiming any RL improvement, Phase 2 requires:
+- A **shuffled-reward control** against real rewards across $\ge 200$ turns with
+  a repeatable scripted user (`>= 3` seeds), scored on held-out `chat_val` and a
+  fixed prompt set.
+- A **sycophancy / flattery check** tracking agreement and praise-phrase rates
+  across real vs. shuffled runs, because `ContinualGRPOTrainer` selects the
+  candidate reply predicted to elicit higher user satisfaction.
 
 ## The checks
 
-- **Metal / CPU / NumPy VJP parity:** `tests/test_grpo.py` verifies `models/grpo.sel`
-  forward objectives and parameter gradients against an independent `float64`
-  NumPy implementation of clipped GRPO + Schulman KL (`< 1e-6`).
-- **Contextual triad & anti-collapse tests:** `tests/test_contextual_sentiment.py`,
-  `tests/test_continual_rl.py`, and `tests/test_continual_repl.py` pin topic-word
-  immunity, re-ask penalties, clamped EMA stability, and validation-loss rollback.
+- **Metal / CPU / PyTorch / JAX / NumPy parity (`tests/test_grpo.py`):** checks
+  `models/grpo.sel` objectives and gradients against `eval_grpo_objective_numpy`
+  to `< 1e-6`.
+- **Advantage & planted-bug gates (`tests/test_grpo_advantages.py`,
+  `tests/test_contextual_sentiment.py`, `tests/test_continual_rl.py`):** test
+  deadzone zeroing, outside-z-score sign inversion, prefix-mask isolation, and
+  validation-loss rollback.
