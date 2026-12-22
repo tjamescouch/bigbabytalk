@@ -2,8 +2,8 @@
 
 Scaling [babytalk](https://github.com/tjamescouch/babytalk) from a 34,112-weight
 character transformer (`1.497 nats/char`) up to multi-layer character and byte-BPE
-transformers on [TinyStories](https://arxiv.org/abs/2305.07759)—keeping every
-model on one readable page of
+transformers on [TinyStories](https://arxiv.org/abs/2305.07759) and license-clean
+human dialogue corpora—keeping every model on one readable page of
 [Selection Calculus (`sel`)](https://github.com/tjamescouch/sel) and compiling it
 directly to Apple Silicon Metal shaders via
 [`sel2metal`](https://github.com/tjamescouch/sel2metal).
@@ -17,7 +17,9 @@ directly to Apple Silicon Metal shaders via
 See [`models/README.md`](models/README.md) for program-by-program diffs,
 [`experiments/README.md`](experiments/README.md) for the Metal sweep and chat
 harnesses, [`docs/PROTOTYPING.md`](docs/PROTOTYPING.md) for the 55-run ablation
-notes, and [`docs/PLAN.md`](docs/PLAN.md) for the pre-registered Ladder A spec.
+notes, [`docs/DATA_LOADERS.md`](docs/DATA_LOADERS.md) for the offline key-based
+loader note, and [`docs/PLAN.md`](docs/PLAN.md) for the pre-registered Ladder A
+spec.
 
 ## One page of Selection Calculus
 
@@ -121,16 +123,17 @@ What those 55 deterministic Apple M3 Ultra `metal-f32` runs do and do not show
 - **Schedule vs. architecture on `tiny` BPE (`V = 512`, `325` windows, `seeds = 0..2`):** Almost all of the drop from Round 1's `1.2811` cosine (`lr = 3e-3`) baseline comes from schedule tuning to 3-stage `>>` WSD (`1.0881 ± 0.0117`, `-0.193 nats/char`). Matched-schedule architecture edits add another `-0.017` to `-0.022 nats/char` (`1.0658 ± 0.0091` for `r2_08`, within `n = 3` seed spread and `~0.007` peak-LR sensitivity).
 - **Transfer to raw characters (`models/char.sel`, `V = 65`, `797` windows, `seeds = 0..2`):** Under matched WSD-3 (`1.3166 ± 0.0138`), `ALiBi + ReLU^2` (`1.2667 ± 0.0016`) and `ALiBi + RMSNorm + SwiGLU` (`1.2516 ± 0.0050`) lower held-out loss by `0.050` and `0.065 nats/char` while using `3,796–4,096` fewer parameters.
 
-## Receipt 3: One hour on an M3 Ultra (`45.2x` vs. `2.41x` passes), then a conversation
+## Receipt 3: One hour on TinyStories (`45.2x` vs. `2.41x` passes, `2.17M` weights)
 
 `experiments/train_and_chat.py` scales `r2_08` (`ALiBi + RMSNorm + SwiGLU`) up
 to `2,167,552` weights ($N_L = 4, d_m = 192, d_{hg} = 512, L = 192, V = 1{,}024$,
 $\approx 3.15$ chars/token) for one wall-clock hour on Apple M3 Ultra
-`metal-f32` (`48` min raw TinyStories pretraining with a `0.33x` WSD step-down
-at `38:24`, followed by `12` min synthetic Story-Chat SFT cooldown). Running the
-exact same model and 60-minute budget on `22.5 MB` (`valid`, `45.2` passes) vs.
-a `400 MB` slice of `train` (`487,320` stories, `2.41` passes) isolates the
-effect of multi-epoch repetition:
+`metal-f32`. In these two initial TinyStories runs (`48` min raw TinyStories
+pretraining with a `0.33x` WSD step-down at `38:24`, followed by a `12` min
+synthetic Story-Chat SFT cooldown—since retired on non-dialogue corpora so
+story-only checkpoints now stay in raw `Prompt >` completion mode), comparing
+`22.5 MB` (`valid`, `45.2` passes) against a `400 MB` slice of `train`
+(`487,320` stories, `2.41` passes) isolates the effect of multi-epoch repetition:
 
 | 1-hour M3 Ultra run (`2,167,552` weights) | Train stories | Train chars | Steps (`60` min) | Passes | Pre-SFT story `val` min ($\mathrm{nats/c}$) | Post-SFT `chat_val` ($\mathrm{nats/c}$) | Post-SFT untouched `test` ($\mathrm{nats/c}$ / $\mathrm{bpc}$) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -145,10 +148,10 @@ Up to minute `14`, both curves track each other; once the `22.5 MB` run passes
 at identical parameter count and wall-clock time) and **`0.3494`** on
 `chat_val` (`-0.1290 nats/char`).
 
-At `60:00`, the script opens a KV-cached terminal REPL. Below are the
-**unedited REPL sessions** from both checkpoints, with every character shaded by
-the longest verbatim training-set substring covering it and every vertical tick
-marking a greedy LZ77 splice boundary where zero training stories continue:
+Below are the **unedited REPL sessions** from both TinyStories checkpoints, with
+every character shaded by the longest verbatim training-set substring covering it
+and every vertical tick marking a greedy LZ77 splice boundary where zero training
+stories continue:
 
 ![22.5 MB valid split (45.2 passes) unedited REPL session shaded by verbatim training-data span length](figures/chat_r2_08_provenance.png)
 
@@ -165,11 +168,36 @@ story continues):
 > **`You > Hi I'm James.`** *(`400 MB` run, Turn 1 — ball $\to$ broken window arc)*  
 > **<ins>Once upon a time, there was an adorable little boy named Tim. </ins>**<sub>62c·2×</sub> **∣** **<ins>He loved to play with his toy cars and trucks in the </ins>**<sub>53c·1×</sub> **∣** <ins>park. One day, he found a big red ball </ins><sub>39c·1×</sub> **∣** <ins>in his yard. Tim thought it would be fun to </ins><sub>44c·7×</sub> … <ins>hit a tall tree </ins><sub>16c·1×</sub> **∣** <ins>and broke a window. The window </ins><sub>31c·1×</sub> **∣** <ins>fell down and it broke</ins><sub>22c·1×</sub> **∣** <ins> into many pieces. Tim was very sad. He </ins><sub>40c·6×</sub> **∣** <ins>tried to fix the broken </ins><sub>24c·46×</sub> **∣** <ins>window, but it did not </ins><sub>23c·2×</sub> **∣** work. His mom sa<sub>16c·7×</sub> **∣** <ins>w him and came over. She saw the </ins><sub>33c·2×</sub> **∣** <ins>broken window and said, "</ins><sub>25c·3×</sub> **∣** Tim, you need to fi<sub>19c·5×</sub> **∣** x your hand.<sub>12c·1×</sub> **∣** <ins> You must be more careful next time</ins><sub>35c·2×</sub> **∣** <ins>." Tim nodded and promised to be more careful</ins><sub>45c·3×</sub> **∣**  with his toys.<sub>15c·3272×</sub>
 
-What the two runs and an unseen-split control check show directly:
+What the two TinyStories runs and an unseen-split control check show directly:
 
 - **Memorization vs. low-entropy TinyStories templates:** At first glance, the `400 MB` (`2.41`-pass) replies contain `68`- and `70`-character matches against their `392M`-character training shard. Scoring those exact two replies against the **disjoint, unseen `21.5M`-character `valid` split** (never seen by the `400 MB` model) yields the **same `68`- and `63`-character matches** (`" little boy named Tim. He loved to play with his toy cars and trucks"` and `". But then, something unexpected happened! A big wind came and "`). At `0.42 nats/char` (`0.61 bpc`), the model is not replaying a memorized story from `1.8` pretraining passes over `487k` stories—GPT-4's TinyStories generator itself repeats 60-character stock clauses across independent splits, and a lower-loss model samples closer to that modal ridge while holding multi-sentence plot state (`ball -> broke a window -> tried to fix the broken window -> mom saw the broken window`).
-- **What `2.17M` weights still cannot do:** Even at `2.41` passes and `0.4235 nats/char`, open-ended conversational turns that do not match the synthetic Story-Chat SFT prompt templates (`"Hi I'm James."`, `"Are you alright little one?"`) still trigger third-person stories rather than free-form dialogue, and local splice seams still slip (`"Tim, you need to fi ∣ x your hand"` instead of `"window"`).
-- **Full single-pass option (`< 0.5x`):** Passing `--corpus full` (`TinyStoriesV2-GPT4-train.txt`, `2.23 GB`, ~2.7M stories) drops a 1-hour run under half an epoch; typing `/trace` in the REPL prints the live verbatim factor breakdown of any reply.
+- **Why synthetic chat wrapping on story corpora was retired:** Even at `2.41` passes and `0.4235 nats/char`, open-ended conversational prompts (`"Hi I'm James."`, `"Are you alright little one?"`) still trigger third-person stories rather than free-form dialogue. `train_and_chat.py` now enables `User:` / `Baby:` chat SFT and chat REPL framing **only** when trained on datasets that natively contain dialogue turns.
+
+## Receipt 4: Moving off TinyStories — 100% human multi-turn dialogue (`OpenAssistant/oasst2`, `4.20M` weights)
+
+To test native multi-turn dialogue without LLM-distilled datasets (excluding
+`allenai/soda` under OpenAI ToS and `smol-smoltalk` under Llama 3.1 naming /
+GPT-4 `OpenHermes-2.5` provenance, with zero third-party data redistributed in
+git), `python3 experiments/train_and_chat.py --corpus oasst2 --preset large --minutes 60`
+trains `r2_08` `large` (`4,201,816` weights: $N_L = 4, d_m = 256, d_{hg} = 683, L = 256, V = 2{,}048$,
+$3.05$ chars/token) on `OpenAssistant/oasst2` (`Apache-2.0`, `4,768` 100%
+human-authored English conversation trees split at tree roots, `15.37M` training
+characters):
+
+| Milestone (`r2_08` `large`, `4,201,816` weights on `oasst2`) | Wall time | Step | Chars seen | Passes (`15.37M` tr) | `train` ($\mathrm{nats/c}$) | Held-out `val` ($\mathrm{nats/c}$ / $\mathrm{bpc}$) | Primary-path `chat_val` ($\mathrm{nats/c}$) | Untouched `float64` `test` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Generalization minimum** | **`10:45`** | **`4,984`** | **`124.5M`** | **`8.10x`** | **`0.8605`** | **`1.0049` / `1.450`** | **`0.9913`** | — |
+| End of 60-min budget (`f176cba3...`) | `60:05` | `27,826` | `695.4M` | `45.24x` | `0.5748` | `1.2484` / `1.801` | `1.2290` | `1.3836` (`1.9961 bpc`) |
+
+![1-hour M3 Ultra training & overfitting curve on 100% human OpenAssistant OASST2 (4.20M weights)](figures/chat_r2_08_oasst2_curve.png)
+
+![Unedited 5-turn REPL session on OpenAssistant OASST2 shaded by verbatim training-data span length](figures/chat_r2_08_oasst2_provenance.png)
+
+What the `oasst2` curve and its unedited 5-turn REPL session show side by side:
+
+- **Clear `~8`-pass overfitting threshold at `3.66` chars/weight:** English `oasst2` is `15.37 MB`—roughly one character per weight-byte for a `4.20M`-parameter model. Held-out loss bottoms out at **`1.0049 nats/char` (`1.450 bpc`, `chat_val = 0.9913`)** after **`10m 45s` (`8.10` passes)**, then climbs steadily to `1.2484` (`untouched test = 1.3836 nats/char`) as `train` drops to `0.5748` across `45.24` passes. Keeping a `4.20M`-weight model in its generalizing regime takes either stopping near `--minutes 12` on `oasst2` alone or pairing it with `--corpus simplewiki` (`~20x` larger human Simple English Wikipedia + `Dolly-15k` + `oasst2`).
+- **Overfitting high-entropy human Q&A (`~1.0–1.4 nats/char`) looks nothing like TinyStories (`~0.42 nats/char`):** Even after `45.24` passes, **`0%` of all `1,118` generated reply characters fall in `>= 48`-character verbatim training spans** (`max verbatim = 38` chars, `"s important to consider the following "`, vs. `28` chars in unseen `val+test`), and **`97.0%–100.0%` of 32-grams are novel**. Rather than replaying memorized paragraphs under nucleus sampling (`T = 0.72, top_p = 0.90`), an overfit `4.20M`-weight model on open-domain encyclopedia/coding/Q&A text splices every `4–15` characters across Markdown formatting (`- **Use ...** - **Elect**`), URL fragments (`googleapis.com/`), and invented citations (`"The Lottery" by Richard David Guard Muslin Trazma (1916)`).
+- **Native conversational register (and human crowdworker artifacts):** Unlike TinyStories checkpoints, native dialogue training answers greetings and farewells in first/second-person dialogue (`"Hey there..."`, `"Okay, let me try to write a poem!"`, `"You are welcome, thank you"`, `"No problem!"`). At the same time, it inherits OASST2's human crowdworker quirks: volunteers roleplaying *Open Assistant* wrote `"I am Open Assistant, an open source large language model..."` by hand, and multi-turn trees occasionally leak prompter-style requests (`"Can you please provide me with a list of numbers..."` in Turn 5) into assistant turns.
 
 ## Closing the loop: down to silicon, up Ladder A
 
@@ -180,7 +208,7 @@ What the two runs and an unseen-split control check show directly:
 
 ## Run it
 
-Install and run the offline unit + differential parity suite (`char`, `bpe`, `taught`, `r2_08`, and provenance factoring):
+Install and run the offline unit + differential parity suite (`char`, `bpe`, `taught`, `r2_08`, license-clean human loaders, and provenance factoring):
 
 ```sh
 pip install -e ".[train,test]"
@@ -194,16 +222,15 @@ python3 -m bigbabytalk family-receipt --steps 850 --schedule-steps 850 --batch 2
 python3 experiments/sweep_sel2metal.py --suite quick --verify-numpy
 ```
 
-Train `r2_08` (`2.17M` weights) for an hour and open the REPL (on the fast `22.5 MB` `valid` tier, a `400 MB` slice, or the full single-pass `2.23 GB` `train` corpus):
+Train `r2_08` on raw TinyStories prose (opens `Prompt >` completion REPL) or 100%-human multi-turn dialogue/Q&A (opens `You >` / `Baby >` chat REPL):
 
 ```sh
-python3 experiments/train_and_chat.py --minutes 60
-python3 experiments/fetch_tinystories.py --max-mb 400
 python3 experiments/train_and_chat.py --corpus train --max-mb 400 --minutes 60
-python3 experiments/train_and_chat.py --corpus full --minutes 60
+python3 experiments/train_and_chat.py --corpus oasst2 --preset large --minutes 12
+python3 experiments/train_and_chat.py --corpus simplewiki --preset large --minutes 60
 ```
 
-Emit standalone `.metal` shaders (`f32` or double-float `df64`) or trace verbatim training spans on any checkpoint reply:
+Emit standalone `.metal` shaders (`f32` or double-float `df64`) or trace verbatim training spans and regenerate all receipt figures:
 
 ```sh
 python3 -m bigbabytalk compile-metal --model bpe --rung tiny --shards artifacts/local_ts297_bpe --ckpt checkpoints/tiny_local_bpe --out artifacts/metal/bpe_tiny.metal
