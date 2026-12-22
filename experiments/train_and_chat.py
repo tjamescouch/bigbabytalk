@@ -63,7 +63,7 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
         "--minutes",
         type=float,
         default=60.0,
-        help="Total training wall-clock time in minutes (default: 60.0; 80%% TinyStories pretrain + 20%% Story-Chat SFT)",
+        help="Total training wall-clock time in minutes (default: 60.0; 80%% pretrain + 20%% native chat SFT on dialogue corpora, or 100%% pretrain + cosine cooldown on raw prose)",
     )
     ap.add_argument(
         "--steps",
@@ -179,6 +179,8 @@ def run_from_args(args: argparse.Namespace) -> int:
         "test_tail_nats_per_char": summary.test_tail_nats_per_char,
         "test_tail_bpc": summary.test_tail_bpc,
         "L": spec.L,
+        "has_chat_sft": ws.has_chat_sft,
+        "shards_dir": str(ws.work_dir),
     }
     run_chat_repl(
         params,

@@ -823,11 +823,10 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
     def test_chat_kv_cache_parity_and_sft_synthesis(self) -> None:
         from bigbabytalk.chat import (
             ALiBiSwiGLUDecoder,
-            CHAT_END_TAG,
+            _has_native_chat_turns,
             forward_r2_08_numpy,
             init_r2_08_params,
             render_r2_08_sel,
-            synthesize_story_chat_blocks,
             wsd3_phase_and_lr,
         )
         from experiments.sweep_sel2metal import forward_variant_numpy, render_sel_variant
@@ -859,31 +858,20 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                 err_msg=f"KV-cache mismatch at token index {pos}",
             )
 
-        # 3. Story-Chat SFT block synthesis & WSD-3 schedule transitions
-        sample_stories = [
-            (
-                f"Once upon a time, there was a brave little frog named Pip. "
-                f"Pip hopped down to the quiet pond with his friend Lily on day {k}. "
-                f"They found a shiny red boat under the willow tree. "
-                f"At sunset, Pip and Lily sailed home happily together."
-            )
-            for k in range(40)
-        ]
-        blocks = synthesize_story_chat_blocks(sample_stories, seed=3)
-        self.assertGreaterEqual(len(blocks), 35)
-        self.assertTrue(any("User:" in b and "Baby:" in b and CHAT_END_TAG in b for b in blocks))
-        joined_blocks = "\n".join(blocks).lower()
-        for banned in ("selection calculus", "transformer", "alibi", "rmsnorm", "swiglu", "i am baby"):
-            self.assertNotIn(banned, joined_blocks)
+        # 3. Native dialogue detection & WSD-3 schedule transitions (chat vs pure prose)
+        self.assertFalse(_has_native_chat_turns("Once upon a time, there was a brave little frog."))
+        self.assertTrue(_has_native_chat_turns("User: Why does ice float?\nBaby: Ice is less dense than liquid water."))
 
-        p0, s0, lr0 = wsd3_phase_and_lr(0.01, 3e-3)
-        p1, s1, lr1 = wsd3_phase_and_lr(0.30, 3e-3)
-        p2, s2, lr2 = wsd3_phase_and_lr(0.72, 3e-3)
-        p3, s3, lr3 = wsd3_phase_and_lr(0.95, 3e-3)
+        p0, s0, lr0 = wsd3_phase_and_lr(0.01, 3e-3, has_chat_sft=True)
+        p1, s1, lr1 = wsd3_phase_and_lr(0.30, 3e-3, has_chat_sft=True)
+        p2, s2, lr2 = wsd3_phase_and_lr(0.72, 3e-3, has_chat_sft=True)
+        p3, s3, lr3 = wsd3_phase_and_lr(0.95, 3e-3, has_chat_sft=True)
+        p3_raw, s3_raw, lr3_raw = wsd3_phase_and_lr(0.95, 3e-3, has_chat_sft=False)
         self.assertEqual((p0, s0), ("pretrain", "P1-warmup"))
         self.assertEqual((p1, s1, lr1), ("pretrain", "P1-peak", 3e-3))
         self.assertEqual((p2, s2), ("pretrain", "P1-cool"))
         self.assertEqual((p3, s3), ("chat_sft", "P2-chat-sft"))
+        self.assertEqual((p3_raw, s3_raw, lr3_raw), ("pretrain", "P1-cosine", lr3))
         self.assertLess(lr0, lr1)
         self.assertLess(lr2, lr1)
         self.assertLess(lr3, lr2)
@@ -924,6 +912,8 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                 seed=5,
             )
             self.assertEqual(summary.step, 6)
+            self.assertFalse(ws.has_chat_sft)
+            self.assertIsNone(ws.chat_train_bin)
             self.assertTrue((td_p / "ckpt" / "bpe.json").exists())
             self.assertTrue((td_p / "ckpt" / "bpe_alibi_rmsnorm_swiglu.sel").exists())
             self.assertTrue((td_p / "ckpt" / "summary.json").exists())
@@ -931,12 +921,14 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
 
             loaded_p, loaded_bpe, meta = load_chat_bundle(td_p / "ckpt")
             self.assertEqual(meta["step"], 6)
+            self.assertFalse(meta["has_chat_sft"])
             self.assertEqual(loaded_bpe.vocab_size, ws.bpe.vocab_size)
             for k in params:
                 np.testing.assert_allclose(params[k], loaded_p[k], atol=1e-6, rtol=1e-6)
 
+            # Plain story checkpoint opens in raw completion mode (`Prompt >`), with `/chat` optional
             fake_in = io.StringIO(
-                "/temp 0.65\nHi! Tell me a story.\n/raw Once upon a time, \n/reset\n/quit\n"
+                "/temp 0.65\nOnce upon a time,\n/chat\nHi!\n/raw\n/reset\n/quit\n"
             )
             fake_out = io.StringIO()
             run_chat_repl(
@@ -949,9 +941,13 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                 out_stream=fake_out,
             )
             transcript = fake_out.getvalue()
-            self.assertIn("Baby Chat (r2_08: ALiBi + RMSNorm + SwiGLU", transcript)
+            self.assertIn("Baby REPL (r2_08: ALiBi + RMSNorm + SwiGLU", transcript)
+            self.assertIn("mode: raw completion", transcript)
+            self.assertIn("Prompt > ", transcript)
             self.assertIn("[temperature = 0.65]", transcript)
+            self.assertIn("[mode = chat (User:/Baby:)]", transcript)
             self.assertIn("Baby > ", transcript)
+            self.assertIn("[mode = raw completion]", transcript)
             self.assertIn("[chat history cleared]", transcript)
             self.assertIn("Bye!", transcript)
 
