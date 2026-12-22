@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Audit verbatim training-corpus provenance on `r2_08` chat transcripts and
 render the 1-hour receipt figures:
-  - `figures/chat_r2_08_curve.png`            (22.5 MB 45.2x vs. 400 MB 2.41x 1-hour curves)
-  - `figures/chat_r2_08_provenance.png`       (valid 45.2x REPL verbatim span & splice map)
-  - `figures/chat_r2_08_400mb_provenance.png` (train 400 MB 2.41x REPL verbatim span & splice map)
+  - `figures/chat_r2_08_curve.png`             (TinyStories: 22.5 MB 45.2x vs. 400 MB 2.41x curves)
+  - `figures/chat_r2_08_provenance.png`        (TinyStories valid 45.2x REPL verbatim span & splice map)
+  - `figures/chat_r2_08_400mb_provenance.png`  (TinyStories train 400 MB 2.41x REPL verbatim span & splice map)
+  - `figures/chat_r2_08_oasst2_curve.png`      (Separate: 100% human OpenAssistant OASST2 4.20M-param 1-hr curve)
+  - `figures/chat_r2_08_oasst2_provenance.png` (Separate: 100% human OpenAssistant OASST2 REPL provenance map)
 
 Usage:
   python3 experiments/trace_provenance.py
+  python3 experiments/trace_provenance.py --oasst2-only
   python3 experiments/trace_provenance.py --markdown
   python3 experiments/trace_provenance.py --text "Once upon a time, ..."
 """
@@ -106,6 +109,42 @@ UNEDITED_REPL_TURNS_400MB: tuple[tuple[str, str], ...] = (
     ),
 )
 
+# Unedited 5-turn interactive REPL session on 100% human OpenAssistant OASST2 (Apache-2.0)
+# (preset=large, 4,201,816 params, L=256, V=2048, 45.24 passes, step 27,826)
+# (weights sha256: f176cba30a75d7eed797d38421565aedc5099e5950058728ac2c8fcd973d2d2e)
+UNEDITED_REPL_TURNS_OASST2: tuple[tuple[str, str], ...] = (
+    (
+        "Hi. I'm James.",
+        "Hey there, what is a weight of people who are you interested in?",
+    ),
+    (
+        "Around 150lbs usually.",
+        "Okay! Thank you for the comments that you did Note: YouTube.com "
+        "https://www.urls.googleapis.com/beginners-the-Fi-MBSD - Drazmabloy.goating or a 250d girl is a "
+        "highly individualized training method, and it's important to consider the following biases: - "
+        "**Use a variety of unique and genetic makeup (pecific modifications)** - **Elect** (Attack on Bern "
+        'English): The most common Industries are familiar with the Honkapsos in February 17th John Wayne. '
+        '"The Lottery" by Richard David Guard Muslin Trazma (1916): This classic tendencies includes the '
+        "Carnatic anim",
+    ),
+    (
+        "Are you OK little one?",
+        'Okay, let me try to write a poem! "Thorras", I needed to stop at the ground and gave me some time. '
+        "The last thing sounds is delighted to her. It wasn't easy, but it wasn't easily underwater. You "
+        'won\'t be out here, you remember that we can hide for the rest of your way." But no longer got '
+        "there, so much.",
+    ),
+    (
+        "Say goodnight!",
+        "You are welcome, thank you",
+    ),
+    (
+        "Bye.",
+        "No problem! If my friend! Can you please provide me with a list of numbers and for some example "
+        "sentences? Thank you! I hope these more eligible to understand below.",
+    ),
+)
+
 FALLBACK_CURVE_HISTORY: list[dict] = [
     {"elapsed_s": 8.0, "step": 16, "phase": "pretrain", "lr": 4.63e-4, "train_nats_per_char": 1.7774, "val_tail_nats_per_char": 1.7971, "chat_val_tail_nats_per_char": 1.9065},
     {"elapsed_s": 16.0, "step": 84, "phase": "pretrain", "lr": 9.31e-4, "train_nats_per_char": 1.1722, "val_tail_nats_per_char": 1.1617, "chat_val_tail_nats_per_char": 1.9065},
@@ -163,6 +202,35 @@ FALLBACK_CURVE_400MB_HISTORY: list[dict] = [
     {"elapsed_s": 3297.0, "step": 43695, "phase": "chat_sft", "lr": 3.41e-4, "train_nats_per_char": 0.4669, "val_tail_nats_per_char": 0.4823, "chat_val_tail_nats_per_char": 0.3541},
     {"elapsed_s": 3511.0, "step": 47414, "phase": "chat_sft", "lr": 1.48e-4, "train_nats_per_char": 0.4585, "val_tail_nats_per_char": 0.4804, "chat_val_tail_nats_per_char": 0.3504},
     {"elapsed_s": 3600.0, "step": 48899, "phase": "chat_sft", "lr": 1.20e-4, "train_nats_per_char": 0.4605, "val_tail_nats_per_char": 0.4820, "chat_val_tail_nats_per_char": 0.3494},
+]
+
+FALLBACK_CURVE_OASST2_HISTORY: list[dict] = [
+    {"elapsed_s": 9.3, "step": 16, "phase": "pretrain", "lr": 3.861e-04, "chars_seen": 399829, "train_nats_per_char": 2.1294, "val_tail_nats_per_char": 2.1697, "chat_val_tail_nats_per_char": 2.0536},
+    {"elapsed_s": 26.1, "step": 71, "phase": "pretrain", "lr": 8.795e-04, "chars_seen": 1774239, "train_nats_per_char": 1.8209, "val_tail_nats_per_char": 1.8127, "chat_val_tail_nats_per_char": 2.0536},
+    {"elapsed_s": 39.4, "step": 185, "phase": "pretrain", "lr": 9.970e-04, "chars_seen": 4623018, "train_nats_per_char": 1.4132, "val_tail_nats_per_char": 1.4406, "chat_val_tail_nats_per_char": 1.3753},
+    {"elapsed_s": 114.7, "step": 816, "phase": "pretrain", "lr": 1.931e-03, "chars_seen": 20391257, "train_nats_per_char": 1.1649, "val_tail_nats_per_char": 1.1769, "chat_val_tail_nats_per_char": 1.1341},
+    {"elapsed_s": 180.3, "step": 1372, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 34285300, "train_nats_per_char": 1.0431, "val_tail_nats_per_char": 1.1068, "chat_val_tail_nats_per_char": 1.1341},
+    {"elapsed_s": 286.8, "step": 2275, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 56850625, "train_nats_per_char": 0.8871, "val_tail_nats_per_char": 1.0420, "chat_val_tail_nats_per_char": 1.0544},
+    {"elapsed_s": 434.3, "step": 3401, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 84988561, "train_nats_per_char": 0.8114, "val_tail_nats_per_char": 1.0242, "chat_val_tail_nats_per_char": 1.0105},
+    {"elapsed_s": 540.5, "step": 4192, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 104755086, "train_nats_per_char": 0.7971, "val_tail_nats_per_char": 1.0120, "chat_val_tail_nats_per_char": 1.0020},
+    {"elapsed_s": 644.9, "step": 4984, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 124546600, "train_nats_per_char": 0.8605, "val_tail_nats_per_char": 1.0049, "chat_val_tail_nats_per_char": 0.9913},
+    {"elapsed_s": 749.2, "step": 5785, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 144563018, "train_nats_per_char": 0.7227, "val_tail_nats_per_char": 1.0064, "chat_val_tail_nats_per_char": 0.9972},
+    {"elapsed_s": 853.4, "step": 6604, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 165029243, "train_nats_per_char": 0.7761, "val_tail_nats_per_char": 1.0095, "chat_val_tail_nats_per_char": 0.9929},
+    {"elapsed_s": 1063.6, "step": 8262, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 206461479, "train_nats_per_char": 0.7722, "val_tail_nats_per_char": 1.0069, "chat_val_tail_nats_per_char": 1.0016},
+    {"elapsed_s": 1272.8, "step": 9952, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 248693372, "train_nats_per_char": 0.6981, "val_tail_nats_per_char": 1.0075, "chat_val_tail_nats_per_char": 1.0010},
+    {"elapsed_s": 1525.7, "step": 11962, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 298921836, "train_nats_per_char": 0.6838, "val_tail_nats_per_char": 1.0311, "chat_val_tail_nats_per_char": 1.0107},
+    {"elapsed_s": 1802.4, "step": 14233, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 355672504, "train_nats_per_char": 0.6972, "val_tail_nats_per_char": 1.0384, "chat_val_tail_nats_per_char": 1.0278},
+    {"elapsed_s": 2055.5, "step": 16189, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 404551547, "train_nats_per_char": 0.6578, "val_tail_nats_per_char": 1.0384, "chat_val_tail_nats_per_char": 1.0233},
+    {"elapsed_s": 2298.4, "step": 18136, "phase": "pretrain", "lr": 2.500e-03, "chars_seen": 453205687, "train_nats_per_char": 0.7091, "val_tail_nats_per_char": 1.0495, "chat_val_tail_nats_per_char": 1.0733},
+    {"elapsed_s": 2330.8, "step": 18414, "phase": "pretrain", "lr": 8.250e-04, "chars_seen": 460152708, "train_nats_per_char": 0.6473, "val_tail_nats_per_char": 1.0596, "chat_val_tail_nats_per_char": 1.0615},
+    {"elapsed_s": 2477.2, "step": 19521, "phase": "pretrain", "lr": 8.250e-04, "chars_seen": 487815848, "train_nats_per_char": 0.6724, "val_tail_nats_per_char": 1.0898, "chat_val_tail_nats_per_char": 1.0742},
+    {"elapsed_s": 2613.6, "step": 20646, "phase": "pretrain", "lr": 8.250e-04, "chars_seen": 515928794, "train_nats_per_char": 0.6522, "val_tail_nats_per_char": 1.1165, "chat_val_tail_nats_per_char": 1.1002},
+    {"elapsed_s": 2752.0, "step": 21767, "phase": "pretrain", "lr": 8.250e-04, "chars_seen": 543941783, "train_nats_per_char": 0.6056, "val_tail_nats_per_char": 1.1217, "chat_val_tail_nats_per_char": 1.1160},
+    {"elapsed_s": 2793.2, "step": 22046, "phase": "pretrain", "lr": 8.250e-04, "chars_seen": 550913794, "train_nats_per_char": 0.6187, "val_tail_nats_per_char": 1.1415, "chat_val_tail_nats_per_char": 1.1160},
+    {"elapsed_s": 2898.8, "step": 22890, "phase": "chat_sft", "lr": 5.500e-04, "chars_seen": 572004751, "train_nats_per_char": 0.5873, "val_tail_nats_per_char": 1.1429, "chat_val_tail_nats_per_char": 1.1345},
+    {"elapsed_s": 3063.0, "step": 24010, "phase": "chat_sft", "lr": 4.926e-04, "chars_seen": 599992751, "train_nats_per_char": 0.6107, "val_tail_nats_per_char": 1.1851, "chat_val_tail_nats_per_char": 1.1715},
+    {"elapsed_s": 3225.1, "step": 25155, "phase": "chat_sft", "lr": 3.546e-04, "chars_seen": 628605484, "train_nats_per_char": 0.6071, "val_tail_nats_per_char": 1.2092, "chat_val_tail_nats_per_char": 1.1914},
+    {"elapsed_s": 3595.3, "step": 27826, "phase": "chat_sft", "lr": 1.009e-04, "chars_seen": 695351866, "train_nats_per_char": 0.5748, "val_tail_nats_per_char": 1.2484, "chat_val_tail_nats_per_char": 1.2290},
 ]
 
 
@@ -308,6 +376,121 @@ def render_annotated_curve(ckpt_dir: Path, ckpt_400mb_dir: Path, out_png: Path) 
     return out_png
 
 
+def render_oasst2_curve(ckpt_oasst2_dir: Path, out_png: Path) -> Path:
+    """Render a standalone 2-panel 1-hour training & overfitting figure for the
+    100% human OpenAssistant OASST2 `large` (`4,201,816` weights) M3 Ultra run.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    hist = _load_ckpt_history(ckpt_oasst2_dir, FALLBACK_CURVE_OASST2_HISTORY)
+    mins = [float(h["elapsed_s"]) / 60.0 for h in hist]
+    tr = [float(h["train_nats_per_char"]) for h in hist]
+    va = [float(h["val_tail_nats_per_char"]) for h in hist]
+    cva = [
+        (float(h["elapsed_s"]) / 60.0, float(h["chat_val_tail_nats_per_char"]))
+        for h in hist
+        if h.get("chat_val_tail_nats_per_char") is not None
+    ]
+    lrs = [float(h["lr"]) * 1e3 for h in hist]
+
+    best_rec = min(hist, key=lambda h: float(h["val_tail_nats_per_char"]))
+    best_min = float(best_rec["elapsed_s"]) / 60.0
+    best_val = float(best_rec["val_tail_nats_per_char"])
+
+    fig, (ax1, ax2) = plt.subplots(
+        2,
+        1,
+        figsize=(10.2, 6.25),
+        dpi=180,
+        gridspec_kw={"height_ratios": [2.8, 1.0]},
+        sharex=True,
+    )
+    fig.patch.set_facecolor("white")
+
+    ax1.axvspan(38.3, 48.0, color="#f1f5f9", alpha=0.88, label="P1 cooldown (0.33x LR)")
+    ax1.axvspan(48.0, 60.5, color="#ede9fe", alpha=0.55, label="P2 human Chat-SFT cooldown")
+    ax2.axvspan(38.3, 48.0, color="#f1f5f9", alpha=0.88)
+    ax2.axvspan(48.0, 60.5, color="#ede9fe", alpha=0.55)
+
+    ax1.axvline(best_min, color="#1d4ed8", lw=1.15, ls=":", alpha=0.75)
+    ax2.axvline(best_min, color="#1d4ed8", lw=1.15, ls=":", alpha=0.75)
+
+    ax1.plot(mins, tr, color="#64748b", lw=1.45, alpha=0.82, label="Train batch loss (0.5748 @ 60m)")
+    ax1.plot(mins, va, color="#1e3a8a", lw=2.3, label="Held-out val (min 1.0049 @ 10:45 -> 1.2484 @ 60m)")
+    if cva:
+        ax1.plot(
+            [p[0] for p in cva],
+            [p[1] for p in cva],
+            color="#7c3aed",
+            lw=1.95,
+            ls="--",
+            label="Primary-path chat_val (min 0.9913 @ 10:45 -> 1.2290 @ 60m)",
+        )
+    ax1.scatter([best_min], [best_val], color="#1d4ed8", s=36, zorder=6)
+
+    ax1.set_ylim(0.50, 1.88)
+    ax1.set_xlim(0.0, 60.5)
+    ax1.set_ylabel("Cross-entropy (nats / char)", fontsize=9.8)
+    ax1.set_title(
+        "1-hour M3 Ultra metal-f32 on 100% human OpenAssistant OASST2: r2_08 large (4,201,816 weights, L=256, V=2048)",
+        fontsize=10.1,
+        fontweight="bold",
+        loc="left",
+        pad=15,
+    )
+    ax1.text(
+        0.0,
+        1.016,
+        "4,768 English trees (Apache-2.0, 15.37M train chars)  |  27,826 steps (695.4M chars = 45.24x passes)  |  "
+        "Untouched float64 test @ 60:00: 1.3836 nats/c (1.996 bpc)",
+        transform=ax1.transAxes,
+        fontsize=7.65,
+        color="#475569",
+    )
+
+    ax1.annotate(
+        "Generalization min @ 10:45 (step 4,984, 8.1x passes):\n"
+        "val = 1.0049 nats/c (1.450 bpc) | chat_val = 0.9913",
+        xy=(best_min, best_val),
+        xytext=(5.2, 1.16),
+        fontsize=8.0,
+        color="#1e3a8a",
+        fontweight="bold",
+        bbox={"boxstyle": "round,pad=0.30", "fc": "#eff6ff", "ec": "#93c5fd", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#1d4ed8", "lw": 1.05},
+    )
+    ax1.annotate(
+        "Multi-epoch overfitting (8.1x -> 45.2x passes, 3.66 chars/weight):\n"
+        "train drops 0.86 -> 0.57 while val climbs 1.00 -> 1.25\n"
+        "(untouched test @ 60:00 = 1.3836 nats/c, 1.996 bpc)",
+        xy=(59.6, va[-1]),
+        xytext=(21.5, 1.40),
+        fontsize=7.95,
+        color="#991b1b",
+        bbox={"boxstyle": "round,pad=0.32", "fc": "#fef2f2", "ec": "#fca5a5", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#dc2626", "lw": 1.05},
+    )
+
+    ax1.grid(True, alpha=0.24)
+    ax1.legend(loc="upper right", fontsize=7.8, framealpha=0.96)
+
+    ax2.plot(mins, lrs, color="#1d4ed8", lw=1.9)
+    for px, plbl, align in ((10.75, "8.1x", "center"), (25.4, "19.5x", "center"), (38.85, "29.9x", "center"), (48.3, "37.2x", "center"), (59.8, "45.2x", "right")):
+        ax2.text(px, 2.58, plbl, fontsize=7.3, color="#475569", ha=align)
+    ax2.set_ylabel("LR (x 1e-3)", fontsize=9.3)
+    ax2.set_xlabel("Wall-clock training time on Apple M3 Ultra (minutes; labels show passes over 15.37M chars)", fontsize=9.4)
+    ax2.set_ylim(0.0, 2.95)
+    ax2.grid(True, alpha=0.24)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_png)
+    plt.close(fig)
+    return out_png
+
+
 def _wrap_turn_lines(text: str, width: int = 92) -> list[tuple[int, int]]:
     """Word-wrap `text` into `(start_idx, end_idx)` character slices of length <= `width`."""
     n = len(text)
@@ -339,6 +522,7 @@ def render_provenance_figure(
         "(21,485,036 chars, 45.2 passes);\nvertical ticks mark greedy LZ77 splice boundaries where zero training stories continue."
     ),
     red_legend: str = ">= 48 chars (verbatim run; Turn 1 = 81c)",
+    amber_legend: str = "32-47 chars (single-story clause)",
 ) -> Path:
     """Render an unedited multi-turn transcript where every character is shaded by
     the exact length of the longest verbatim training-set substring covering it,
@@ -402,7 +586,7 @@ def render_provenance_figure(
     legend_items = [
         ("#f1f5f9", "#cbd5e1", "< 20 chars (short glue / novel seam)"),
         ("#dbeafe", "#93c5fd", "20-31 chars (common phrase)"),
-        ("#fde68a", "#f59e0b", "32-47 chars (single-story clause)"),
+        ("#fde68a", "#f59e0b", amber_legend),
         ("#fecaca", "#ef4444", red_legend),
     ]
     lx = x0
@@ -547,6 +731,7 @@ def render_provenance_figure(
 
 FALLBACK_PROVENANCE_JSON = REPO_ROOT / "experiments" / "chat_r2_08_provenance.json"
 FALLBACK_PROVENANCE_400MB_JSON = REPO_ROOT / "experiments" / "chat_r2_08_400mb_provenance.json"
+FALLBACK_PROVENANCE_OASST2_JSON = REPO_ROOT / "experiments" / "chat_r2_08_oasst2_provenance.json"
 
 
 def _deserialize_reports(json_path: Path) -> list[tuple[str, str, ProvenanceReport]]:
@@ -642,6 +827,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Prepared 400 MB train-split shard directory",
     )
     ap.add_argument(
+        "--shards-oasst2",
+        default=str(REPO_ROOT / "artifacts" / "chat_r2_08" / "shards_oasst2_v2048"),
+        help="Prepared OpenAssistant OASST2 shard directory",
+    )
+    ap.add_argument(
         "--ckpt",
         default=str(REPO_ROOT / "checkpoints" / "chat_r2_08"),
         help="Valid-split checkpoint directory",
@@ -651,13 +841,19 @@ def main(argv: list[str] | None = None) -> int:
         default=str(REPO_ROOT / "checkpoints" / "chat_r2_08_train"),
         help="400 MB train-split checkpoint directory",
     )
+    ap.add_argument(
+        "--ckpt-oasst2",
+        default=str(REPO_ROOT / "checkpoints" / "chat_r2_08_oasst2"),
+        help="OpenAssistant OASST2 checkpoint directory",
+    )
+    ap.add_argument("--oasst2-only", action="store_true", help="Render only the separate OASST2 figures")
     ap.add_argument("--recompute", action="store_true", help="Re-scan raw shards even when cached JSON exists")
     ap.add_argument("--text", default=None, help="Optional custom generated string to trace against --shards")
     ap.add_argument("--markdown", action="store_true", help="Print GitHub-safe inline Markdown splice markup")
     ap.add_argument(
         "--curve-out",
         default=str(REPO_ROOT / "figures" / "chat_r2_08_curve.png"),
-        help="Output PNG for 1-hour training curve comparison",
+        help="Output PNG for 1-hour TinyStories training curve comparison",
     )
     ap.add_argument(
         "--prov-out",
@@ -668,6 +864,16 @@ def main(argv: list[str] | None = None) -> int:
         "--prov-400mb-out",
         default=str(REPO_ROOT / "figures" / "chat_r2_08_400mb_provenance.png"),
         help="Output PNG for 400 MB train-split verbatim provenance ribbon",
+    )
+    ap.add_argument(
+        "--oasst2-curve-out",
+        default=str(REPO_ROOT / "figures" / "chat_r2_08_oasst2_curve.png"),
+        help="Separate output PNG for 1-hour OASST2 human-dialogue curve",
+    )
+    ap.add_argument(
+        "--prov-oasst2-out",
+        default=str(REPO_ROOT / "figures" / "chat_r2_08_oasst2_provenance.png"),
+        help="Separate output PNG for OASST2 human-dialogue verbatim provenance ribbon",
     )
     args = ap.parse_args(argv)
 
@@ -683,46 +889,74 @@ def main(argv: list[str] | None = None) -> int:
             print(format_provenance_terminal(rep))
         return 0
 
-    session_valid = compute_or_load_session_reports(
-        shards_dir,
-        UNEDITED_REPL_TURNS,
-        FALLBACK_PROVENANCE_JSON,
-        prefer_cached=not args.recompute,
-    )
-    session_400 = compute_or_load_session_reports(
-        Path(args.shards_400mb),
-        UNEDITED_REPL_TURNS_400MB,
-        FALLBACK_PROVENANCE_400MB_JSON,
-        prefer_cached=not args.recompute,
-    )
+    if not args.oasst2_only:
+        session_valid = compute_or_load_session_reports(
+            shards_dir,
+            UNEDITED_REPL_TURNS,
+            FALLBACK_PROVENANCE_JSON,
+            prefer_cached=not args.recompute,
+        )
+        session_400 = compute_or_load_session_reports(
+            Path(args.shards_400mb),
+            UNEDITED_REPL_TURNS_400MB,
+            FALLBACK_PROVENANCE_400MB_JSON,
+            prefer_cached=not args.recompute,
+        )
 
-    print("=== 22.5 MB valid split (45.2 passes) ===")
-    for idx, (u_msg, _, rep) in enumerate(session_valid, 1):
+        print("=== 22.5 MB valid split (45.2 passes) ===")
+        for idx, (u_msg, _, rep) in enumerate(session_valid, 1):
+            print(f"--- Turn {idx}: You > {u_msg} ---")
+            print(format_provenance_markdown(rep) if args.markdown else format_provenance_terminal(rep))
+            print()
+
+        print("=== 400 MB train slice (2.41 passes) ===")
+        for idx, (u_msg, _, rep) in enumerate(session_400, 1):
+            print(f"--- Turn {idx}: You > {u_msg} ---")
+            print(format_provenance_markdown(rep) if args.markdown else format_provenance_terminal(rep))
+            print()
+
+        c_png = render_annotated_curve(Path(args.ckpt), Path(args.ckpt_400mb), Path(args.curve_out))
+        p_png = render_provenance_figure(session_valid, Path(args.prov_out))
+        p4_png = render_provenance_figure(
+            session_400,
+            Path(args.prov_400mb_out),
+            title="400 MB train slice (2.41 passes, 487,320 stories) — verbatim training-data spans & splice seams",
+            subtitle=(
+                "Shaded against all 392,032,038 training chars (2.41 passes). Control check against the UNSEEN 21.5M valid split finds the\n"
+                "same 68c & 63c stock TinyStories sentences ('...little boy named Tim...', '...But then, something unexpected happened!...')."
+            ),
+            red_legend=">= 48 chars (modal TinyStories template; also in unseen valid)",
+        )
+        print(f"Wrote curve figure          -> {c_png}")
+        print(f"Wrote valid provenance fig  -> {p_png}")
+        print(f"Wrote 400MB provenance fig  -> {p4_png}")
+
+    session_oasst2 = compute_or_load_session_reports(
+        Path(args.shards_oasst2),
+        UNEDITED_REPL_TURNS_OASST2,
+        FALLBACK_PROVENANCE_OASST2_JSON,
+        prefer_cached=not args.recompute,
+    )
+    print("=== OpenAssistant OASST2 (100% human, 4.20M params, 45.24 passes) ===")
+    for idx, (u_msg, _, rep) in enumerate(session_oasst2, 1):
         print(f"--- Turn {idx}: You > {u_msg} ---")
         print(format_provenance_markdown(rep) if args.markdown else format_provenance_terminal(rep))
         print()
 
-    print("=== 400 MB train slice (2.41 passes) ===")
-    for idx, (u_msg, _, rep) in enumerate(session_400, 1):
-        print(f"--- Turn {idx}: You > {u_msg} ---")
-        print(format_provenance_markdown(rep) if args.markdown else format_provenance_terminal(rep))
-        print()
-
-    c_png = render_annotated_curve(Path(args.ckpt), Path(args.ckpt_400mb), Path(args.curve_out))
-    p_png = render_provenance_figure(session_valid, Path(args.prov_out))
-    p4_png = render_provenance_figure(
-        session_400,
-        Path(args.prov_400mb_out),
-        title="400 MB train slice (2.41 passes, 487,320 stories) — verbatim training-data spans & splice seams",
+    co_png = render_oasst2_curve(Path(args.ckpt_oasst2), Path(args.oasst2_curve_out))
+    po_png = render_provenance_figure(
+        session_oasst2,
+        Path(args.prov_oasst2_out),
+        title="OpenAssistant OASST2 (100% human dialogue, 4.20M weights, 45.2x passes) — verbatim spans & splice seams",
         subtitle=(
-            "Shaded against all 392,032,038 training chars (2.41 passes). Control check against the UNSEEN 21.5M valid split finds the\n"
-            "same 68c & 63c stock TinyStories sentences ('...little boy named Tim...', '...But then, something unexpected happened!...')."
+            "Shaded against all 15,373,734 human training chars (4,768 English trees, Apache-2.0). Despite 45.2 passes (val 1.0049 -> 1.2484),\n"
+            "0% of reply chars hit >= 48c verbatim runs (max = 38c) and 97.0%-100% of 32-grams are novel; high-entropy Q&A splices every 4-15 chars."
         ),
-        red_legend=">= 48 chars (modal TinyStories template; also in unseen valid)",
+        amber_legend="32-47 chars (boilerplate phrase; max = 38c)",
+        red_legend=">= 48 chars (0% across all 5 turns)",
     )
-    print(f"Wrote curve figure          -> {c_png}")
-    print(f"Wrote valid provenance fig  -> {p_png}")
-    print(f"Wrote 400MB provenance fig  -> {p4_png}")
+    print(f"Wrote OASST2 curve figure   -> {co_png}")
+    print(f"Wrote OASST2 provenance fig -> {po_png}")
     return 0
 
 

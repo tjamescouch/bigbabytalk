@@ -334,7 +334,7 @@ def init_r2_08_params(spec: RungSpec, vocab_size: int, seed: int = 0) -> dict[st
     return {k: np.asarray(v, dtype=np.float32) for k, v in base.items()}
 
 
-# ------------------------------------------------------------------ Corpus download & Story-Chat SFT synthesis
+# ------------------------------------------------------------------ Corpus download & token sharding
 
 def normalize_corpus_tier(corpus_tier: str = "valid") -> str:
     key = (corpus_tier or "valid").strip().lower()
@@ -2093,7 +2093,7 @@ def draw_chat_training_curve(history: list[dict], out_png: Path, *, title: str) 
         2, 1, figsize=(9.5, 6.2), dpi=160, gridspec_kw={"height_ratios": [2.4, 1.0]}, sharex=True
     )
     ax1.plot(mins, tr, color="#94a3b8", lw=1.4, alpha=0.85, label="Train batch loss (nats/char)")
-    ax1.plot(mins, va, color="#0f766e", lw=2.2, marker="o", ms=3.2, label="Story val tail loss (nats/char)")
+    ax1.plot(mins, va, color="#0f766e", lw=2.2, marker="o", ms=3.2, label="Val tail loss (nats/char)")
     cva_pts = [(m, v) for m, v in zip(mins, cva) if v is not None]
     if cva_pts:
         ax1.plot(
@@ -2112,7 +2112,7 @@ def draw_chat_training_curve(history: list[dict], out_png: Path, *, title: str) 
     if sft_idxs:
         first_i = sft_idxs[0]
         sft_start = mins[first_i - 1] if first_i > 0 else 0.0
-        ax1.axvspan(sft_start, max(mins), color="#ffedd5", alpha=0.45, label="Phase 2: Story-Chat SFT")
+        ax1.axvspan(sft_start, max(mins), color="#ffedd5", alpha=0.45, label="Phase 2: Native Chat SFT")
         ax2.axvspan(sft_start, max(mins), color="#ffedd5", alpha=0.45)
 
     ax1.set_ylabel("Cross-entropy (nats / char)")
