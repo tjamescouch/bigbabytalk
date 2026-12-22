@@ -886,3 +886,278 @@ def make_grpo_runner(
     raise RuntimeError(
         "GRPO backward updates require sel2metal, PyTorch, or JAX; none were available."
     )
+
+
+# ------------------------------------------------------------------ Dual-Group Predictive-Sentiment Advantage Engine (PR 2)
+
+
+def char_weighted_bpe_f1(
+    pred_ids: np.ndarray | list[int],
+    actual_ids: np.ndarray | list[int],
+    clen: np.ndarray,
+    *,
+    lcs_weight: float = 0.30,
+) -> float:
+    """Character-weighted BPE token F1 score in `[0.0, 1.0]` using `Clen[token_id]`.
+
+    Blends multiset character-weighted BPE overlap (`1 - lcs_weight`) with
+    order-sensitive longest-common-subsequence character F1 (`lcs_weight`),
+    preserving `bigbabytalk`'s character-length invariance across BPE vocab sizes.
+    """
+    p = np.asarray(pred_ids, dtype=np.int64).ravel()
+    a = np.asarray(actual_ids, dtype=np.int64).ravel()
+    if p.size == 0 and a.size == 0:
+        return 1.0
+    if p.size == 0 or a.size == 0:
+        return 0.0
+
+    cl = np.asarray(clen, dtype=np.float64)
+    p_chars = float(np.sum(cl[p]))
+    a_chars = float(np.sum(cl[a]))
+    denom = p_chars + a_chars
+    if denom <= 0.0:
+        return 0.0
+
+    # 1. Multiset character-weighted token F1
+    p_counts: dict[int, int] = {}
+    for tid in p.tolist():
+        p_counts[tid] = p_counts.get(tid, 0) + 1
+    a_counts: dict[int, int] = {}
+    for tid in a.tolist():
+        a_counts[tid] = a_counts.get(tid, 0) + 1
+
+    inter_chars = 0.0
+    for tid, pc in p_counts.items():
+        ac = a_counts.get(tid, 0)
+        if ac > 0:
+            inter_chars += float(min(pc, ac)) * float(cl[tid])
+    multiset_f1 = (2.0 * inter_chars) / denom
+
+    w_lcs = float(np.clip(lcs_weight, 0.0, 1.0))
+    if w_lcs <= 0.0:
+        return float(np.clip(multiset_f1, 0.0, 1.0))
+
+    # 2. Order-sensitive character-weighted token LCS F1 (capped at 128 tokens for O(1) REPL latency)
+    p_cap = p[:128]
+    a_cap = a[:128]
+    dp = np.zeros((a_cap.size + 1,), dtype=np.float64)
+    for pid in p_cap.tolist():
+        w_tok = float(cl[pid])
+        prev_diag = 0.0
+        for j, aid in enumerate(a_cap.tolist(), start=1):
+            tmp = dp[j]
+            if pid == aid:
+                cand = prev_diag + w_tok
+                if cand > dp[j]:
+                    dp[j] = cand
+            elif dp[j - 1] > dp[j]:
+                dp[j] = dp[j - 1]
+            prev_diag = tmp
+    cap_denom = float(np.sum(cl[p_cap]) + np.sum(cl[a_cap]))
+    lcs_f1 = (2.0 * float(dp[-1])) / max(1e-12, cap_denom)
+    return float(np.clip((1.0 - w_lcs) * multiset_f1 + w_lcs * lcs_f1, 0.0, 1.0))
+
+
+def _group_zscore(values: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size <= 1:
+        return np.zeros_like(arr)
+    mu = float(np.mean(arr))
+    sd = float(np.std(arr))
+    if sd <= float(eps):
+        return np.zeros_like(arr)
+    return (arr - mu) / (sd + float(eps))
+
+
+def compute_user_prediction_advantages(
+    predicted_user_ids_group: list[np.ndarray | list[int]],
+    predicted_sentiments: np.ndarray | list[float],
+    actual_user_ids: np.ndarray | list[int],
+    actual_sentiment: float,
+    clen: np.ndarray,
+    *,
+    sentiment_cal_weight: float = 0.35,
+    neutral_floor: float = 0.25,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute Group A (`\\nUser:` token-prediction) rewards and group-normalized advantages.
+
+    Unsigned world-model calibration: scaled by `neutral_floor + (1 - neutral_floor) * |s|`
+    so the model sharpens its Theory-of-Mind prediction on *both* positive and frustrated
+    user turns without inverting prediction accuracy when `s < 0`.
+    """
+    G = len(predicted_user_ids_group)
+    if G == 0:
+        raise ValueError("predicted_user_ids_group must be non-empty")
+    pred_s = np.asarray(predicted_sentiments, dtype=np.float64)
+    if pred_s.shape != (G,):
+        raise ValueError(f"predicted_sentiments shape {pred_s.shape} != ({G},)")
+
+    s_act = float(np.clip(actual_sentiment, -1.0, 1.0))
+    lam = float(max(0.0, sentiment_cal_weight))
+    rewards = np.zeros((G,), dtype=np.float64)
+    for g, p_ids in enumerate(predicted_user_ids_group):
+        f1 = char_weighted_bpe_f1(p_ids, actual_user_ids, clen)
+        cal = 1.0 - 0.5 * abs(float(np.clip(pred_s[g], -1.0, 1.0)) - s_act)
+        rewards[g] = f1 + lam * cal
+
+    z = _group_zscore(rewards, eps=eps)
+    alpha0 = float(np.clip(neutral_floor, 0.0, 1.0))
+    salience = alpha0 + (1.0 - alpha0) * abs(s_act)
+    return salience * z, rewards
+
+
+def score_counterfactual_user_loglik_numpy(
+    params: dict[str, np.ndarray],
+    prompt_ids: np.ndarray | list[int],
+    candidate_reply_ids_group: list[np.ndarray | list[int]],
+    user_turn_bridge_ids: np.ndarray | list[int],
+    actual_user_ids: np.ndarray | list[int],
+    clen: np.ndarray,
+    *,
+    context_limit: int,
+    dtype=np.float32,
+) -> np.ndarray:
+    """Evaluate conditional character log-likelihood `ell_user^(g)` (`-nats/char <= 0`)
+    of the actual user tokens `u_{t+1}` conditioned on each candidate reply `a_t^(g)`.
+    """
+    G = len(candidate_reply_ids_group)
+    if G == 0:
+        raise ValueError("candidate_reply_ids_group must be non-empty")
+    u_ids = np.asarray(actual_user_ids, dtype=np.int64).ravel()
+    if u_ids.size == 0:
+        return np.zeros((G,), dtype=np.float64)
+
+    p_ids = np.asarray(prompt_ids, dtype=np.int64).ravel()
+    b_ids = np.asarray(user_turn_bridge_ids, dtype=np.int64).ravel()
+    L = int(context_limit)
+    if L < 4:
+        raise ValueError(f"context_limit must be >= 4, got {L}")
+
+    # Cap user evaluation tail so at least half the context remains for `[prompt, a_t^(g), \nUser:]`
+    u_eval = u_ids[: max(1, min(int(u_ids.size), L // 2))]
+    cl = np.asarray(clen, dtype=np.float64)
+    u_chars = max(1.0, float(np.sum(cl[u_eval])))
+
+    X_mat = np.zeros((G, L), dtype=np.int32)
+    Y_mat = np.zeros((G, L), dtype=np.int32)
+    U_mask = np.zeros((G, L), dtype=np.float64)
+
+    for g, cand in enumerate(candidate_reply_ids_group):
+        c_ids = np.asarray(cand, dtype=np.int64).ravel()
+        full = np.concatenate([p_ids, c_ids, b_ids, u_eval])
+        # We need `[x_0..x_{T-2}] -> [x_1..x_{T-1}]` covering all `len(u_eval)` user transitions
+        if full.size < 2:
+            continue
+        if full.size > L + 1:
+            full = full[-(L + 1) :]
+        t_len = int(full.size) - 1
+        u_count = min(int(u_eval.size), t_len)
+        X_mat[g, :t_len] = full[:-1]
+        Y_mat[g, :t_len] = full[1:]
+        U_mask[g, t_len - u_count : t_len] = 1.0
+
+    nll = token_nll_r2_08_numpy(params, X_mat, Y_mat, dtype=dtype).astype(np.float64)
+    user_nats = np.sum(nll * U_mask, axis=-1)
+    return -(user_nats / u_chars)
+
+
+def compute_policy_action_advantages(
+    user_cond_logliks: np.ndarray | list[float],
+    chosen_index: int,
+    actual_sentiment: float,
+    *,
+    deadzone: float = 0.15,
+    direct_credit_weight: float = 0.35,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Compute Group B (`Baby:` reply) sentiment-signed group advantages.
+
+    Crucial ordering invariant:
+      1. Structural counterfactual likelihood `ell_user^(g)` and centered direct
+         action indicator `I[g == g*] - 1/G` are normalized across the group *first*.
+      2. Deadzoned sentiment `g(s)` (`0` when `|s| < deadzone`, else `s`) multiplies
+         *outside* the z-score so neutral turns never amplify small noise to unit variance,
+         and negative sentiment (`s < 0`) cleanly inverts advantage away from replies
+         that predictably triggered user frustration.
+    """
+    ell = np.asarray(user_cond_logliks, dtype=np.float64).ravel()
+    G = int(ell.size)
+    if G == 0:
+        raise ValueError("user_cond_logliks must be non-empty")
+    if not (0 <= int(chosen_index) < G):
+        raise ValueError(f"chosen_index {chosen_index} out of bounds [0, {G})")
+
+    s = float(np.clip(actual_sentiment, -1.0, 1.0))
+    if abs(s) < float(max(0.0, deadzone)) or G == 1:
+        return np.zeros((G,), dtype=np.float64)
+
+    gamma = float(np.clip(direct_credit_weight, 0.0, 1.0))
+    z_ell = _group_zscore(ell, eps=eps)
+    direct = np.full((G,), -1.0 / float(G), dtype=np.float64)
+    direct[int(chosen_index)] += 1.0
+
+    structural = gamma * direct + (1.0 - gamma) * z_ell
+    # Re-center to exact machine-zero sum across the G candidates
+    structural = structural - float(np.mean(structural))
+    return s * structural
+
+
+def pack_span_grpo_window(
+    prefix_ids: np.ndarray | list[int],
+    span_ids: np.ndarray | list[int],
+    params_old: dict[str, np.ndarray],
+    params_ref: dict[str, np.ndarray],
+    advantage: float,
+    *,
+    seq_len: int,
+    pad_token_id: int = 0,
+    dtype=np.float32,
+) -> dict[str, np.ndarray] | None:
+    """Pack `(prefix_ids, target_span_ids)` into a single length-`L` GRPO window row.
+
+    Guarantees `RlMask[i] == 1.0` strictly at positions `i` whose target `Y[i]` belongs
+    to `span_ids`, and `0.0` on all historical prompt-prefix and right-padding slots.
+    Returns `None` if `span_ids` is empty or `prefix_ids` is empty.
+    """
+    pref = np.asarray(prefix_ids, dtype=np.int64).ravel()
+    span = np.asarray(span_ids, dtype=np.int64).ravel()
+    L = int(seq_len)
+    if pref.size == 0 or span.size == 0 or L < 2:
+        return None
+
+    # Reserve room for target span (trimming oldest prompt history if needed)
+    if span.size > L:
+        span = span[:L]
+    keep_pref = max(1, (L + 1) - int(span.size))
+    if pref.size > keep_pref:
+        pref = pref[-keep_pref:]
+
+    full = np.concatenate([pref, span])
+    t_len = int(full.size) - 1
+    span_count = int(span.size)
+    span_start = t_len - span_count
+
+    x = np.full((L,), int(pad_token_id), dtype=np.int32)
+    y = np.full((L,), int(pad_token_id), dtype=np.int32)
+    rl_mask = np.zeros((L,), dtype=np.float64)
+    sft_mask = np.zeros((L,), dtype=np.float64)
+    adv_vec = np.zeros((L,), dtype=np.float64)
+
+    x[:t_len] = full[:-1]
+    y[:t_len] = full[1:]
+    rl_mask[span_start:t_len] = 1.0
+    adv_vec[span_start:t_len] = float(advantage)
+
+    old_nll = token_nll_r2_08_numpy(params_old, x, y, dtype=dtype).astype(np.float64)
+    ref_nll = token_nll_r2_08_numpy(params_ref, x, y, dtype=dtype).astype(np.float64)
+    return {
+        "X": x,
+        "Y": y,
+        "OldNLL": old_nll,
+        "RefNLL": ref_nll,
+        "Adv": adv_vec,
+        "RlMask": rl_mask,
+        "SftMask": sft_mask,
+    }
+
