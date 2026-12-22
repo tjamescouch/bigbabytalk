@@ -820,6 +820,138 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
             self.assertTrue(out_png.exists())
             self.assertGreater(out_png.stat().st_size, 25_000)
 
+    def test_chat_kv_cache_parity_and_sft_synthesis(self) -> None:
+        from bigbabytalk.chat import (
+            ALiBiSwiGLUDecoder,
+            CHAT_END_TAG,
+            forward_r2_08_numpy,
+            init_r2_08_params,
+            render_r2_08_sel,
+            synthesize_story_chat_blocks,
+            wsd3_phase_and_lr,
+        )
+        from experiments.sweep_sel2metal import forward_variant_numpy, render_sel_variant
+
+        # 1. Exact .sel source parity with Round-2 #1 variant r2_08 (alibi_rmsnorm_swiglu)
+        self.assertEqual(render_r2_08_sel("bpe"), render_sel_variant("bpe", "alibi_rmsnorm_swiglu"))
+
+        # 2. Exact float64 parity (< 1e-11) between full-window forward pass and incremental KV-cache decoding
+        small_spec = replace(get_rung("tiny"), L=16, DM=16, DK=4, NH=4, DH=24, NL=2)
+        vocab_sz = 48
+        params = init_r2_08_params(small_spec, vocab_sz, seed=29)
+        rng = np.random.default_rng(77)
+        seq = rng.integers(0, vocab_sz, size=(small_spec.L,), dtype=np.int32)
+
+        full_logits_a = forward_r2_08_numpy(params, seq, nl=small_spec.NL, dtype=np.float64)
+        full_logits_b = forward_variant_numpy(
+            params, seq, arch="alibi_rmsnorm_swiglu", nl=small_spec.NL
+        )
+        np.testing.assert_allclose(full_logits_a, full_logits_b, atol=1e-12, rtol=1e-12)
+
+        dec = ALiBiSwiGLUDecoder(params, max_seq=32, dtype=np.float64)
+        prefill_len = 6
+        logits_at_5 = dec.prefill(seq[:prefill_len])
+        np.testing.assert_allclose(logits_at_5, full_logits_a[prefill_len - 1], atol=1e-11, rtol=1e-11)
+        for pos in range(prefill_len, small_spec.L):
+            step_logits = dec.step_token(int(seq[pos]))
+            np.testing.assert_allclose(
+                step_logits, full_logits_a[pos], atol=1e-11, rtol=1e-11,
+                err_msg=f"KV-cache mismatch at token index {pos}",
+            )
+
+        # 3. Story-Chat SFT block synthesis & WSD-3 schedule transitions
+        sample_stories = [
+            (
+                f"Once upon a time, there was a brave little frog named Pip. "
+                f"Pip hopped down to the quiet pond with his friend Lily on day {k}. "
+                f"They found a shiny red boat under the willow tree. "
+                f"At sunset, Pip and Lily sailed home happily together."
+            )
+            for k in range(40)
+        ]
+        blocks = synthesize_story_chat_blocks(sample_stories, seed=3)
+        self.assertGreaterEqual(len(blocks), 35)
+        self.assertTrue(any("User:" in b and "Baby:" in b and CHAT_END_TAG in b for b in blocks))
+
+        p0, s0, lr0 = wsd3_phase_and_lr(0.01, 3e-3)
+        p1, s1, lr1 = wsd3_phase_and_lr(0.30, 3e-3)
+        p2, s2, lr2 = wsd3_phase_and_lr(0.72, 3e-3)
+        p3, s3, lr3 = wsd3_phase_and_lr(0.95, 3e-3)
+        self.assertEqual((p0, s0), ("pretrain", "P1-warmup"))
+        self.assertEqual((p1, s1, lr1), ("pretrain", "P1-peak", 3e-3))
+        self.assertEqual((p2, s2), ("pretrain", "P1-cool"))
+        self.assertEqual((p3, s3), ("chat_sft", "P2-chat-sft"))
+        self.assertLess(lr0, lr1)
+        self.assertLess(lr2, lr1)
+        self.assertLess(lr3, lr2)
+
+    def test_chat_train_and_repl_end_to_end(self) -> None:
+        import io
+        from bigbabytalk.chat import load_chat_bundle, run_chat_repl, train_r2_08_for_chat
+        from bigbabytalk.metal import has_sel2metal
+
+        backend = "cpu" if has_sel2metal() else "auto"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            corpus_p = td_p / "mini_stories.txt"
+            stories = [
+                (
+                    f"Once upon a time, a friendly puppy named Max-{i % 7} played in the sunny park with Lily. "
+                    f"Max found a bright yellow ball near the big oak tree. "
+                    f"Lily threw the ball and Max brought it right back wagging his tail. "
+                    f"They laughed and shared a sweet cookie before walking home."
+                )
+                for i in range(60)
+            ]
+            corpus_p.write_text("\n\n".join(stories), encoding="utf-8")
+
+            summary, ws, spec, params = train_r2_08_for_chat(
+                preset_name="tiny",
+                max_steps=6,
+                ckpt_dir=td_p / "ckpt",
+                work_dir=td_p / "work",
+                explicit_input=corpus_p,
+                backend=backend,
+                vocab_override=288,
+                context_override=24,
+                batch_override=4,
+                eval_windows=6,
+                sample_every_chunks=0,
+                resume=False,
+                seed=5,
+            )
+            self.assertEqual(summary.step, 6)
+            self.assertTrue((td_p / "ckpt" / "bpe.json").exists())
+            self.assertTrue((td_p / "ckpt" / "bpe_alibi_rmsnorm_swiglu.sel").exists())
+            self.assertTrue((td_p / "ckpt" / "summary.json").exists())
+            self.assertTrue(np.isfinite(summary.test_tail_nats_per_char))
+
+            loaded_p, loaded_bpe, meta = load_chat_bundle(td_p / "ckpt")
+            self.assertEqual(meta["step"], 6)
+            self.assertEqual(loaded_bpe.vocab_size, ws.bpe.vocab_size)
+            for k in params:
+                np.testing.assert_allclose(params[k], loaded_p[k], atol=1e-6, rtol=1e-6)
+
+            fake_in = io.StringIO(
+                "/temp 0.65\nHi! Tell me a story.\n/raw Once upon a time, \n/reset\n/quit\n"
+            )
+            fake_out = io.StringIO()
+            run_chat_repl(
+                loaded_p,
+                loaded_bpe,
+                context_tokens=spec.L,
+                meta=meta,
+                max_new_tokens=12,
+                in_stream=fake_in,
+                out_stream=fake_out,
+            )
+            transcript = fake_out.getvalue()
+            self.assertIn("Baby Chat (r2_08: ALiBi + RMSNorm + SwiGLU", transcript)
+            self.assertIn("[temperature = 0.65]", transcript)
+            self.assertIn("Baby > ", transcript)
+            self.assertIn("[chat history cleared]", transcript)
+            self.assertIn("Bye!", transcript)
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal
