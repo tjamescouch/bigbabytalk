@@ -106,9 +106,38 @@ Now, I w<sub>8c·16×</sub> **∣** onder how it <sub>13c·2×</sub> **∣** wou
 
 <ins>Every day he would go on </ins><sub>25c·1×</sub> **∣** his secret world<sub>16c·1×</sub> **∣** . One morning he w<sub>18c·3×</sub> **∣** <ins>ent to the park with his mom and his </ins><sub>37c·5×</sub> **∣** <ins>mom. She was very proud of him for </ins><sub>35c·1×</sub> **∣** being a good boy. <sub>18c·4×</sub> **∣** <ins>When they arrived at the park, </ins><sub>31c·5×</sub> **∣** <ins>Tom saw a big slide. He wanted to </ins><sub>34c·1×</sub> **∣** try it but <sub>11c·1×</sub> **∣** <ins>his mom said, "No, Tom</ins><sub>22c·2×</sub> **∣** ! Don't touch th<sub>16c·5×</sub> **∣** at slide!" <sub>11c·1×</sub> **∣** <ins>But Tom did not listen. He wa</ins><sub>29c·2×</sub> **∣** nted to climb the s<sub>19c·1×</sub> **∣** lide. So<sub>8c·4×</sub> **∣**  he ran to the s<sub>16c·5×</sub> **∣** lide and tried to <sub>18c·2×</sub> **∣** stretch again. Th<sub>17c·1×</sub> **∣** <ins>is time, he did not </ins><sub>20c·2×</sub> **∣** see a man w<sub>11c·14×</sub> **∣** <ins>ho was very intelligent. </ins><sub>25c·1×</sub> **∣** The man saw <sub>12c·25×</sub> **∣** what Tom was <sub>13c·1×</sub> **∣** doing and came <sub>15c·3×</sub> **∣** <ins>over. He looked at the </ins><sub>23c·2×</sub> **∣** boy's hand and the<sub>18c·1×</sub> **∣**  girl laughed. <sub>15c·6×</sub> **∣** <ins>He thought it was funny. He s</ins><sub>29c·1×</sub> **∣** <ins>aid, "I told you to be careful</ins><sub>30c·6×</sub> **∣**  when I can<sub>11c·2×</sub> **∣**  get the s<sub>10c·69×</sub> **∣** lide!" But <sub>11c·3×</sub> **∣** <ins>the boy didn't listen. </ins><sub>23c·2×</sub> **∣** Instead, s<sub>10c·26×</sub> **∣** <ins>omething unexpected happened! A big dog </ins><sub>40c·1×</sub> **∣** jumped out of the s<sub>19c·4×</sub> **∣** lide and took t<sub>15c·2×</sub> **∣** he slide b<sub>10c·9×</sub> **∣** ack to Tom. The b<sub>17c·1×</sub> **∣** oy caught the<sub>13c·3×</sub>
 
-Reproduce the audit and both PNG figures (`figures/chat_r2_08_curve.png` and
-`figures/chat_r2_08_provenance.png`) from either a local shard directory or the
-cached receipt JSON (`experiments/chat_r2_08_provenance.json`):
+## 4. Verbatim provenance & unseen-split control on the `400 MB` (`2.41x` passes) session
+
+Running the exact same `2,167,552`-weight `r2_08` architecture for 60 minutes on
+`--corpus train --max-mb 400` (`487,320` train stories, `392,649,391` train
+chars, `124,510,947` BPE tokens, step `48,899`,
+`weights_sha256 = 7d91cba06e3c15ee81593f5eeb2d1862187b8b7b90f5906033ead11a59b1ecb4`)
+lowers pre-SFT story `val` from `0.4793` to **`0.4235 nats/char` (`0.611 bpc`)**,
+post-SFT `chat_val` from `0.4784` to **`0.3494 nats/char`**, and untouched
+`float64` `test` from `0.5538` to **`0.5153 nats/char` (`0.7435 bpc`)** at only
+**`2.41` passes** over the training split (`~1.8` passes during raw pretraining).
+
+Scoring its two REPL replies against **both** its own `392.0M`-character
+training split **and** the disjoint, completely unseen `21.5M`-character
+`valid` split separates memorization of training examples from convergence onto
+GPT-4's low-entropy TinyStories templates:
+
+| Turn | Prompt (`You >`) | Against seen `392.0M` `train` (`2.41x` passes) | Against **unseen** `21.5M` `valid` (`0.00x` passes) |
+| ---: | --- | --- | --- |
+| 1 | `Hi I'm James.` (`677` chars, `23` factors) | Max LCS = **68c**, `>= 48c` = 33%, novel 32-grams = 56.2% | Max LCS = **68c** *(identical substring)*, `>= 48c` = 24%, novel 32-grams = 73.8% |
+| 2 | `Are you alright little one?` (`469` chars, `18` factors) | Max LCS = **70c**, `>= 48c` = 16%, novel 32-grams = 76.9% | Max LCS = **63c** *(same clause)*, `>= 48c` = 16%, novel 32-grams = 85.8% |
+
+**Turn 1 (`400 MB`) — `You > Hi I'm James.`**
+
+**<ins>Once upon a time, there was an adorable little boy named Tim. </ins>**<sub>62c·2×</sub> **∣** **<ins>He loved to play with his toy cars and trucks in the </ins>**<sub>53c·1×</sub> **∣** <ins>park. One day, he found a big red ball </ins><sub>39c·1×</sub> **∣** <ins>in his yard. Tim thought it would be fun to </ins><sub>44c·7×</sub> **∣** <ins>use the red ball to </ins><sub>20c·1×</sub> **∣** <ins>play with. Tim started to p</ins><sub>27c·4×</sub> **∣** <ins>ush the ball around and </ins><sub>24c·1×</sub> **∣** <ins>catch it. Suddenly, the ball went into </ins><sub>39c·1×</sub> **∣** the hole! It <sub>13c·8×</sub> **∣** hit a tall tree <sub>16c·1×</sub> **∣** <ins>and broke a window. The window </ins><sub>31c·1×</sub> **∣** <ins>fell down and it broke</ins><sub>22c·1×</sub> **∣** <ins> into many pieces. Tim was very sad. He </ins><sub>40c·6×</sub> **∣** <ins>tried to fix the broken </ins><sub>24c·46×</sub> **∣** <ins>window, but it did not </ins><sub>23c·2×</sub> **∣** work. His mom sa<sub>16c·7×</sub> **∣** <ins>w him and came over. She saw the </ins><sub>33c·2×</sub> **∣** <ins>broken window and said, "</ins><sub>25c·3×</sub> **∣** Tim, you need to fi<sub>19c·5×</sub> **∣** x your hand.<sub>12c·1×</sub> **∣** <ins> You must be more careful next time</ins><sub>35c·2×</sub> **∣** <ins>." Tim nodded and promised to be more careful</ins><sub>45c·3×</sub> **∣**  with his toys.<sub>15c·3272×</sub>
+
+**Turn 2 (`400 MB`) — `You > Are you alright little one?`**
+
+Here he <sub>8c·8×</sub> **∣** <ins>woke up in the morning. T</ins><sub>25c·1×</sub> **∣** <ins>he sky was blue and it was a </ins><sub>29c·1×</sub> **∣** happy day for the <sub>18c·26×</sub> **∣** **<ins>sun. But then, something unexpected happened! A big wind came and </ins>**<sub>66c·1×</sub> **∣** <ins>took her back to the ground. </ins><sub>29c·2×</sub> **∣** <ins>She ran back to her house and st</ins><sub>32c·1×</sub> **∣** arted to climb. In<sub>18c·3×</sub> **∣** <ins>side, she found many pretty things</ins><sub>34c·1×</sub> **∣** <ins>. The sun shined on the w</ins><sub>25c·2×</sub> **∣** alls, and soon <sub>15c·1×</sub> **∣** <ins>the door was full of </ins><sub>21c·1×</sub> **∣** <ins>bright colors. The sun s</ins><sub>24c·1×</sub> **∣** <ins>miled and said, "Thank you, wind!" </ins><sub>35c·2×</sub> **∣** Now, the sun had <sub>17c·2×</sub> **∣** <ins>two friends who loved t</ins><sub>23c·41×</sub> **∣** <ins>he sky. They played together every day</ins><sub>38c·1×</sub> **∣**  in the sky.<sub>12c·19457×</sub>
+
+Reproduce both audits and all three PNG figures (`figures/chat_r2_08_curve.png`,
+`figures/chat_r2_08_provenance.png`, and
+`figures/chat_r2_08_400mb_provenance.png`):
 
 ```sh
 python3 experiments/trace_provenance.py

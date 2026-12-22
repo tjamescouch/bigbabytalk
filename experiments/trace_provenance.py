@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Audit verbatim training-corpus provenance on `r2_08` chat transcripts and
 render the 1-hour receipt figures:
-  - `figures/chat_r2_08_curve.png`      (2-phase WSD-3 + Story-Chat SFT loss & LR)
-  - `figures/chat_r2_08_provenance.png` (character-level verbatim span & LZ77 splice map)
+  - `figures/chat_r2_08_curve.png`            (22.5 MB 45.2x vs. 400 MB 2.41x 1-hour curves)
+  - `figures/chat_r2_08_provenance.png`       (valid 45.2x REPL verbatim span & splice map)
+  - `figures/chat_r2_08_400mb_provenance.png` (train 400 MB 2.41x REPL verbatim span & splice map)
 
 Usage:
   python3 experiments/trace_provenance.py
@@ -32,7 +33,7 @@ from bigbabytalk.provenance import (  # noqa: E402
     trace_text_provenance,
 )
 
-# Unedited first 6-turn interactive REPL session at step 50,049
+# Unedited first 6-turn interactive REPL session on 22.5 MB valid split (45.2 passes, step 50,049)
 # (weights sha256: d01487275333171e33ea0a1d3209d463269fc3bd843551feb6d604319dc5b810)
 UNEDITED_REPL_TURNS: tuple[tuple[str, str], ...] = (
     (
@@ -82,8 +83,29 @@ UNEDITED_REPL_TURNS: tuple[tuple[str, str], ...] = (
     ),
 )
 
-# Verified fallback curve milestones from step_00050049.json (so clean checkouts without
-# gitignored checkpoints/chat_r2_08 still render the exact receipt figure deterministically).
+# Unedited interactive REPL session on 400 MB train slice (2.41 passes, step 48,899)
+# (weights sha256: 7d91cba06e3c15ee81593f5eeb2d1862187b8b7b90f5906033ead11a59b1ecb4)
+UNEDITED_REPL_TURNS_400MB: tuple[tuple[str, str], ...] = (
+    (
+        "Hi I'm James.",
+        'Once upon a time, there was an adorable little boy named Tim. He loved to play with his toy cars and '
+        'trucks in the park. One day, he found a big red ball in his yard. Tim thought it would be fun to use '
+        'the red ball to play with. Tim started to push the ball around and catch it. Suddenly, the ball went '
+        'into the hole! It hit a tall tree and broke a window. The window fell down and it broke into many '
+        'pieces. Tim was very sad. He tried to fix the broken window, but it did not work. His mom saw him and '
+        'came over. She saw the broken window and said, "Tim, you need to fix your hand. You must be more '
+        'careful next time." Tim nodded and promised to be more careful with his toys.',
+    ),
+    (
+        "Are you alright little one?",
+        'Here he woke up in the morning. The sky was blue and it was a happy day for the sun. But then, '
+        'something unexpected happened! A big wind came and took her back to the ground. She ran back to her '
+        'house and started to climb. Inside, she found many pretty things. The sun shined on the walls, and '
+        'soon the door was full of bright colors. The sun smiled and said, "Thank you, wind!" Now, the sun had '
+        'two friends who loved the sky. They played together every day in the sky.',
+    ),
+)
+
 FALLBACK_CURVE_HISTORY: list[dict] = [
     {"elapsed_s": 8.0, "step": 16, "phase": "pretrain", "lr": 4.63e-4, "train_nats_per_char": 1.7774, "val_tail_nats_per_char": 1.7971, "chat_val_tail_nats_per_char": 1.9065},
     {"elapsed_s": 16.0, "step": 84, "phase": "pretrain", "lr": 9.31e-4, "train_nats_per_char": 1.1722, "val_tail_nats_per_char": 1.1617, "chat_val_tail_nats_per_char": 1.9065},
@@ -114,6 +136,35 @@ FALLBACK_CURVE_HISTORY: list[dict] = [
     {"elapsed_s": 3598.0, "step": 50049, "phase": "chat_sft", "lr": 1.20e-4, "train_nats_per_char": 0.4334, "val_tail_nats_per_char": 0.5549, "chat_val_tail_nats_per_char": 0.4784},
 ]
 
+FALLBACK_CURVE_400MB_HISTORY: list[dict] = [
+    {"elapsed_s": 8.0, "step": 16, "phase": "pretrain", "lr": 4.63e-4, "train_nats_per_char": 1.9019, "val_tail_nats_per_char": 1.7896, "chat_val_tail_nats_per_char": 1.8590},
+    {"elapsed_s": 34.0, "step": 229, "phase": "pretrain", "lr": 1.06e-3, "train_nats_per_char": 0.8298, "val_tail_nats_per_char": 0.8971, "chat_val_tail_nats_per_char": 1.0990},
+    {"elapsed_s": 108.0, "step": 964, "phase": "pretrain", "lr": 2.18e-3, "train_nats_per_char": 0.5766, "val_tail_nats_per_char": 0.6567, "chat_val_tail_nats_per_char": 0.9064},
+    {"elapsed_s": 198.0, "step": 1916, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.5436, "val_tail_nats_per_char": 0.5944, "chat_val_tail_nats_per_char": 0.8633},
+    {"elapsed_s": 297.0, "step": 2950, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.7905, "val_tail_nats_per_char": 0.5697, "chat_val_tail_nats_per_char": 0.8358},
+    {"elapsed_s": 398.0, "step": 3979, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.4681, "val_tail_nats_per_char": 0.5499, "chat_val_tail_nats_per_char": 0.8290},
+    {"elapsed_s": 496.0, "step": 5011, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.5418, "val_tail_nats_per_char": 0.5351, "chat_val_tail_nats_per_char": 0.8045},
+    {"elapsed_s": 596.0, "step": 6053, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.6083, "val_tail_nats_per_char": 0.5223, "chat_val_tail_nats_per_char": 0.7993},
+    {"elapsed_s": 768.0, "step": 7760, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.4198, "val_tail_nats_per_char": 0.5103, "chat_val_tail_nats_per_char": 0.7835},
+    {"elapsed_s": 999.0, "step": 10166, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.4525, "val_tail_nats_per_char": 0.5010, "chat_val_tail_nats_per_char": 0.7773},
+    {"elapsed_s": 1197.0, "step": 12245, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.6670, "val_tail_nats_per_char": 0.4891, "chat_val_tail_nats_per_char": 0.8013},
+    {"elapsed_s": 1465.0, "step": 15171, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.5895, "val_tail_nats_per_char": 0.4757, "chat_val_tail_nats_per_char": 0.7962},
+    {"elapsed_s": 1737.0, "step": 18036, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.3939, "val_tail_nats_per_char": 0.4689, "chat_val_tail_nats_per_char": 0.7921},
+    {"elapsed_s": 1967.0, "step": 21640, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.4404, "val_tail_nats_per_char": 0.4629, "chat_val_tail_nats_per_char": 0.7950},
+    {"elapsed_s": 2166.0, "step": 25085, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.4205, "val_tail_nats_per_char": 0.4600, "chat_val_tail_nats_per_char": 0.8158},
+    {"elapsed_s": 2302.0, "step": 27356, "phase": "pretrain", "lr": 3.00e-3, "train_nats_per_char": 0.4028, "val_tail_nats_per_char": 0.4554, "chat_val_tail_nats_per_char": 0.8040},
+    {"elapsed_s": 2334.0, "step": 27934, "phase": "pretrain", "lr": 9.90e-4, "train_nats_per_char": 0.4932, "val_tail_nats_per_char": 0.4359, "chat_val_tail_nats_per_char": 0.8040},
+    {"elapsed_s": 2467.0, "step": 30250, "phase": "pretrain", "lr": 9.90e-4, "train_nats_per_char": 0.4271, "val_tail_nats_per_char": 0.4302, "chat_val_tail_nats_per_char": 0.7912},
+    {"elapsed_s": 2666.0, "step": 33705, "phase": "pretrain", "lr": 9.90e-4, "train_nats_per_char": 0.4160, "val_tail_nats_per_char": 0.4254, "chat_val_tail_nats_per_char": 0.7873},
+    {"elapsed_s": 2816.0, "step": 35859, "phase": "pretrain", "lr": 9.90e-4, "train_nats_per_char": 0.4026, "val_tail_nats_per_char": 0.4235, "chat_val_tail_nats_per_char": 0.7836},
+    {"elapsed_s": 2878.0, "step": 36868, "phase": "pretrain", "lr": 9.90e-4, "train_nats_per_char": 0.6281, "val_tail_nats_per_char": 0.4250, "chat_val_tail_nats_per_char": 0.7853},
+    {"elapsed_s": 2912.0, "step": 37388, "phase": "chat_sft", "lr": 6.59e-4, "train_nats_per_char": 0.4182, "val_tail_nats_per_char": 0.4856, "chat_val_tail_nats_per_char": 0.3691},
+    {"elapsed_s": 3090.0, "step": 40134, "phase": "chat_sft", "lr": 5.68e-4, "train_nats_per_char": 0.4817, "val_tail_nats_per_char": 0.4858, "chat_val_tail_nats_per_char": 0.3599},
+    {"elapsed_s": 3297.0, "step": 43695, "phase": "chat_sft", "lr": 3.41e-4, "train_nats_per_char": 0.4669, "val_tail_nats_per_char": 0.4823, "chat_val_tail_nats_per_char": 0.3541},
+    {"elapsed_s": 3511.0, "step": 47414, "phase": "chat_sft", "lr": 1.48e-4, "train_nats_per_char": 0.4585, "val_tail_nats_per_char": 0.4804, "chat_val_tail_nats_per_char": 0.3504},
+    {"elapsed_s": 3600.0, "step": 48899, "phase": "chat_sft", "lr": 1.20e-4, "train_nats_per_char": 0.4605, "val_tail_nats_per_char": 0.4820, "chat_val_tail_nats_per_char": 0.3494},
+]
+
 
 def load_training_corpus_flat(shards_dir: Path) -> str | None:
     bpe_p = shards_dir / "bpe.json"
@@ -121,65 +172,93 @@ def load_training_corpus_flat(shards_dir: Path) -> str | None:
     if not (bpe_p.exists() and tr_p.exists()):
         return None
     bpe = BPETokenizer.load(bpe_p)
-    raw = bpe.decode(np.fromfile(tr_p, dtype=np.uint16))
-    return flatten_training_whitespace(raw)
+    lut = np.array([bpe.decode([i]) for i in range(bpe.vocab_size)], dtype=object)
+    mm = np.memmap(tr_p, dtype=np.uint16, mode="r")
+    parts: list[str] = []
+    step = 4_000_000
+    for s in range(0, len(mm), step):
+        chunk_txt = "".join(lut[mm[s : s + step]].tolist())
+        parts.append(flatten_training_whitespace(chunk_txt))
+    return " ".join(parts)
 
 
-def render_annotated_curve(ckpt_dir: Path, out_png: Path) -> Path:
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    history = FALLBACK_CURVE_HISTORY
+def _load_ckpt_history(ckpt_dir: Path, fallback: list[dict]) -> list[dict]:
     step_jsons = sorted(ckpt_dir.glob("step_*.json")) if ckpt_dir.is_dir() else []
     if step_jsons:
         meta = json.loads(step_jsons[-1].read_text(encoding="utf-8"))
         if meta.get("history"):
-            history = meta["history"]
+            return meta["history"]
+    return fallback
 
-    mins = [float(h["elapsed_s"]) / 60.0 for h in history]
-    tr = [float(h["train_nats_per_char"]) for h in history]
-    va = [float(h["val_tail_nats_per_char"]) for h in history]
-    cva_pts = [
+
+def render_annotated_curve(ckpt_dir: Path, ckpt_400mb_dir: Path, out_png: Path) -> Path:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    hist_valid = _load_ckpt_history(ckpt_dir, FALLBACK_CURVE_HISTORY)
+    hist_400 = _load_ckpt_history(ckpt_400mb_dir, FALLBACK_CURVE_400MB_HISTORY)
+
+    mins_v = [float(h["elapsed_s"]) / 60.0 for h in hist_valid]
+    va_v = [float(h["val_tail_nats_per_char"]) for h in hist_valid]
+    cva_v = [
         (float(h["elapsed_s"]) / 60.0, float(h["chat_val_tail_nats_per_char"]))
-        for h in history
+        for h in hist_valid
         if h.get("chat_val_tail_nats_per_char") is not None
     ]
-    lrs = [float(h["lr"]) * 1e3 for h in history]
+    lrs_v = [float(h["lr"]) * 1e3 for h in hist_valid]
+
+    mins_4 = [float(h["elapsed_s"]) / 60.0 for h in hist_400]
+    va_4 = [float(h["val_tail_nats_per_char"]) for h in hist_400]
+    cva_4 = [
+        (float(h["elapsed_s"]) / 60.0, float(h["chat_val_tail_nats_per_char"]))
+        for h in hist_400
+        if h.get("chat_val_tail_nats_per_char") is not None
+    ]
 
     fig, (ax1, ax2) = plt.subplots(
         2,
         1,
-        figsize=(10.0, 5.8),
+        figsize=(10.2, 6.1),
         dpi=180,
-        gridspec_kw={"height_ratios": [2.6, 1.0]},
+        gridspec_kw={"height_ratios": [2.75, 1.0]},
         sharex=True,
     )
     fig.patch.set_facecolor("white")
 
     ax1.axvspan(38.4, 48.0, color="#f1f5f9", alpha=0.85, label="P1 cooldown (0.33x LR, raw stories)")
-    ax1.axvspan(48.0, max(60.0, max(mins)), color="#ffedd5", alpha=0.55, label="P2 Story-Chat SFT cooldown")
+    ax1.axvspan(48.0, 60.5, color="#ffedd5", alpha=0.50, label="P2 Story-Chat SFT cooldown")
     ax2.axvspan(38.4, 48.0, color="#f1f5f9", alpha=0.85)
-    ax2.axvspan(48.0, max(60.0, max(mins)), color="#ffedd5", alpha=0.55)
+    ax2.axvspan(48.0, 60.5, color="#ffedd5", alpha=0.50)
 
-    ax1.plot(mins, tr, color="#94a3b8", lw=1.3, alpha=0.85, label="Train batch loss")
-    ax1.plot(mins, va, color="#0f766e", lw=2.1, label="Raw story val tail loss")
-    if cva_pts:
+    # 22.5 MB valid (45.2 passes) vs 400 MB train (2.41 passes)
+    ax1.plot(mins_v, va_v, color="#64748b", lw=1.75, alpha=0.90, label="Story val: 22.5 MB valid (45.2x passes)")
+    ax1.plot(mins_4, va_4, color="#0f766e", lw=2.3, label="Story val: 400 MB train (2.41x passes)")
+    if cva_v:
         ax1.plot(
-            [p[0] for p in cva_pts],
-            [p[1] for p in cva_pts],
+            [p[0] for p in cva_v],
+            [p[1] for p in cva_v],
+            color="#fb923c",
+            lw=1.6,
+            ls=":",
+            label="Chat-SFT val: 22.5 MB valid (0.4784)",
+        )
+    if cva_4:
+        ax1.plot(
+            [p[0] for p in cva_4],
+            [p[1] for p in cva_4],
             color="#c2410c",
-            lw=2.0,
+            lw=2.1,
             ls="--",
-            label="Story-Chat SFT val tail loss",
+            label="Chat-SFT val: 400 MB train (0.3494)",
         )
 
-    ax1.set_ylim(0.38, 1.32)
+    ax1.set_ylim(0.30, 1.25)
     ax1.set_xlim(0.0, 60.5)
     ax1.set_ylabel("Cross-entropy (nats / char)", fontsize=9.8)
     ax1.set_title(
-        "1-hour M3 Ultra metal-f32 run: r2_08 (2,167,552 weights, L=192, V=1024, 50,049 steps)",
-        fontsize=10.8,
+        "1-hour M3 Ultra metal-f32 runs: r2_08 (2,167,552 weights, L=192, V=1024) — 22.5 MB (45.2x) vs. 400 MB (2.41x)",
+        fontsize=10.4,
         fontweight="bold",
         loc="left",
         pad=15,
@@ -187,36 +266,36 @@ def render_annotated_curve(ckpt_dir: Path, out_png: Path) -> Path:
     ax1.text(
         0.0,
         1.016,
-        "970.7M chars = 45.2 passes over 21.5M-char valid split  |  "
-        "pre-SFT story val min = 0.4793  |  post-SFT untouched test = 0.5538 nats/c (0.799 bpc)",
+        "Pre-SFT story val min: 0.4793 -> 0.4235 (-0.0558 nats/c)  |  "
+        "Post-SFT chat_val: 0.4784 -> 0.3494  |  Untouched test: 0.5538 -> 0.5153 nats/c (0.743 bpc)",
         transform=ax1.transAxes,
-        fontsize=7.9,
+        fontsize=7.8,
         color="#475569",
     )
 
     ax1.annotate(
-        "WSD step-down: 0.4793 nats/c (0.691 bpc)",
-        xy=(41.6, 0.4793),
-        xytext=(19.0, 0.412),
-        fontsize=8.3,
+        "400 MB pre-SFT min: 0.4235 nats/c (0.611 bpc)",
+        xy=(46.9, 0.4235),
+        xytext=(15.5, 0.342),
+        fontsize=8.2,
         color="#0f766e",
         fontweight="bold",
         arrowprops={"arrowstyle": "->", "color": "#0f766e", "lw": 1.0},
     )
     ax1.annotate(
-        "SFT crossover (48:00):\nchat_val 0.810 -> 0.478\nstory val 0.482 -> 0.555",
-        xy=(48.4, 0.525),
-        xytext=(21.5, 0.93),
-        fontsize=8.2,
+        "48:00 SFT switch (400 MB):\nchat_val 0.785 -> 0.349\nstory val 0.425 -> 0.482",
+        xy=(48.6, 0.369),
+        xytext=(19.5, 0.94),
+        fontsize=8.1,
         color="#9a3412",
         bbox={"boxstyle": "round,pad=0.32", "fc": "#fff7ed", "ec": "#fdba74", "lw": 0.85},
         arrowprops={"arrowstyle": "->", "color": "#c2410c", "lw": 1.0},
     )
 
     ax1.grid(True, alpha=0.24)
-    ax1.legend(loc="upper right", fontsize=8.2, framealpha=0.96)
+    ax1.legend(loc="upper right", fontsize=7.9, framealpha=0.96)
 
-    ax2.plot(mins, lrs, color="#1d4ed8", lw=1.9)
+    ax2.plot(mins_v, lrs_v, color="#1d4ed8", lw=1.9)
     ax2.set_ylabel("LR (x 1e-3)", fontsize=9.3)
     ax2.set_xlabel("Wall-clock training time on Apple M3 Ultra (minutes)", fontsize=9.6)
     ax2.set_ylim(0.0, 3.35)
@@ -244,7 +323,6 @@ def _wrap_turn_lines(text: str, width: int = 92) -> list[tuple[int, int]]:
             lines.append((i, cut))
             i = cut
         else:
-            # Include trailing space inside line slice so seam positions map 1-to-1
             lines.append((i, cut + 1))
             i = cut + 1
     return lines
@@ -255,6 +333,12 @@ def render_provenance_figure(
     out_png: Path,
     *,
     cols: int = 92,
+    title: str = "Unedited first REPL session — verbatim training-data span length & splice seams",
+    subtitle: str = (
+        "Every character of Baby's 6 replies shaded by the longest verbatim substring in train.u16.bin "
+        "(21,485,036 chars, 45.2 passes);\nvertical ticks mark greedy LZ77 splice boundaries where zero training stories continue."
+    ),
+    red_legend: str = ">= 48 chars (verbatim run; Turn 1 = 81c)",
 ) -> Path:
     """Render an unedited multi-turn transcript where every character is shaded by
     the exact length of the longest verbatim training-set substring covering it,
@@ -267,7 +351,7 @@ def render_provenance_figure(
 
     wrapped_turns = [(u, r, rep, _wrap_turn_lines(r, width=cols)) for u, r, rep in turns]
     total_units = 4.9 + sum(1.45 + 1.05 * len(w) + 0.65 for _, _, _, w in wrapped_turns)
-    fig_h = max(7.4, 0.258 * total_units)
+    fig_h = max(4.8, 0.258 * total_units)
 
     fig, ax = plt.subplots(figsize=(11.4, fig_h), dpi=180)
     fig.patch.set_facecolor("white")
@@ -280,7 +364,6 @@ def render_provenance_figure(
     mono_family = "DejaVu Sans Mono"
     font_size = 8.6
 
-    # Measure exact monospace character advance width AFTER final subplots_adjust
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     inv = ax.transData.inverted()
@@ -294,13 +377,12 @@ def render_provenance_figure(
     line_h = max(0.80, (y_top - y_bot) * 1.35)
     x0 = 0.028
 
-    # Title + 2-line wrapped subtitle + color legend
     y_cur = total_units - 0.65
     ax.text(
         x0,
         y_cur,
-        "Unedited first REPL session — verbatim training-data span length & splice seams",
-        fontsize=11.8,
+        title,
+        fontsize=11.6,
         fontweight="bold",
         color="#0f172a",
         va="top",
@@ -309,21 +391,19 @@ def render_provenance_figure(
     ax.text(
         x0,
         y_cur,
-        "Every character of Baby's 6 replies shaded by the longest verbatim substring in train.u16.bin "
-        "(21,485,036 chars, 45.2 passes);\nvertical ticks mark greedy LZ77 splice boundaries where zero training stories continue.",
-        fontsize=8.2,
+        subtitle,
+        fontsize=8.1,
         color="#475569",
         va="top",
         linespacing=1.32,
     )
 
-    # Legend pills
     y_cur -= 1.62
     legend_items = [
         ("#f1f5f9", "#cbd5e1", "< 20 chars (short glue / novel seam)"),
         ("#dbeafe", "#93c5fd", "20-31 chars (common phrase)"),
         ("#fde68a", "#f59e0b", "32-47 chars (single-story clause)"),
-        ("#fecaca", "#ef4444", ">= 48 chars (verbatim run; Turn 1 = 81c)"),
+        ("#fecaca", "#ef4444", red_legend),
     ]
     lx = x0
     for bg, ec, lbl in legend_items:
@@ -398,7 +478,6 @@ def render_provenance_figure(
             line_str = reply[s_i:e_i]
             vis_str = line_str.rstrip(" ")
 
-            # Render crisp monospace text slice and measure exact glyph span
             txt_obj = ax.text(
                 x_text,
                 y_cur,
@@ -445,7 +524,6 @@ def render_provenance_figure(
                         )
                 col = run_end
 
-            # Draw vertical greedy LZ77 splice ticks `|` between factors
             tick_h = line_h * 0.80
             for idx_pos in range(s_i, e_i):
                 if idx_pos in seam_starts:
@@ -467,21 +545,54 @@ def render_provenance_figure(
     return out_png
 
 
-# Embedded verified provenance reports for clean checkouts without gitignored shards
 FALLBACK_PROVENANCE_JSON = REPO_ROOT / "experiments" / "chat_r2_08_provenance.json"
+FALLBACK_PROVENANCE_400MB_JSON = REPO_ROOT / "experiments" / "chat_r2_08_400mb_provenance.json"
+
+
+def _deserialize_reports(json_path: Path) -> list[tuple[str, str, ProvenanceReport]]:
+    raw_list = json.loads(json_path.read_text(encoding="utf-8"))
+    out: list[tuple[str, str, ProvenanceReport]] = []
+    for item in raw_list:
+        rep = ProvenanceReport(
+            text=item["reply"],
+            corpus_chars=int(item["corpus_chars"]),
+            lcs_length=int(item["lcs_length"]),
+            lcs_text=item["lcs_text"],
+            novel_16_ratio=float(item["novel_16_ratio"]),
+            novel_32_ratio=float(item["novel_32_ratio"]),
+            char_max_span=tuple(int(x) for x in item["char_max_span"]),
+            factors=tuple(
+                ProvenanceFactor(
+                    start=int(f["start"]),
+                    end=int(f["end"]),
+                    length=int(f["length"]),
+                    count=int(f["count"]),
+                    text=f["text"],
+                )
+                for f in item["factors"]
+            ),
+        )
+        out.append((item["user"], item["reply"], rep))
+    return out
 
 
 def compute_or_load_session_reports(
     shards_dir: Path,
+    turns: tuple[tuple[str, str], ...],
+    fallback_json: Path,
     *,
+    prefer_cached: bool = True,
     save_json: bool = True,
 ) -> list[tuple[str, str, ProvenanceReport]]:
+    if prefer_cached and fallback_json.exists():
+        return _deserialize_reports(fallback_json)
+
     corpus_flat = load_training_corpus_flat(shards_dir)
     if corpus_flat is not None:
         cache: dict[str, int] = {}
         out: list[tuple[str, str, ProvenanceReport]] = []
         serial: list[dict] = []
-        for u_msg, reply in UNEDITED_REPL_TURNS:
+        for u_msg, reply in turns:
             rep = trace_text_provenance(reply, corpus_flat, count_cache=cache)
             out.append((u_msg, reply, rep))
             serial.append(
@@ -507,37 +618,14 @@ def compute_or_load_session_reports(
                 }
             )
         if save_json:
-            FALLBACK_PROVENANCE_JSON.write_text(json.dumps(serial, indent=2) + "\n", encoding="utf-8")
+            fallback_json.write_text(json.dumps(serial, indent=2) + "\n", encoding="utf-8")
         return out
 
-    if FALLBACK_PROVENANCE_JSON.exists():
-        raw_list = json.loads(FALLBACK_PROVENANCE_JSON.read_text(encoding="utf-8"))
-        out = []
-        for item in raw_list:
-            rep = ProvenanceReport(
-                text=item["reply"],
-                corpus_chars=int(item["corpus_chars"]),
-                lcs_length=int(item["lcs_length"]),
-                lcs_text=item["lcs_text"],
-                novel_16_ratio=float(item["novel_16_ratio"]),
-                novel_32_ratio=float(item["novel_32_ratio"]),
-                char_max_span=tuple(int(x) for x in item["char_max_span"]),
-                factors=tuple(
-                    ProvenanceFactor(
-                        start=int(f["start"]),
-                        end=int(f["end"]),
-                        length=int(f["length"]),
-                        count=int(f["count"]),
-                        text=f["text"],
-                    )
-                    for f in item["factors"]
-                ),
-            )
-            out.append((item["user"], item["reply"], rep))
-        return out
+    if fallback_json.exists():
+        return _deserialize_reports(fallback_json)
 
     raise FileNotFoundError(
-        f"Neither {shards_dir / 'train.u16.bin'} nor {FALLBACK_PROVENANCE_JSON} was found."
+        f"Neither {shards_dir / 'train.u16.bin'} nor {fallback_json} was found."
     )
 
 
@@ -546,24 +634,40 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--shards",
         default=str(REPO_ROOT / "artifacts" / "chat_r2_08" / "shards_v1024"),
-        help="Prepared chat shard directory containing train.u16.bin and bpe.json",
+        help="Prepared valid-split shard directory",
+    )
+    ap.add_argument(
+        "--shards-400mb",
+        default=str(REPO_ROOT / "artifacts" / "chat_r2_08" / "shards_train_400mb_v1024"),
+        help="Prepared 400 MB train-split shard directory",
     )
     ap.add_argument(
         "--ckpt",
         default=str(REPO_ROOT / "checkpoints" / "chat_r2_08"),
-        help="Checkpoint directory containing training history",
+        help="Valid-split checkpoint directory",
     )
+    ap.add_argument(
+        "--ckpt-400mb",
+        default=str(REPO_ROOT / "checkpoints" / "chat_r2_08_train"),
+        help="400 MB train-split checkpoint directory",
+    )
+    ap.add_argument("--recompute", action="store_true", help="Re-scan raw shards even when cached JSON exists")
     ap.add_argument("--text", default=None, help="Optional custom generated string to trace against --shards")
     ap.add_argument("--markdown", action="store_true", help="Print GitHub-safe inline Markdown splice markup")
     ap.add_argument(
         "--curve-out",
         default=str(REPO_ROOT / "figures" / "chat_r2_08_curve.png"),
-        help="Output PNG for 1-hour training curve",
+        help="Output PNG for 1-hour training curve comparison",
     )
     ap.add_argument(
         "--prov-out",
         default=str(REPO_ROOT / "figures" / "chat_r2_08_provenance.png"),
-        help="Output PNG for verbatim training-data provenance ribbon",
+        help="Output PNG for 22.5 MB valid-split verbatim provenance ribbon",
+    )
+    ap.add_argument(
+        "--prov-400mb-out",
+        default=str(REPO_ROOT / "figures" / "chat_r2_08_400mb_provenance.png"),
+        help="Output PNG for 400 MB train-split verbatim provenance ribbon",
     )
     args = ap.parse_args(argv)
 
@@ -579,19 +683,46 @@ def main(argv: list[str] | None = None) -> int:
             print(format_provenance_terminal(rep))
         return 0
 
-    session = compute_or_load_session_reports(shards_dir)
-    for idx, (u_msg, _, rep) in enumerate(session, 1):
-        print(f"=== Turn {idx}: You > {u_msg} ===")
-        if args.markdown:
-            print(format_provenance_markdown(rep))
-        else:
-            print(format_provenance_terminal(rep))
+    session_valid = compute_or_load_session_reports(
+        shards_dir,
+        UNEDITED_REPL_TURNS,
+        FALLBACK_PROVENANCE_JSON,
+        prefer_cached=not args.recompute,
+    )
+    session_400 = compute_or_load_session_reports(
+        Path(args.shards_400mb),
+        UNEDITED_REPL_TURNS_400MB,
+        FALLBACK_PROVENANCE_400MB_JSON,
+        prefer_cached=not args.recompute,
+    )
+
+    print("=== 22.5 MB valid split (45.2 passes) ===")
+    for idx, (u_msg, _, rep) in enumerate(session_valid, 1):
+        print(f"--- Turn {idx}: You > {u_msg} ---")
+        print(format_provenance_markdown(rep) if args.markdown else format_provenance_terminal(rep))
         print()
 
-    c_png = render_annotated_curve(Path(args.ckpt), Path(args.curve_out))
-    p_png = render_provenance_figure(session, Path(args.prov_out))
-    print(f"Wrote curve figure      -> {c_png}")
-    print(f"Wrote provenance figure -> {p_png}")
+    print("=== 400 MB train slice (2.41 passes) ===")
+    for idx, (u_msg, _, rep) in enumerate(session_400, 1):
+        print(f"--- Turn {idx}: You > {u_msg} ---")
+        print(format_provenance_markdown(rep) if args.markdown else format_provenance_terminal(rep))
+        print()
+
+    c_png = render_annotated_curve(Path(args.ckpt), Path(args.ckpt_400mb), Path(args.curve_out))
+    p_png = render_provenance_figure(session_valid, Path(args.prov_out))
+    p4_png = render_provenance_figure(
+        session_400,
+        Path(args.prov_400mb_out),
+        title="400 MB train slice (2.41 passes, 487,320 stories) — verbatim training-data spans & splice seams",
+        subtitle=(
+            "Shaded against all 392,032,038 training chars (2.41 passes). Control check against the UNSEEN 21.5M valid split finds the\n"
+            "same 68c & 63c stock TinyStories sentences ('...little boy named Tim...', '...But then, something unexpected happened!...')."
+        ),
+        red_legend=">= 48 chars (modal TinyStories template; also in unseen valid)",
+    )
+    print(f"Wrote curve figure          -> {c_png}")
+    print(f"Wrote valid provenance fig  -> {p_png}")
+    print(f"Wrote 400MB provenance fig  -> {p4_png}")
     return 0
 
 
