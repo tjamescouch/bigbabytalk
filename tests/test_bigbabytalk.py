@@ -1921,7 +1921,6 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         to `< 1e-5` in float32, round-trips parameter shapes cleanly, and `variant_loc_audit`
         computes deterministic unified-diff line counts across `.sel`, MLX, and PyTorch.
         """
-        import torch
         from bigbabytalk.chat import forward_r2_08_numpy, init_r2_08_params
         from experiments.bench_stack_baseline import TorchR208Model, variant_loc_audit
 
@@ -1931,6 +1930,11 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         self.assertEqual(loc["sel"]["removed_lines"], 3)
         self.assertLess(loc["sel"]["total_lines_after"], loc["pytorch"]["total_lines_after"])
         self.assertLess(loc["sel"]["total_lines_after"], loc["mlx"]["total_lines_after"])
+
+        try:
+            import torch
+        except ImportError:
+            return
 
         small_spec = replace(get_rung("tiny"), L=12, DM=16, DK=4, NH=2, DH=24, NL=2)
         p0 = init_r2_08_params(small_spec, 32, seed=19)

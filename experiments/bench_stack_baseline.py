@@ -33,9 +33,15 @@ import tempfile
 import time
 
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover - pure-NumPy CI runners
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -296,10 +302,15 @@ def variant_loc_audit() -> dict[str, dict[str, int]]:
 
 # ------------------------------------------------------------------ 2. Matched `r2_08` PyTorch Module
 
-class TorchR208Model(nn.Module):
+_BaseNNModule = nn.Module if nn is not None else object
+
+
+class TorchR208Model(_BaseNNModule):  # type: ignore[misc]
     """Exact PyTorch `r2_08` (`ALiBi + RMSNorm + SwiGLU`) matching `render_r2_08_sel()`."""
 
-    def __init__(self, init_params: dict[str, np.ndarray], L: int, device: torch.device) -> None:
+    def __init__(self, init_params: dict[str, np.ndarray], L: int, device) -> None:
+        if torch is None or nn is None:
+            raise RuntimeError("PyTorch is required to instantiate TorchR208Model")
         super().__init__()
         self.nl = sum(1 for k in init_params if k.startswith("attn") and k.endswith(".Wq"))
         nh, dk, dm = init_params["attn0.Wq"].shape
