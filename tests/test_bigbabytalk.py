@@ -872,6 +872,9 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         blocks = synthesize_story_chat_blocks(sample_stories, seed=3)
         self.assertGreaterEqual(len(blocks), 35)
         self.assertTrue(any("User:" in b and "Baby:" in b and CHAT_END_TAG in b for b in blocks))
+        joined_blocks = "\n".join(blocks).lower()
+        for banned in ("selection calculus", "transformer", "alibi", "rmsnorm", "swiglu", "i am baby"):
+            self.assertNotIn(banned, joined_blocks)
 
         p0, s0, lr0 = wsd3_phase_and_lr(0.01, 3e-3)
         p1, s1, lr1 = wsd3_phase_and_lr(0.30, 3e-3)

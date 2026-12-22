@@ -8,7 +8,7 @@ Key capabilities:
      story sets, and trains a byte-level BPE tokenizer strictly on `train`.
   2. Synthesizes a deterministic conversational **Story-Chat SFT** shard
      (`User: ...\nBaby: ...\n<|end|>`) directly from the training stories
-     (greetings, persona Q&A, topic/character story requests, 2-turn cliffhanger
+     (short greetings, topic/character story requests, 2-turn cliffhanger
      continuations, comprehension follow-ups) with zero external API calls.
   3. Trains the 1-page Selection Calculus `alibi_rmsnorm_swiglu` (`.sel`) model
      for a wall-clock target (`--minutes 60` by default) across two phases:
@@ -578,22 +578,22 @@ _STORY_PROMPT_TEMPLATES: tuple[str, ...] = (
 _GREETING_PAIRS: tuple[tuple[str, str], ...] = (
     (
         "Hi!",
-        "Hi there! I am Baby, a tiny Selection Calculus storyteller. What kind of story would you like to hear?",
+        "Hi there! What kind of story would you like to hear?",
     ),
     (
-        "Hello! Who are you?",
-        "Hello! I am Baby, a small transformer written in one page of Selection Calculus and trained on stories. Ask me for a story about any animal, friend, or adventure!",
+        "Hello!",
+        "Hello! Ask me for a story about any animal, friend, or adventure.",
     ),
     (
         "How are you today?",
-        "I am doing great and ready to tell stories! Give me a character, an animal, or an opening line to continue.",
+        "I am doing well and ready to tell a story! Give me a character, an animal, or an opening line to continue.",
     ),
     (
         "What can we talk about?",
-        "We can make up stories together, continue a story from your opening sentence, or chat about what happened to the characters!",
+        "We can make up stories together, continue a story from your opening sentence, or talk about what happened to the characters.",
     ),
     (
-        "Hey Baby!",
+        "Hey!",
         "Hey! Tell me who should be in our next story, or ask me to surprise you with one.",
     ),
     (
@@ -701,26 +701,6 @@ def synthesize_story_chat_blocks(stories: list[str], *, seed: int = 0) -> list[s
             blocks.append(
                 f"User: {req}\nBaby: {clean_story}\nUser: {q_follow}\nBaby: {ending}\n{CHAT_END_TAG}"
             )
-
-    # Also add standalone friendly short chat exchanges (greetings / goodnight / thanks)
-    short_Dialogues = [
-        (
-            "User: Thank you! That was a cute story.\n"
-            f"Baby: You are very welcome! Ask me anytime you want another story.\n{CHAT_END_TAG}"
-        ),
-        (
-            "User: Goodnight Baby!\n"
-            f"Baby: Goodnight! Sleep tight and dream of fun adventures.\n{CHAT_END_TAG}"
-        ),
-        (
-            "User: Tell me about yourself.\n"
-            "Baby: I am Baby, a compact transformer written in Selection Calculus with ALiBi attention, "
-            f"RMSNorm, and SwiGLU layers. I love making up short stories and chatting with you!\n{CHAT_END_TAG}"
-        ),
-    ]
-    stride = max(1, len(blocks) // max(1, len(short_Dialogues) * 16))
-    for k in range(0, len(blocks), stride):
-        blocks.insert(k, short_Dialogues[(k // stride) % len(short_Dialogues)])
 
     return blocks
 
