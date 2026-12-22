@@ -805,3 +805,174 @@ class ContinualGRPOTrainer:
             "current_val_nats_per_char": self.current_val_nats_per_char,
             "trust_ceiling_nats_per_char": self.baseline_val_nats_per_char + self.cfg.max_val_degradation_nats,
         }
+
+
+def infer_r2_08_spec_from_params(
+    params: dict[str, np.ndarray],
+    *,
+    context_tokens: int = 192,
+    meta: dict | None = None,
+) -> RungSpec:
+    """Reconstruct a `RungSpec` matching a loaded `r2_08` parameter dictionary."""
+    info = meta or {}
+    L = int(context_tokens or info.get("L", 192))
+    DM = int(params["embed0.Em"].shape[1])
+    NH = int(params["attn0.Wq"].shape[0])
+    DK = int(params["attn0.Wq"].shape[1])
+    dhg = int(params["ffn0.Wg"].shape[0])
+    DH = int(info.get("DH") or round(1.5 * float(dhg)))
+    NL = sum(1 for k in params if k.startswith("attn") and k.endswith(".Wq"))
+    batch = int(info.get("batch", 16))
+    peak_lr = float(info.get("peak_lr", 1e-3))
+    return RungSpec(
+        name=str(info.get("preset", "chat_rl")),
+        stage="continual_rl",
+        L=L,
+        DM=DM,
+        DK=DK,
+        NH=NH,
+        DH=DH,
+        NL=NL,
+        lr=peak_lr,
+        weight_decay=0.01,
+        grad_clip=1.0,
+        batch=batch,
+        passes=1.0,
+        target_chars=L * batch * 64,
+        warmup_steps=0,
+        dtype="f32",
+        predicted_nats=0.9,
+        gate_rule="continual predictive-sentiment GRPO",
+    )
+
+
+def build_continual_rl_trainer_from_bundle(
+    params: dict[str, np.ndarray],
+    bpe: BPETokenizer,
+    *,
+    context_tokens: int = 192,
+    meta: dict | None = None,
+    ckpt_dir: Path | None = None,
+    cfg: ContinualRLConfig = ContinualRLConfig(),
+    backend: str = "auto",
+    sel2metal_bin: str | None = None,
+    eval_windows: int = 32,
+    require_chat_sft: bool = True,
+    seed: int = 0,
+) -> ContinualGRPOTrainer:
+    """Build a ready-to-run `ContinualGRPOTrainer` from a loaded chat bundle.
+
+    Enforces native-dialogue hygiene (`require_chat_sft=True`): refuses to wrap
+    raw prose checkpoints (`has_chat_sft=False`) in synthetic `User:`/`Baby:` RL.
+    """
+    import os
+    from .checkpoint import latest_checkpoint_path, load_checkpoint
+    from .corpus import make_eval_windows
+    from .instruct_corpora import OASST2_FILENAME
+    from .sentiment import OASST2SentimentProbe
+
+    info = dict(meta or {})
+    has_chat = (
+        bool(info["has_chat_sft"])
+        if "has_chat_sft" in info
+        else bool(info.get("chat_val_tail_nats_per_char") is not None)
+    )
+    if require_chat_sft and not has_chat:
+        raise ValueError(
+            "Continual User:/Baby: GRPO requires a native dialogue-trained checkpoint "
+            "(--corpus oasst2, --corpus simplewiki, or custom --input with native User:/Baby: turns)."
+        )
+
+    spec = infer_r2_08_spec_from_params(params, context_tokens=context_tokens, meta=info)
+    opt_m: dict[str, np.ndarray] = {}
+    opt_v: dict[str, np.ndarray] = {}
+    cur_step = int(info.get("step", 0))
+    if ckpt_dir is not None and latest_checkpoint_path(Path(ckpt_dir)) is not None:
+        st = load_checkpoint(Path(ckpt_dir))
+        opt_m = st.opt_m
+        opt_v = st.opt_v
+        cur_step = st.step
+
+    anchor_stream: np.ndarray | None = None
+    X_val: np.ndarray | None = None
+    Y_val: np.ndarray | None = None
+    shards_dir_s = info.get("shards_dir")
+    if shards_dir_s:
+        sdir = Path(str(shards_dir_s))
+        for tr_name in ("chat_train.u16.bin", "train.u16.bin"):
+            tr_p = sdir / tr_name
+            if tr_p.exists() and tr_p.stat().st_size >= (spec.L + 4) * 2:
+                n_tok = tr_p.stat().st_size // 2
+                anchor_stream = np.memmap(tr_p, dtype=np.uint16, mode="r", shape=(n_tok,))
+                break
+        for va_name in ("chat_val.u16.bin", "val.u16.bin"):
+            va_p = sdir / va_name
+            if va_p.exists() and va_p.stat().st_size >= (spec.L + 2) * 2:
+                n_vtok = va_p.stat().st_size // 2
+                va_mm = np.memmap(va_p, dtype=np.uint16, mode="r", shape=(n_vtok,))
+                X_val, Y_val = make_eval_windows(
+                    va_mm, spec.L, max_windows=max(4, int(eval_windows)), stride=spec.L2
+                )
+                break
+
+    if (X_val is None or Y_val is None) and anchor_stream is not None:
+        X_val, Y_val = make_eval_windows(
+            anchor_stream, spec.L, max_windows=max(4, min(16, int(eval_windows))), stride=spec.L2
+        )
+    if X_val is None or Y_val is None:
+        # Standalone checkpoint fallback when original token shards were moved
+        fallback_dialogue = (
+            "User: Hello, can you explain how a compass works?\n"
+            "Baby: A compass needle is a small magnet that aligns with Earth's magnetic field.\n"
+            "User: Thank you, that makes sense!\n"
+            "Baby: You are welcome! Feel free to ask another question.<|end|>\n\n"
+        ) * max(4, (spec.L // 16) + 2)
+        fb_ids = bpe.encode(fallback_dialogue).astype(np.uint16)
+        X_val, Y_val = make_eval_windows(fb_ids, spec.L, max_windows=4, stride=max(1, spec.L2))
+
+    # Load or fit cached Apache-2.0 OASST2 human-label probe if OASST2 is already present locally
+    probe: OASST2SentimentProbe | None = None
+    probe_cache = (Path(ckpt_dir) / "oasst2_sentiment_probe.npz") if ckpt_dir is not None else None
+    if probe_cache is not None and probe_cache.exists():
+        try:
+            cand = OASST2SentimentProbe.load(probe_cache)
+            if int(cand.weights.shape[0]) == spec.DM:
+                probe = cand
+        except Exception:
+            probe = None
+    if probe is None:
+        cache_root = Path(os.environ.get("SEL_DATA_DIR", str(Path.home() / ".cache" / "sel"))).expanduser()
+        oasst_gz = cache_root / OASST2_FILENAME
+        if oasst_gz.exists():
+            try:
+                probe = OASST2SentimentProbe.fit_from_oasst2_gz(oasst_gz, params, bpe, max_samples=512)
+                if probe_cache is not None:
+                    probe.save(probe_cache)
+            except Exception:
+                probe = None
+
+    scorer = UserSentimentScorer(
+        probe=probe,
+        params=params,
+        bpe=bpe,
+        deadzone=cfg.sentiment_deadzone,
+    )
+    return ContinualGRPOTrainer(
+        spec=spec,
+        params=params,
+        bpe=bpe,
+        X_val=X_val,
+        Y_val=Y_val,
+        anchor_stream=anchor_stream,
+        opt_m=opt_m,
+        opt_v=opt_v,
+        cur_step=cur_step,
+        cfg=cfg,
+        sentiment_scorer=scorer,
+        ckpt_dir=ckpt_dir,
+        ckpt_extra=info,
+        backend=backend,
+        sel2metal_bin=sel2metal_bin,
+        seed=seed,
+    )
+
