@@ -823,11 +823,10 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
     def test_chat_kv_cache_parity_and_sft_synthesis(self) -> None:
         from bigbabytalk.chat import (
             ALiBiSwiGLUDecoder,
-            CHAT_END_TAG,
+            _has_native_chat_turns,
             forward_r2_08_numpy,
             init_r2_08_params,
             render_r2_08_sel,
-            synthesize_story_chat_blocks,
             wsd3_phase_and_lr,
         )
         from experiments.sweep_sel2metal import forward_variant_numpy, render_sel_variant
@@ -859,28 +858,20 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                 err_msg=f"KV-cache mismatch at token index {pos}",
             )
 
-        # 3. Story-Chat SFT block synthesis & WSD-3 schedule transitions
-        sample_stories = [
-            (
-                f"Once upon a time, there was a brave little frog named Pip. "
-                f"Pip hopped down to the quiet pond with his friend Lily on day {k}. "
-                f"They found a shiny red boat under the willow tree. "
-                f"At sunset, Pip and Lily sailed home happily together."
-            )
-            for k in range(40)
-        ]
-        blocks = synthesize_story_chat_blocks(sample_stories, seed=3)
-        self.assertGreaterEqual(len(blocks), 35)
-        self.assertTrue(any("User:" in b and "Baby:" in b and CHAT_END_TAG in b for b in blocks))
+        # 3. Native dialogue detection & WSD-3 schedule transitions (chat vs pure prose)
+        self.assertFalse(_has_native_chat_turns("Once upon a time, there was a brave little frog."))
+        self.assertTrue(_has_native_chat_turns("User: Why does ice float?\nBaby: Ice is less dense than liquid water."))
 
-        p0, s0, lr0 = wsd3_phase_and_lr(0.01, 3e-3)
-        p1, s1, lr1 = wsd3_phase_and_lr(0.30, 3e-3)
-        p2, s2, lr2 = wsd3_phase_and_lr(0.72, 3e-3)
-        p3, s3, lr3 = wsd3_phase_and_lr(0.95, 3e-3)
+        p0, s0, lr0 = wsd3_phase_and_lr(0.01, 3e-3, has_chat_sft=True)
+        p1, s1, lr1 = wsd3_phase_and_lr(0.30, 3e-3, has_chat_sft=True)
+        p2, s2, lr2 = wsd3_phase_and_lr(0.72, 3e-3, has_chat_sft=True)
+        p3, s3, lr3 = wsd3_phase_and_lr(0.95, 3e-3, has_chat_sft=True)
+        p3_raw, s3_raw, lr3_raw = wsd3_phase_and_lr(0.95, 3e-3, has_chat_sft=False)
         self.assertEqual((p0, s0), ("pretrain", "P1-warmup"))
         self.assertEqual((p1, s1, lr1), ("pretrain", "P1-peak", 3e-3))
         self.assertEqual((p2, s2), ("pretrain", "P1-cool"))
         self.assertEqual((p3, s3), ("chat_sft", "P2-chat-sft"))
+        self.assertEqual((p3_raw, s3_raw, lr3_raw), ("pretrain", "P1-cosine", lr3))
         self.assertLess(lr0, lr1)
         self.assertLess(lr2, lr1)
         self.assertLess(lr3, lr2)
@@ -921,6 +912,8 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                 seed=5,
             )
             self.assertEqual(summary.step, 6)
+            self.assertFalse(ws.has_chat_sft)
+            self.assertIsNone(ws.chat_train_bin)
             self.assertTrue((td_p / "ckpt" / "bpe.json").exists())
             self.assertTrue((td_p / "ckpt" / "bpe_alibi_rmsnorm_swiglu.sel").exists())
             self.assertTrue((td_p / "ckpt" / "summary.json").exists())
@@ -928,12 +921,14 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
 
             loaded_p, loaded_bpe, meta = load_chat_bundle(td_p / "ckpt")
             self.assertEqual(meta["step"], 6)
+            self.assertFalse(meta["has_chat_sft"])
             self.assertEqual(loaded_bpe.vocab_size, ws.bpe.vocab_size)
             for k in params:
                 np.testing.assert_allclose(params[k], loaded_p[k], atol=1e-6, rtol=1e-6)
 
+            # Plain story checkpoint opens in raw completion mode (`Prompt >`), with `/chat` optional
             fake_in = io.StringIO(
-                "/temp 0.65\nHi! Tell me a story.\n/raw Once upon a time, \n/reset\n/quit\n"
+                "/temp 0.65\nOnce upon a time,\n/chat\nHi!\n/raw\n/reset\n/quit\n"
             )
             fake_out = io.StringIO()
             run_chat_repl(
@@ -946,9 +941,13 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                 out_stream=fake_out,
             )
             transcript = fake_out.getvalue()
-            self.assertIn("Baby Chat (r2_08: ALiBi + RMSNorm + SwiGLU", transcript)
+            self.assertIn("Baby REPL (r2_08: ALiBi + RMSNorm + SwiGLU", transcript)
+            self.assertIn("mode: raw completion", transcript)
+            self.assertIn("Prompt > ", transcript)
             self.assertIn("[temperature = 0.65]", transcript)
+            self.assertIn("[mode = chat (User:/Baby:)]", transcript)
             self.assertIn("Baby > ", transcript)
+            self.assertIn("[mode = raw completion]", transcript)
             self.assertIn("[chat history cleared]", transcript)
             self.assertIn("Bye!", transcript)
 
@@ -1090,6 +1089,142 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         transcript = out.getvalue()
         self.assertIn("[trace] len=", transcript)
         self.assertIn("greedy verbatim factors", transcript)
+
+    def test_license_clean_instruct_corpora_offline(self) -> None:
+        import bz2
+        import gzip
+        import json
+        import os
+        from bigbabytalk.chat import prepare_chat_workspace
+        from bigbabytalk.instruct_corpora import (
+            OASST2_FILENAME,
+            clean_simplewiki_wikitext,
+            iter_simplewiki_articles_bz2,
+            parse_dolly_jsonl,
+            parse_oasst2_trees_gz,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cache_dir = td_p / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            oasst_gz = cache_dir / OASST2_FILENAME
+
+            trees = []
+            for idx in range(24):
+                trees.append(
+                    {
+                        "message_tree_id": f"tree_{idx:03d}",
+                        "prompt": {
+                            "message_id": f"p_{idx}",
+                            "role": "prompter",
+                            "lang": "en",
+                            "deleted": False,
+                            "synthetic": False,
+                            "review_result": True,
+                            "text": f"Why does ice float on liquid water in experiment {idx}?",
+                            "replies": [
+                                {
+                                    "message_id": f"a_{idx}_0",
+                                    "role": "assistant",
+                                    "lang": "en",
+                                    "rank": 0,
+                                    "deleted": False,
+                                    "synthetic": False,
+                                    "review_result": True,
+                                    "text": (
+                                        f"Ice forms a hydrogen-bonded crystal lattice that is less dense than "
+                                        f"liquid water, so buoyancy pushes block {idx} upward."
+                                    ),
+                                    "replies": [],
+                                },
+                                {
+                                    "message_id": f"a_{idx}_syn",
+                                    "role": "assistant",
+                                    "lang": "en",
+                                    "rank": 1,
+                                    "deleted": False,
+                                    "synthetic": True,
+                                    "review_result": True,
+                                    "text": "SYNTHETIC_SHOULD_BE_DROPPED",
+                                    "replies": [],
+                                },
+                            ],
+                        },
+                    }
+                )
+
+            with gzip.open(oasst_gz, "wt", encoding="utf-8") as gz_f:
+                for tr in trees:
+                    gz_f.write(json.dumps(tr) + "\n")
+
+            parsed = parse_oasst2_trees_gz(oasst_gz, lang="en")
+            self.assertEqual(len(parsed), 24)
+            for b in parsed:
+                self.assertNotIn("SYNTHETIC_SHOULD_BE_DROPPED", b.primary_dialogue)
+                for ex in b.extra_dialogues:
+                    self.assertNotIn("SYNTHETIC_SHOULD_BE_DROPPED", ex)
+
+            # Verify Dolly-15k reading-comprehension formatting
+            dolly_p = td_p / "dolly.jsonl"
+            dolly_p.write_text(
+                json.dumps(
+                    {
+                        "instruction": "Which planet is closer to the Sun?",
+                        "context": "Mercury orbits at 0.39 AU while Mars orbits at 1.52 AU.",
+                        "response": "Mercury is closer to the Sun than Mars.",
+                        "category": "closed_qa",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            d_blocks = parse_dolly_jsonl(dolly_p)
+            self.assertEqual(len(d_blocks), 1)
+            self.assertIn("Context: Mercury orbits", d_blocks[0])
+            self.assertIn("Question: Which planet", d_blocks[0])
+
+            # Verify SimpleWiki .xml.bz2 streaming wikitext cleaner
+            wiki_xml = (
+                "<mediawiki><page><title>Gravity</title><ns>0</ns><revision><text>"
+                "{{Infobox science|field=Physics}} '''Gravity''' is a natural [[Force|force]] that pulls objects "
+                "with [[mass]] toward one another. On [[Earth]], gravity gives weight to physical objects and "
+                "causes the [[Moon]] to stay in orbit around the planet every month. "
+                "== References ==\n* ref"
+                "</text></revision></page>"
+                "<page><title>RedirectPage</title><ns>0</ns><redirect title='Gravity'/>"
+                "<revision><text>#REDIRECT [[Gravity]]</text></revision></page></mediawiki>"
+            )
+            wiki_bz2 = td_p / "simplewiki.xml.bz2"
+            with bz2.open(wiki_bz2, "wb") as bf:
+                bf.write(wiki_xml.encode("utf-8"))
+            arts = list(iter_simplewiki_articles_bz2(wiki_bz2))
+            self.assertEqual(len(arts), 1)
+            self.assertIn("Gravity\nGravity is a natural force", arts[0])
+            self.assertNotIn("{{", arts[0])
+            self.assertNotIn("[[", arts[0])
+            self.assertIsNone(clean_simplewiki_wikitext("Stub", "#REDIRECT [[Other]]"))
+
+            # Verify end-to-end prepare_chat_workspace(--corpus oasst2) records Apache-2.0 metadata
+            prev_env = os.environ.get("SEL_DATA_DIR")
+            os.environ["SEL_DATA_DIR"] = str(cache_dir)
+            try:
+                ws = prepare_chat_workspace(
+                    work_dir=td_p / "work",
+                    vocab_size=300,
+                    corpus_tier="oasst2",
+                    seed=0,
+                )
+            finally:
+                if prev_env is None:
+                    os.environ.pop("SEL_DATA_DIR", None)
+                else:
+                    os.environ["SEL_DATA_DIR"] = prev_env
+
+            meta = json.loads((ws.work_dir / "workspace.meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["license"], "Apache-2.0")
+            self.assertTrue(meta["human_authored"])
+            self.assertFalse(meta["llm_distilled"])
 
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:

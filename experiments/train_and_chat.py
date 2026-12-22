@@ -49,9 +49,9 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--corpus",
-        choices=("valid", "train", "full"),
+        choices=("valid", "train", "full", "oasst2", "simplewiki", "instruct"),
         default="valid",
-        help="TinyStories split: 'valid' (22.5 MB, fast default) or 'train'/'full' (2.23 GB single-pass GPT-4 train split)",
+        help="Corpus: 'valid' (22.5 MB TinyStories), 'train'/'full' (2.23 GB TinyStories), 'oasst2' (100%% human multi-turn Q&A/reasoning, Apache-2.0), or 'simplewiki'/'instruct' (100%% human SimpleWiki + OASST2 + Dolly-15k, CC-BY-SA + Apache-2.0)",
     )
     ap.add_argument(
         "--max-mb",
@@ -63,7 +63,7 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
         "--minutes",
         type=float,
         default=60.0,
-        help="Total training wall-clock time in minutes (default: 60.0; 80%% TinyStories pretrain + 20%% Story-Chat SFT)",
+        help="Total training wall-clock time in minutes (default: 60.0; 80%% pretrain + 20%% native chat SFT on dialogue corpora, or 100%% pretrain + cosine cooldown on raw prose)",
     )
     ap.add_argument(
         "--steps",
@@ -126,9 +126,9 @@ def resolve_default_ckpt(ckpt_arg: str | None, corpus_arg: str) -> Path:
     if ckpt_arg is not None:
         return Path(ckpt_arg)
     tier = normalize_corpus_tier(corpus_arg)
-    if tier == "train":
-        return REPO_ROOT / "checkpoints" / "chat_r2_08_train"
-    return REPO_ROOT / "checkpoints" / "chat_r2_08"
+    if tier == "valid":
+        return REPO_ROOT / "checkpoints" / "chat_r2_08"
+    return REPO_ROOT / "checkpoints" / f"chat_r2_08_{tier}"
 
 
 def run_from_args(args: argparse.Namespace) -> int:
@@ -179,6 +179,8 @@ def run_from_args(args: argparse.Namespace) -> int:
         "test_tail_nats_per_char": summary.test_tail_nats_per_char,
         "test_tail_bpc": summary.test_tail_bpc,
         "L": spec.L,
+        "has_chat_sft": ws.has_chat_sft,
+        "shards_dir": str(ws.work_dir),
     }
     run_chat_repl(
         params,

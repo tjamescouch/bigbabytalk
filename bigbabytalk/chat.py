@@ -1,26 +1,20 @@
-"""1-hour training + interactive streaming chat harness for `bigbabytalk`'s top
+"""1-hour training + interactive streaming REPL harness for `bigbabytalk`'s top
 prototyping variant (`r2_08`: `alibi_rmsnorm_swiglu` + 3-stage WSD schedule).
 
 Key capabilities:
-  1. Auto-downloads and SHA-256 verifies the pinned 22.5 MB TinyStories corpus
-     (`TinyStoriesV2-GPT4-valid.txt`, 27,630 stories), strips all 297 frozen
-     `babytalk` validation leaks, splits into disjoint `train` / `val` / `test`
-     story sets, and trains a byte-level BPE tokenizer strictly on `train`.
-  2. Synthesizes a deterministic conversational **Story-Chat SFT** shard
-     (`User: ...\nBaby: ...\n<|end|>`) directly from the training stories
-     (greetings, persona Q&A, topic/character story requests, 2-turn cliffhanger
-     continuations, comprehension follow-ups) with zero external API calls.
+  1. Auto-downloads and SHA-256 verifies raw prose corpora (`TinyStoriesV2-GPT4`)
+     or 100%-human dialogue/Q&A corpora (`OpenAssistant/oasst2`, `SimpleWiki` +
+     `databricks-dolly-15k`), splits into disjoint `train` / `val` / `test` sets,
+     and trains a byte-level BPE tokenizer strictly on `train`.
+  2. Uses `User:` / `Baby:` chat SFT **only** when the dataset natively contains
+     dialogue turns (`oasst2`, `simplewiki`, or custom `--input` dialogue files)
+     — zero synthetic chat wrappers or pre-canned responses on raw story corpora.
   3. Trains the 1-page Selection Calculus `alibi_rmsnorm_swiglu` (`.sel`) model
-     for a wall-clock target (`--minutes 60` by default) across two phases:
-       - Phase 1 (0%..80% wall time): Raw TinyStories pretraining under WSD
-         warmup + steady peak LR (0..64%) + 0.33x first cooldown (64..80%).
-       - Phase 2 (80%..100% wall time): Story-Chat SFT cosine cooldown so the
-         exact same `.sel` model learns crisp `User:` / `Baby:` turn-taking.
-     Supports native Apple Silicon Metal (`sel2metal --backend metal-f32`),
-     PyTorch (`cuda` / `mps` / `cpu`), JAX (`jit`), `sel2metal` CPU, and NumPy.
-  4. Launches an exact KV-cached incremental float32 streaming chat REPL
-     (`> 3,000 tok/s` token generation on CPU) with rolling multi-turn context,
-     repetition penalty, nucleus (`top_p`) sampling, and `/raw` completion mode.
+     across native Apple Silicon Metal (`sel2metal --backend metal-f32`),
+     PyTorch (`cuda` / `mps` / `cpu`), JAX (`jit`), and `sel2metal` CPU.
+  4. Launches an exact KV-cached incremental float32 streaming REPL (`Prompt >`
+     raw completion for prose checkpoints, `You >` / `Baby >` chat for
+     dialogue-trained checkpoints) with `/trace` verbatim provenance inspection.
 """
 from __future__ import annotations
 
@@ -83,14 +77,28 @@ CORPUS_TIERS: dict[str, dict] = {
         "url": TINYSTORIES_URL,
         "sha256": TINYSTORIES_SHA256,
         "bytes": TINYSTORIES_EXPECTED_BYTES,
-        "label": "TinyStoriesV2-GPT4-valid (22.5 MB, ~27.6k stories)",
+        "label": "TinyStoriesV2-GPT4-valid (22.5 MB, ~27.6k stories, CDLA-Sharing-1.0)",
     },
     "train": {
         "filename": "tinystories_train.txt",
         "url": TINYSTORIES_TRAIN_URL,
         "sha256": TINYSTORIES_TRAIN_SHA256,
         "bytes": TINYSTORIES_TRAIN_EXPECTED_BYTES,
-        "label": "TinyStoriesV2-GPT4-train (2.23 GB, ~2.7M stories)",
+        "label": "TinyStoriesV2-GPT4-train (2.23 GB, ~2.7M stories, CDLA-Sharing-1.0)",
+    },
+    "oasst2": {
+        "filename": "2023-11-05_oasst2_ready.trees.jsonl.gz",
+        "url": "https://huggingface.co/datasets/OpenAssistant/oasst2",
+        "sha256": None,
+        "bytes": 54_400_000,
+        "label": "OpenAssistant OASST2 (100% human multi-turn Q&A/reasoning, Apache-2.0)",
+    },
+    "simplewiki": {
+        "filename": "simplewiki-latest-pages-articles.xml.bz2",
+        "url": "https://dumps.wikimedia.org/simplewiki/latest/",
+        "sha256": None,
+        "bytes": 362_000_000,
+        "label": "SimpleWiki + OASST2 + Dolly-15k (100% human explanatory + Q&A, CC-BY-SA + Apache-2.0)",
     },
 }
 
@@ -98,34 +106,6 @@ CHAT_END_TAG = "<|end|>"
 STOP_STRINGS: tuple[str, ...] = (CHAT_END_TAG, "\nUser:", "\nYou:")
 
 _OBJ_RE = re.compile(r"objective:\s*([-+0-9.eE]+)")
-_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
-_CAP_WORD_RE = re.compile(r"\b([A-Z][a-z]{2,11})\b")
-_WORD_RE = re.compile(r"\b([a-z]{3,12})\b")
-
-_STOP_CAP_WORDS = frozenset({
-    "The", "One", "Once", "There", "They", "Then", "When", "While", "After",
-    "Before", "Every", "Soon", "Suddenly", "Finally", "Today", "Tomorrow",
-    "Yesterday", "Sometimes", "Always", "Never", "Maybe", "Please", "Thank",
-    "Sorry", "Hello", "Yes", "But", "And", "For", "With", "From", "Into",
-    "Out", "His", "Her", "She", "Him", "Its", "Our", "Your", "Their", "This",
-    "That", "These", "Those", "What", "Where", "Why", "How", "Who", "Some",
-    "Many", "All", "Both", "Each", "Little", "Big", "Old", "New", "Good",
-    "Happy", "Sad", "Very", "Just", "Now", "Here", "Look", "Come", "Let",
-})
-
-_STORY_THEMES = (
-    "dog", "puppy", "cat", "kitten", "frog", "bird", "bear", "rabbit", "bunny",
-    "fox", "mouse", "dragon", "fish", "duck", "owl", "lion", "tiger", "monkey",
-    "turtle", "squirrel", "horse", "butterfly", "bee", "spider", "dinosaur",
-    "kite", "ball", "boat", "ship", "car", "truck", "train", "bike", "airplane",
-    "robot", "doll", "teddy", "balloon", "drum", "guitar", "book", "crayon",
-    "cake", "cookie", "apple", "ice cream", "soup", "sandwich", "candy",
-    "tree", "forest", "park", "garden", "river", "pond", "lake", "beach", "sea",
-    "mountain", "cave", "castle", "house", "school", "farm", "zoo", "bridge",
-    "box", "key", "treasure", "crown", "ring", "coin", "mirror", "hat", "coat",
-    "star", "moon", "sun", "cloud", "rain", "snow", "wind", "rainbow",
-    "magic", "princess", "prince", "king", "queen", "wizard", "fairy",
-)
 
 
 @dataclass(frozen=True)
@@ -360,8 +340,12 @@ def normalize_corpus_tier(corpus_tier: str = "valid") -> str:
     key = (corpus_tier or "valid").strip().lower()
     if key == "full":
         return "train"
+    if key == "instruct":
+        return "simplewiki"
     if key not in CORPUS_TIERS:
-        raise ValueError(f"Unknown --corpus {corpus_tier!r}; expected 'valid', 'train', or 'full'")
+        raise ValueError(
+            f"Unknown --corpus {corpus_tier!r}; expected 'valid', 'train', 'full', 'oasst2', or 'simplewiki'"
+        )
     return key
 
 
@@ -506,205 +490,13 @@ def ensure_tinystories_file(
     return target
 
 
-def _extract_story_metadata(story: str) -> tuple[list[str], list[str]]:
-    """Extract likely character names and story themes from a normalized story."""
-    # Remove sentence-initial words so regular capitalized sentence starts aren't treated as names
-    stripped_starts = re.sub(r"(?:^|(?<=[.!?]\s)|(?<=\"\s))[A-Z][a-z]+", " ", story)
-    names: list[str] = []
-    for m in _CAP_WORD_RE.finditer(stripped_starts):
-        w = m.group(1)
-        if w not in _STOP_CAP_WORDS and w not in names:
-            names.append(w)
-            if len(names) >= 3:
-                break
-
-    low = story.lower()
-    words_set = set(_WORD_RE.findall(low))
-    themes: list[str] = []
-    for th in _STORY_THEMES:
-        if (" " in th and th in low) or (th in words_set):
-            themes.append(th)
-            if len(themes) >= 3:
-                break
-    return names, themes
-
-
-def _topic_phrase(names: list[str], themes: list[str], rng: np.random.Generator) -> str:
-    if names and themes:
-        if rng.random() < 0.65:
-            return f"{names[0]} and a {themes[0]}"
-        if len(names) >= 2:
-            return f"{names[0]}, {names[1]}, and the {themes[0]}"
-        return f"a {themes[0]}"
-    if len(names) >= 2:
-        return f"{names[0]} and {names[1]}"
-    if names:
-        return f"a kid named {names[0]}"
-    if len(themes) >= 2:
-        return f"a {themes[0]} and a {themes[1]}"
-    if themes:
-        return f"a little {themes[0]}"
-    return "a playful adventure"
-
-
-_STORY_PROMPT_TEMPLATES: tuple[str, ...] = (
-    "Tell me a story about {topic}.",
-    "Can you tell me a short story about {topic}?",
-    "I want to hear a story about {topic}.",
-    "Make up a story with {topic}.",
-    "Tell me a bedtime story about {topic}.",
-    "Please tell me a story about {topic}!",
-    "Do you know a story about {topic}?",
-)
-
-_GREETING_PAIRS: tuple[tuple[str, str], ...] = (
-    (
-        "Hi!",
-        "Hi there! I am Baby, a tiny Selection Calculus storyteller. What kind of story would you like to hear?",
-    ),
-    (
-        "Hello! Who are you?",
-        "Hello! I am Baby, a small transformer written in one page of Selection Calculus and trained on stories. Ask me for a story about any animal, friend, or adventure!",
-    ),
-    (
-        "How are you today?",
-        "I am doing great and ready to tell stories! Give me a character, an animal, or an opening line to continue.",
-    ),
-    (
-        "What can we talk about?",
-        "We can make up stories together, continue a story from your opening sentence, or chat about what happened to the characters!",
-    ),
-    (
-        "Hey Baby!",
-        "Hey! Tell me who should be in our next story, or ask me to surprise you with one.",
-    ),
-    (
-        "Can you surprise me with a story?",
-        "Of course! Here is a story for you.",
-    ),
-)
-
-_SURPRISE_PROMPTS: tuple[str, ...] = (
-    "Tell me a fun story!",
-    "Surprise me with a short story.",
-    "Tell me your favorite story.",
-    "Can you tell me another story?",
-)
-
-
-def synthesize_story_chat_blocks(stories: list[str], *, seed: int = 0) -> list[str]:
-    """Deterministically transform plain TinyStories into natural multi-turn
-    `User: ...\nBaby: ...\n<|end|>` conversational blocks (plus 12% raw stories).
-    """
-    rng = np.random.default_rng(seed)
-    blocks: list[str] = []
-
-    for idx, raw_story in enumerate(stories):
-        # Collapse internal blank lines inside a single Baby turn so multi-paragraph stories flow cleanly
-        clean_story = " ".join(ln.strip() for ln in raw_story.splitlines() if ln.strip())
-        if len(clean_story) < 60:
-            continue
-
-        names, themes = _extract_story_metadata(clean_story)
-        topic = _topic_phrase(names, themes, rng)
-        sents = [s.strip() for s in _SENT_SPLIT_RE.split(clean_story) if s.strip()]
-        roll = float(rng.random())
-
-        if roll < 0.12:
-            # Keep 12% pure narrative stories so base story perplexity stays anchored
-            blocks.append(clean_story)
-            continue
-
-        if roll < 0.20:
-            # Multi-turn greeting / persona intro -> story request -> story
-            g_user, g_baby = _GREETING_PAIRS[int(rng.integers(0, len(_GREETING_PAIRS)))]
-            if "Here is a story" in g_baby:
-                blocks.append(f"User: {g_user}\nBaby: {g_baby} {clean_story}\n{CHAT_END_TAG}")
-            else:
-                tmpl = _STORY_PROMPT_TEMPLATES[int(rng.integers(0, len(_STORY_PROMPT_TEMPLATES)))]
-                req = tmpl.format(topic=topic)
-                blocks.append(
-                    f"User: {g_user}\nBaby: {g_baby}\nUser: {req}\nBaby: {clean_story}\n{CHAT_END_TAG}"
-                )
-            continue
-
-        if roll < 0.52 or len(sents) < 4:
-            # Direct story request (varied phrasing or surprise request)
-            if rng.random() < 0.12:
-                req = _SURPRISE_PROMPTS[int(rng.integers(0, len(_SURPRISE_PROMPTS)))]
-            else:
-                tmpl = _STORY_PROMPT_TEMPLATES[int(rng.integers(0, len(_STORY_PROMPT_TEMPLATES)))]
-                req = tmpl.format(topic=topic)
-            blocks.append(f"User: {req}\nBaby: {clean_story}\n{CHAT_END_TAG}")
-            continue
-
-        if roll < 0.78:
-            # Interactive continuation or 2-turn cliffhanger ("What happened next?")
-            split_k = min(len(sents) - 2, int(rng.integers(1, min(3, len(sents) - 1)) + 0))
-            split_k = max(1, split_k)
-            opening = " ".join(sents[:split_k])
-            rest = " ".join(sents[split_k:])
-            if rng.random() < 0.5:
-                prompt_open = (
-                    f"Continue this story: {opening}"
-                    if rng.random() < 0.65
-                    else f"What happens next in this story? {opening}"
-                )
-                blocks.append(f"User: {prompt_open}\nBaby: {rest}\n{CHAT_END_TAG}")
-            else:
-                follow_q = (
-                    "What happened next?"
-                    if rng.random() < 0.6
-                    else "Keep going! How does it end?"
-                )
-                blocks.append(
-                    f"User: Start a short story about {topic}.\n"
-                    f"Baby: {opening}\n"
-                    f"User: {follow_q}\n"
-                    f"Baby: {rest}\n{CHAT_END_TAG}"
-                )
-            continue
-
-        # Multi-turn story + grounded follow-up Q&A ("Who was in that story?" / "How did it end?")
-        tmpl = _STORY_PROMPT_TEMPLATES[int(rng.integers(0, len(_STORY_PROMPT_TEMPLATES)))]
-        req = tmpl.format(topic=topic)
-        ending = " ".join(sents[-2:]) if len(sents[-1]) < 45 and len(sents) >= 2 else sents[-1]
-        if names and rng.random() < 0.55:
-            if len(names) == 1:
-                who_ans = f"That story was about {names[0]}. {ending}"
-            else:
-                who_ans = f"That story was about {', '.join(names[:-1])} and {names[-1]}. {ending}"
-            q_follow = "Who was in that story?" if rng.random() < 0.5 else f"What happened to {names[0]} at the end?"
-            blocks.append(
-                f"User: {req}\nBaby: {clean_story}\nUser: {q_follow}\nBaby: {who_ans}\n{CHAT_END_TAG}"
-            )
-        else:
-            q_follow = "How did the story end?" if rng.random() < 0.5 else "Was it a happy ending?"
-            blocks.append(
-                f"User: {req}\nBaby: {clean_story}\nUser: {q_follow}\nBaby: {ending}\n{CHAT_END_TAG}"
-            )
-
-    # Also add standalone friendly short chat exchanges (greetings / goodnight / thanks)
-    short_Dialogues = [
-        (
-            "User: Thank you! That was a cute story.\n"
-            f"Baby: You are very welcome! Ask me anytime you want another story.\n{CHAT_END_TAG}"
-        ),
-        (
-            "User: Goodnight Baby!\n"
-            f"Baby: Goodnight! Sleep tight and dream of fun adventures.\n{CHAT_END_TAG}"
-        ),
-        (
-            "User: Tell me about yourself.\n"
-            "Baby: I am Baby, a compact transformer written in Selection Calculus with ALiBi attention, "
-            f"RMSNorm, and SwiGLU layers. I love making up short stories and chatting with you!\n{CHAT_END_TAG}"
-        ),
-    ]
-    stride = max(1, len(blocks) // max(1, len(short_Dialogues) * 16))
-    for k in range(0, len(blocks), stride):
-        blocks.insert(k, short_Dialogues[(k // stride) % len(short_Dialogues)])
-
-    return blocks
+def _has_native_chat_turns(text: str) -> bool:
+    """Return True only when `text` natively contains `User:` and `Baby:` dialogue turns."""
+    sample = text[:250_000]
+    return bool(
+        re.search(r"(?:^|\n)User:\s+\S", sample)
+        and re.search(r"(?:^|\n)Baby:\s+\S", sample)
+    )
 
 
 @dataclass
@@ -714,8 +506,8 @@ class PreparedChatWorkspace:
     train_bin: Path
     val_bin: Path
     test_bin: Path
-    chat_train_bin: Path
-    chat_val_bin: Path
+    chat_train_bin: Path | None
+    chat_val_bin: Path | None
     train_tokens: int
     val_tokens: int
     test_tokens: int
@@ -727,6 +519,7 @@ class PreparedChatWorkspace:
     chars_per_token: float
     kept_stories: int
     dropped_leaks: int
+    has_chat_sft: bool = False
 
     def open_stream(self, path: Path, n_tokens: int) -> np.memmap:
         return np.memmap(path, dtype=np.uint16, mode="r", shape=(int(n_tokens),))
@@ -817,10 +610,13 @@ def prepare_chat_workspace(
     test_stories_target: int = 400,
     seed: int = 0,
 ) -> PreparedChatWorkspace:
-    """Prepare or reload cached leak-free `train`, `val`, `test`, and `chat_sft` uint16 shards.
+    """Prepare or reload cached leak-free `train`, `val`, `test` (and native `chat_sft` when
+    supported by the dataset) uint16 shards.
 
-    Automatically switches to a two-pass O(1)-memory streaming encoder for large
-    corpora (`> 64 MB`, such as `--corpus train` up to 2.23 GB).
+    Chat SFT shards are created strictly for datasets with real dialogue turns
+    (`oasst2`, `simplewiki`, or custom `--input` files containing `User:` / `Baby:` turns).
+    Plain prose/story corpora (`valid`, `train`, `full` TinyStories) train purely on raw text
+    with zero synthetic dialogue wrapping.
     """
     work_dir = Path(work_dir)
     tier = normalize_corpus_tier(corpus_tier)
@@ -833,16 +629,18 @@ def prepare_chat_workspace(
     )
     meta_path = shards_dir / "workspace.meta.json"
     bpe_path = shards_dir / "bpe.json"
+    is_builtin_prose = (explicit_input is None) and (tier in ("valid", "train"))
 
     if meta_path.exists() and bpe_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        req_files = (
-            "train.u16.bin",
-            "val.u16.bin",
-            "test.u16.bin",
-            "chat_train.u16.bin",
-            "chat_val.u16.bin",
+        has_chat_cached = (
+            False
+            if is_builtin_prose
+            else bool(meta.get("has_chat_sft", int(meta.get("chat_train_tokens", 0)) > 0))
         )
+        req_files = ["train.u16.bin", "val.u16.bin", "test.u16.bin"]
+        if has_chat_cached:
+            req_files.extend(["chat_train.u16.bin", "chat_val.u16.bin"])
         if all((shards_dir / fn).exists() for fn in req_files):
             bpe = BPETokenizer.load(bpe_path)
             return PreparedChatWorkspace(
@@ -851,33 +649,228 @@ def prepare_chat_workspace(
                 train_bin=shards_dir / "train.u16.bin",
                 val_bin=shards_dir / "val.u16.bin",
                 test_bin=shards_dir / "test.u16.bin",
-                chat_train_bin=shards_dir / "chat_train.u16.bin",
-                chat_val_bin=shards_dir / "chat_val.u16.bin",
+                chat_train_bin=(shards_dir / "chat_train.u16.bin") if has_chat_cached else None,
+                chat_val_bin=(shards_dir / "chat_val.u16.bin") if has_chat_cached else None,
                 train_tokens=int(meta["train_tokens"]),
                 val_tokens=int(meta["val_tokens"]),
                 test_tokens=int(meta["test_tokens"]),
-                chat_train_tokens=int(meta["chat_train_tokens"]),
-                chat_val_tokens=int(meta["chat_val_tokens"]),
+                chat_train_tokens=int(meta.get("chat_train_tokens", 0)) if has_chat_cached else 0,
+                chat_val_tokens=int(meta.get("chat_val_tokens", 0)) if has_chat_cached else 0,
                 train_chars=int(meta["train_chars"]),
                 val_chars=int(meta["val_chars"]),
                 test_chars=int(meta["test_chars"]),
                 chars_per_token=float(meta["chars_per_token"]),
                 kept_stories=int(meta["kept_stories"]),
                 dropped_leaks=int(meta["dropped_leaks"]),
+                has_chat_sft=has_chat_cached,
             )
 
-    src_path = ensure_tinystories_file(explicit_input, corpus_tier=tier, max_mb=max_mb)
-    max_bytes = int(round(float(max_mb) * 1_000_000)) if (max_mb is not None and float(max_mb) > 0) else None
-    eff_bytes = min(src_path.stat().st_size, max_bytes) if max_bytes is not None else src_path.stat().st_size
-
     t0 = time.time()
-    excluded = load_excluded_hashes()
     shards_dir.mkdir(parents=True, exist_ok=True)
     train_bin = shards_dir / "train.u16.bin"
     val_bin = shards_dir / "val.u16.bin"
     test_bin = shards_dir / "test.u16.bin"
     chat_train_bin = shards_dir / "chat_train.u16.bin"
     chat_val_bin = shards_dir / "chat_val.u16.bin"
+
+    if explicit_input is None and tier in ("oasst2", "simplewiki"):
+        from .instruct_corpora import (
+            INSTRUCT_LICENSE_SPECS,
+            ensure_instruct_raw_files,
+            iter_simplewiki_articles_bz2,
+            parse_dolly_jsonl,
+            parse_oasst2_trees_gz,
+        )
+
+        raw_files = ensure_instruct_raw_files(tier, max_mb=max_mb)
+        lic_spec = INSTRUCT_LICENSE_SPECS[tier]
+        print(f"[prep] parsing human-authored OASST2 English conversation trees from {raw_files['oasst2']} ...", flush=True)
+        bundles = parse_oasst2_trees_gz(raw_files["oasst2"], lang="en")
+        if len(bundles) < 12:
+            raise ValueError(f"Too few valid English OASST2 trees ({len(bundles)}) in {raw_files['oasst2']}")
+
+        rng = np.random.default_rng(seed)
+        perm = rng.permutation(len(bundles))
+        bundles = [bundles[int(i)] for i in perm]
+        n_val_t = min(val_stories_target, max(2, len(bundles) // 20))
+        n_test_t = min(test_stories_target, max(2, len(bundles) // 20))
+        n_tr_t = len(bundles) - n_val_t - n_test_t
+        tr_bundles = bundles[:n_tr_t]
+        va_bundles = bundles[n_tr_t : n_tr_t + n_val_t]
+        te_bundles = bundles[n_tr_t + n_val_t :]
+
+        chat_tr_blocks: list[str] = [b.primary_dialogue for b in tr_bundles]
+        all_oasst_tr: list[str] = []
+        for b in tr_bundles:
+            all_oasst_tr.append(b.primary_dialogue)
+            all_oasst_tr.extend(b.extra_dialogues)
+        chat_va_blocks: list[str] = [b.primary_dialogue for b in va_bundles]
+        te_blocks: list[str] = [b.primary_dialogue for b in te_bundles]
+
+        if tier == "oasst2":
+            train_text = "\n\n".join(all_oasst_tr)
+            val_text = "\n\n".join(chat_va_blocks)
+            test_text = "\n\n".join(te_blocks)
+            chat_train_text = "\n\n".join(chat_tr_blocks)
+            chat_val_text = val_text
+            bpe = BPETokenizer.train(train_text, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
+            bpe.save(bpe_path)
+            n_tr_tok = bpe.encode_to_memmap(train_text, train_bin)
+            n_va_tok = bpe.encode_to_memmap(val_text, val_bin)
+            n_te_tok = bpe.encode_to_memmap(test_text, test_bin)
+            n_ctr_tok = bpe.encode_to_memmap(chat_train_text, chat_train_bin)
+            n_cva_tok = bpe.encode_to_memmap(chat_val_text, chat_val_bin)
+            n_tr_chars = len(train_text)
+            n_va_chars = len(val_text)
+            n_te_chars = len(test_text)
+            kept_total = len(bundles)
+            src_desc = str(raw_files["oasst2"])
+        else:
+            dolly_blocks = parse_dolly_jsonl(raw_files["dolly"])
+            d_perm = rng.permutation(len(dolly_blocks))
+            dolly_blocks = [dolly_blocks[int(i)] for i in d_perm]
+            d_val = min(200, max(2, len(dolly_blocks) // 25)) if len(dolly_blocks) >= 10 else 0
+            d_test = min(200, max(2, len(dolly_blocks) // 25)) if len(dolly_blocks) >= 10 else 0
+            d_tr = dolly_blocks[: len(dolly_blocks) - d_val - d_test]
+            d_va = dolly_blocks[len(d_tr) : len(d_tr) + d_val]
+            d_te = dolly_blocks[len(d_tr) + d_val :]
+
+            sft_tr_all = chat_tr_blocks + d_tr
+            rng.shuffle(sft_tr_all)
+            chat_va_all = chat_va_blocks + d_va
+            chat_te_all = te_blocks + d_te
+
+            max_wiki_bytes = int(round(float(max_mb) * 1_000_000)) if (max_mb is not None and float(max_mb) > 0) else None
+            print(f"[prep] streaming plain-English articles from {raw_files['simplewiki']} ...", flush=True)
+            wiki_val_hold: list[str] = []
+            wiki_test_hold: list[str] = []
+            bpe_wiki_sample: list[str] = []
+            bpe_wiki_chars = 0
+            wiki_count = 0
+            for art in iter_simplewiki_articles_bz2(raw_files["simplewiki"], max_text_bytes=max_wiki_bytes):
+                wiki_count += 1
+                if len(wiki_val_hold) < 200 and (wiki_count % 7 == 1):
+                    wiki_val_hold.append(art)
+                elif len(wiki_test_hold) < 200 and (wiki_count % 7 == 2):
+                    wiki_test_hold.append(art)
+                elif bpe_wiki_chars < 6_000_000:
+                    bpe_wiki_sample.append(art)
+                    bpe_wiki_chars += len(art) + 2
+                if bpe_wiki_chars >= 6_000_000 and len(wiki_val_hold) >= 200 and len(wiki_test_hold) >= 200:
+                    break
+
+            sft_sample_txt = "\n\n".join(sft_tr_all[:2500])
+            bpe_train_txt = "\n\n".join(bpe_wiki_sample) + "\n\n" + sft_sample_txt
+            bpe = BPETokenizer.train(bpe_train_txt, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
+            bpe.save(bpe_path)
+
+            val_hold_set = set(wiki_val_hold) | set(wiki_test_hold)
+            n_tr_tok = 0
+            n_tr_chars = 0
+            art_batch: list[str] = []
+            art_seen = 0
+            sft_cursor = 0
+            with open(train_bin, "wb") as f_tr:
+                for art in iter_simplewiki_articles_bz2(raw_files["simplewiki"], max_text_bytes=max_wiki_bytes):
+                    if art in val_hold_set:
+                        continue
+                    art_seen += 1
+                    art_batch.append(art)
+                    # Interleave 1 human Q&A/dialogue every 4 articles in Phase 1 so dialog syntax warms up early
+                    if art_seen % 4 == 0 and sft_tr_all:
+                        art_batch.append(sft_tr_all[sft_cursor % len(sft_tr_all)])
+                        sft_cursor += 1
+                    if len(art_batch) >= 600:
+                        chunk_s = "\n\n".join(art_batch) + "\n\n"
+                        n_tr_chars += len(chunk_s)
+                        ids = bpe.encode(chunk_s).astype(np.uint16)
+                        f_tr.write(ids.tobytes())
+                        n_tr_tok += int(ids.shape[0])
+                        art_batch.clear()
+                while sft_cursor < len(all_oasst_tr):
+                    art_batch.append(all_oasst_tr[sft_cursor])
+                    sft_cursor += 1
+                for d_item in d_tr:
+                    art_batch.append(d_item)
+                if art_batch:
+                    chunk_s = "\n\n".join(art_batch)
+                    n_tr_chars += len(chunk_s)
+                    ids = bpe.encode(chunk_s).astype(np.uint16)
+                    f_tr.write(ids.tobytes())
+                    n_tr_tok += int(ids.shape[0])
+                    art_batch.clear()
+
+            val_text = "\n\n".join(wiki_val_hold + chat_va_all[:100])
+            test_text = "\n\n".join(wiki_test_hold + chat_te_all[:100])
+            chat_train_text = "\n\n".join(sft_tr_all)
+            chat_val_text = "\n\n".join(chat_va_all)
+            n_va_tok = bpe.encode_to_memmap(val_text, val_bin)
+            n_te_tok = bpe.encode_to_memmap(test_text, test_bin)
+            n_ctr_tok = bpe.encode_to_memmap(chat_train_text, chat_train_bin)
+            n_cva_tok = bpe.encode_to_memmap(chat_val_text, chat_val_bin)
+            n_va_chars = len(val_text)
+            n_te_chars = len(test_text)
+            kept_total = art_seen + len(bundles) + len(dolly_blocks)
+            src_desc = f"{raw_files['simplewiki']} + {raw_files['oasst2']} + {raw_files['dolly']}"
+
+        cpt = float(n_tr_chars) / max(1.0, float(n_tr_tok))
+        meta = {
+            "corpus_tier": tier,
+            "max_mb": max_mb,
+            "vocab_size": bpe.vocab_size,
+            "has_chat_sft": True,
+            "license": lic_spec["license"],
+            "share_alike": lic_spec["share_alike"],
+            "human_authored": lic_spec["human_authored"],
+            "llm_distilled": lic_spec["llm_distilled"],
+            "attribution": lic_spec["attribution"],
+            "upstream_urls": lic_spec["urls"],
+            "kept_stories": kept_total,
+            "dropped_leaks": 0,
+            "train_chars": n_tr_chars,
+            "val_chars": n_va_chars,
+            "test_chars": n_te_chars,
+            "train_tokens": n_tr_tok,
+            "val_tokens": n_va_tok,
+            "test_tokens": n_te_tok,
+            "chat_train_tokens": n_ctr_tok,
+            "chat_val_tokens": n_cva_tok,
+            "chars_per_token": cpt,
+            "source_file": src_desc,
+        }
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"[prep] ready in {time.time() - t0:.1f}s ({tier}, license={lic_spec['license']}): "
+            f"{kept_total:,} items, V={bpe.vocab_size} ({cpt:.2f} chars/tok), "
+            f"{n_tr_tok:,} pretrain + {n_ctr_tok:,} human-SFT tokens",
+            flush=True,
+        )
+        return PreparedChatWorkspace(
+            work_dir=shards_dir,
+            bpe=bpe,
+            train_bin=train_bin,
+            val_bin=val_bin,
+            test_bin=test_bin,
+            chat_train_bin=chat_train_bin,
+            chat_val_bin=chat_val_bin,
+            train_tokens=n_tr_tok,
+            val_tokens=n_va_tok,
+            test_tokens=n_te_tok,
+            chat_train_tokens=n_ctr_tok,
+            chat_val_tokens=n_cva_tok,
+            train_chars=n_tr_chars,
+            val_chars=n_va_chars,
+            test_chars=n_te_chars,
+            chars_per_token=cpt,
+            kept_stories=kept_total,
+            dropped_leaks=0,
+            has_chat_sft=True,
+        )
+
+    src_path = ensure_tinystories_file(explicit_input, corpus_tier=tier, max_mb=max_mb)
+    max_bytes = int(round(float(max_mb) * 1_000_000)) if (max_mb is not None and float(max_mb) > 0) else None
+    eff_bytes = min(src_path.stat().st_size, max_bytes) if max_bytes is not None else src_path.stat().st_size
+    excluded = load_excluded_hashes()
 
     # Fast streaming O(1)-RAM path for large corpora (> 64 MB, e.g. 2.23 GB TinyStories train)
     if eff_bytes > 64_000_000:
@@ -917,27 +910,25 @@ def prepare_chat_workspace(
         val_text = "\n\n".join(val_stories)
         test_text = "\n\n".join(test_stories)
 
+        bpe_sample_txt = "\n\n".join(bpe_sample_stories)
+        native_chat = (explicit_input is not None) and _has_native_chat_turns(bpe_sample_txt)
         print(
             f"[prep] learning byte-level BPE (V={vocab_size}) on {bpe_sample_chars:,}-char strided train sample ...",
             flush=True,
         )
-        sample_chat = synthesize_story_chat_blocks(bpe_sample_stories[:1500], seed=seed)
-        bpe_sample_txt = "\n\n".join(bpe_sample_stories) + "\n\n" + "\n\n".join(sample_chat[:1500])
         bpe = BPETokenizer.train(bpe_sample_txt, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
         bpe.save(bpe_path)
 
         print(
-            f"[prep] pass 2/2: streaming {n_train_stories:,} train stories -> uint16 pretrain & Story-Chat SFT shards ...",
+            f"[prep] pass 2/2: streaming {n_train_stories:,} train items -> uint16 token shard ...",
             flush=True,
         )
         n_tr_tok = 0
-        n_ctr_tok = 0
         n_tr_chars = 0
         batch_stories: list[str] = []
         seen_kept = 0
-        batch_idx = 0
         last_log = time.time()
-        with open(train_bin, "wb") as f_tr, open(chat_train_bin, "wb") as f_ctr:
+        with open(train_bin, "wb") as f_tr:
             for item in _iter_clean_stories_streaming(src_path, excluded, max_bytes=max_bytes, apply_leak_filter=True):
                 if item is None:
                     continue
@@ -951,19 +942,12 @@ def prepare_chat_workspace(
                     tr_ids = bpe.encode(raw_chunk).astype(np.uint16)
                     f_tr.write(tr_ids.tobytes())
                     n_tr_tok += int(tr_ids.shape[0])
-
-                    c_blocks = synthesize_story_chat_blocks(batch_stories, seed=seed + batch_idx)
-                    c_chunk = "\n\n".join(c_blocks) + "\n\n"
-                    ctr_ids = bpe.encode(c_chunk).astype(np.uint16)
-                    f_ctr.write(ctr_ids.tobytes())
-                    n_ctr_tok += int(ctr_ids.shape[0])
                     batch_stories.clear()
-                    batch_idx += 1
                     now = time.time()
                     if now - last_log >= 2.5:
                         pct = 100.0 * seen_kept / max(1, n_train_stories)
                         print(
-                            f"         encoded {seen_kept:>9,} / {n_train_stories:,} stories ({pct:4.1f}%, {n_tr_tok / 1e6:.1f}M tok)",
+                            f"         encoded {seen_kept:>9,} / {n_train_stories:,} items ({pct:4.1f}%, {n_tr_tok / 1e6:.1f}M tok)",
                             flush=True,
                         )
                         last_log = now
@@ -974,21 +958,27 @@ def prepare_chat_workspace(
                 tr_ids = bpe.encode(raw_chunk).astype(np.uint16)
                 f_tr.write(tr_ids.tobytes())
                 n_tr_tok += int(tr_ids.shape[0])
-                c_blocks = synthesize_story_chat_blocks(batch_stories, seed=seed + batch_idx)
-                ctr_ids = bpe.encode("\n\n".join(c_blocks)).astype(np.uint16)
-                f_ctr.write(ctr_ids.tobytes())
-                n_ctr_tok += int(ctr_ids.shape[0])
                 batch_stories.clear()
 
-        chat_val_text = "\n\n".join(synthesize_story_chat_blocks(val_stories, seed=seed + 1))
         n_va_tok = bpe.encode_to_memmap(val_text, val_bin)
         n_te_tok = bpe.encode_to_memmap(test_text, test_bin)
-        n_cva_tok = bpe.encode_to_memmap(chat_val_text, chat_val_bin)
+        if native_chat:
+            import shutil
+
+            shutil.copyfile(train_bin, chat_train_bin)
+            shutil.copyfile(val_bin, chat_val_bin)
+            n_ctr_tok = n_tr_tok
+            n_cva_tok = n_va_tok
+        else:
+            n_ctr_tok = 0
+            n_cva_tok = 0
+
         cpt = float(n_tr_chars) / max(1.0, float(n_tr_tok))
         meta = {
             "corpus_tier": tier,
             "max_mb": max_mb,
             "vocab_size": bpe.vocab_size,
+            "has_chat_sft": native_chat,
             "train_stories": n_train_stories,
             "val_stories": len(val_stories),
             "test_stories": len(test_stories),
@@ -1008,8 +998,8 @@ def prepare_chat_workspace(
         meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         print(
             f"[prep] ready in {time.time() - t0:.1f}s: {n_train_stories:,} train / {len(val_stories):,} val / "
-            f"{len(test_stories):,} test stories (dropped {dropped} babytalk leaks), "
-            f"V={bpe.vocab_size} ({cpt:.2f} chars/tok), {n_tr_tok:,} pretrain + {n_ctr_tok:,} chat-SFT tokens",
+            f"{len(test_stories):,} test items (dropped {dropped} babytalk leaks), "
+            f"V={bpe.vocab_size} ({cpt:.2f} chars/tok), {n_tr_tok:,} tokens (chat_sft={native_chat})",
             flush=True,
         )
         return PreparedChatWorkspace(
@@ -1018,8 +1008,8 @@ def prepare_chat_workspace(
             train_bin=train_bin,
             val_bin=val_bin,
             test_bin=test_bin,
-            chat_train_bin=chat_train_bin,
-            chat_val_bin=chat_val_bin,
+            chat_train_bin=chat_train_bin if native_chat else None,
+            chat_val_bin=chat_val_bin if native_chat else None,
             train_tokens=n_tr_tok,
             val_tokens=n_va_tok,
             test_tokens=n_te_tok,
@@ -1031,6 +1021,7 @@ def prepare_chat_workspace(
             chars_per_token=cpt,
             kept_stories=kept_count,
             dropped_leaks=dropped,
+            has_chat_sft=native_chat,
         )
 
     print(f"[prep] reading and filtering leaks from {src_path} ...", flush=True)
@@ -1066,36 +1057,32 @@ def prepare_chat_workspace(
     train_text = "\n\n".join(train_stories)
     val_text = "\n\n".join(val_stories)
     test_text = "\n\n".join(test_stories)
-
-    print(
-        f"[prep] synthesizing Story-Chat SFT dialogues from {len(train_stories):,} train stories ...",
-        flush=True,
-    )
-    chat_train_blocks = synthesize_story_chat_blocks(train_stories, seed=seed)
-    chat_val_blocks = synthesize_story_chat_blocks(val_stories, seed=seed + 1)
-    chat_train_text = "\n\n".join(chat_train_blocks)
-    chat_val_text = "\n\n".join(chat_val_blocks)
+    native_chat = (explicit_input is not None) and _has_native_chat_turns(train_text)
 
     print(
         f"[prep] learning byte-level BPE (V={vocab_size}) strictly on train split ({len(train_text):,} chars) ...",
         flush=True,
     )
-    bpe_train_sample = train_text + "\n\n" + "\n\n".join(chat_train_blocks[: min(1500, len(chat_train_blocks))])
-    bpe = BPETokenizer.train(bpe_train_sample, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
+    bpe = BPETokenizer.train(train_text, vocab_size=int(vocab_size), max_sample_chars=12_000_000)
     bpe.save(bpe_path)
 
     print("[prep] encoding memory-mapped uint16 token shards ...", flush=True)
     n_tr_tok = bpe.encode_to_memmap(train_text, train_bin)
     n_va_tok = bpe.encode_to_memmap(val_text, val_bin)
     n_te_tok = bpe.encode_to_memmap(test_text, test_bin)
-    n_ctr_tok = bpe.encode_to_memmap(chat_train_text, chat_train_bin)
-    n_cva_tok = bpe.encode_to_memmap(chat_val_text, chat_val_bin)
+    if native_chat:
+        n_ctr_tok = bpe.encode_to_memmap(train_text, chat_train_bin)
+        n_cva_tok = bpe.encode_to_memmap(val_text, chat_val_bin)
+    else:
+        n_ctr_tok = 0
+        n_cva_tok = 0
 
     cpt = float(len(train_text)) / max(1.0, float(n_tr_tok))
     meta = {
         "corpus_tier": tier,
         "max_mb": max_mb,
         "vocab_size": bpe.vocab_size,
+        "has_chat_sft": native_chat,
         "train_stories": len(train_stories),
         "val_stories": len(val_stories),
         "test_stories": len(test_stories),
@@ -1115,8 +1102,8 @@ def prepare_chat_workspace(
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(
         f"[prep] ready in {time.time() - t0:.1f}s: {len(train_stories):,} train / {len(val_stories):,} val / "
-        f"{len(test_stories):,} test stories (dropped {dropped} babytalk leaks), "
-        f"V={bpe.vocab_size} ({cpt:.2f} chars/tok), {n_tr_tok:,} pretrain + {n_ctr_tok:,} chat-SFT tokens",
+        f"{len(test_stories):,} test items (dropped {dropped} babytalk leaks), "
+        f"V={bpe.vocab_size} ({cpt:.2f} chars/tok), {n_tr_tok:,} tokens (chat_sft={native_chat})",
         flush=True,
     )
     return PreparedChatWorkspace(
@@ -1125,8 +1112,8 @@ def prepare_chat_workspace(
         train_bin=train_bin,
         val_bin=val_bin,
         test_bin=test_bin,
-        chat_train_bin=chat_train_bin,
-        chat_val_bin=chat_val_bin,
+        chat_train_bin=chat_train_bin if native_chat else None,
+        chat_val_bin=chat_val_bin if native_chat else None,
         train_tokens=n_tr_tok,
         val_tokens=n_va_tok,
         test_tokens=n_te_tok,
@@ -1138,6 +1125,7 @@ def prepare_chat_workspace(
         chars_per_token=cpt,
         kept_stories=len(kept),
         dropped_leaks=dropped,
+        has_chat_sft=native_chat,
     )
 
 
@@ -1581,6 +1569,8 @@ def detect_best_backend(requested: str = "auto", sel2metal_bin: str | None = Non
 def wsd3_phase_and_lr(
     progress: float,
     peak_lr: float,
+    *,
+    has_chat_sft: bool = True,
 ) -> tuple[str, str, float]:
     """Map normalized `[0, 1]` training progress to `(data_phase, stage_label, lr)`.
 
@@ -1588,7 +1578,8 @@ def wsd3_phase_and_lr(
       - `0.00 .. 0.04`: Phase 1 (`pretrain`) linear warmup `0.15 * peak_lr -> peak_lr`
       - `0.04 .. 0.64`: Phase 1 (`pretrain`) steady peak `peak_lr`
       - `0.64 .. 0.80`: Phase 1 (`pretrain`) first WSD cooldown `0.33 * peak_lr`
-      - `0.80 .. 1.00`: Phase 2 (`chat_sft`) cosine SFT cooldown `0.22 * peak_lr -> 0.04 * peak_lr`
+      - `0.80 .. 1.00`: cosine cooldown `0.22 * peak_lr -> 0.04 * peak_lr`
+        (`chat_sft` / `P2-chat-sft` when `has_chat_sft=True`, else `pretrain` / `P1-cosine`)
     """
     p = max(0.0, min(1.0, float(progress)))
     if p < 0.04:
@@ -1602,7 +1593,9 @@ def wsd3_phase_and_lr(
     hi = peak_lr * 0.22
     lo = peak_lr * 0.04
     lr = lo + 0.5 * (hi - lo) * (1.0 + math.cos(math.pi * sft_prog))
-    return "chat_sft", "P2-chat-sft", lr
+    if has_chat_sft:
+        return "chat_sft", "P2-chat-sft", lr
+    return "pretrain", "P1-cosine", lr
 
 
 class _Sel2MetalChunkRunner:
@@ -2246,14 +2239,33 @@ def train_r2_08_for_chat(
         params = init_r2_08_params(spec, vocab_size, seed=seed)
         opt_m, opt_v = {}, {}
 
+    has_chat = bool(
+        ws.has_chat_sft
+        and ws.chat_train_bin is not None
+        and ws.chat_val_bin is not None
+        and ws.chat_train_tokens > spec.L
+        and ws.chat_val_tokens > spec.L
+    )
     train_mm = ws.open_stream(ws.train_bin, ws.train_tokens)
-    chat_train_mm = ws.open_stream(ws.chat_train_bin, ws.chat_train_tokens)
+    chat_train_mm = (
+        ws.open_stream(ws.chat_train_bin, ws.chat_train_tokens)
+        if (has_chat and ws.chat_train_bin is not None)
+        else None
+    )
     val_mm = ws.open_stream(ws.val_bin, ws.val_tokens)
-    chat_val_mm = ws.open_stream(ws.chat_val_bin, ws.chat_val_tokens)
+    chat_val_mm = (
+        ws.open_stream(ws.chat_val_bin, ws.chat_val_tokens)
+        if (has_chat and ws.chat_val_bin is not None)
+        else None
+    )
     test_mm = ws.open_stream(ws.test_bin, ws.test_tokens)
 
     X_val, Y_val = make_eval_windows(val_mm, spec.L, max_windows=eval_windows, stride=spec.L2)
-    X_cval, Y_cval = make_eval_windows(chat_val_mm, spec.L, max_windows=min(64, eval_windows), stride=spec.L2)
+    X_cval, Y_cval = (
+        make_eval_windows(chat_val_mm, spec.L, max_windows=min(64, eval_windows), stride=spec.L2)
+        if chat_val_mm is not None
+        else (None, None)
+    )
     X_test, Y_test = make_eval_windows(test_mm, spec.L, max_windows=max(128, eval_windows), stride=spec.L2)
     clen = ws.bpe.token_char_lengths
 
@@ -2313,6 +2325,11 @@ def train_r2_08_for_chat(
     use_step_budget = max_steps is not None and int(max_steps) > 0
     chunk_target_s = min(32.0, max(2.0, target_s / 24.0))
 
+    sched_desc = (
+        "80% pretrain -> 20% chat-SFT cooldown"
+        if has_chat
+        else "100% raw pretrain (3-stage WSD + cosine cooldown)"
+    )
     print("\n" + "=" * 86, flush=True)
     print(
         f"Training r2_08 (alibi_rmsnorm_swiglu) | preset={preset.name} | params={n_params:,} | "
@@ -2321,17 +2338,20 @@ def train_r2_08_for_chat(
     )
     print(f"Backend  : {backend_banner}", flush=True)
     if use_step_budget:
-        print(f"Budget   : {int(max_steps):,} total steps (batch={spec.batch}, peak_lr={spec.lr:g})", flush=True)
-    else:
         print(
-            f"Budget   : {minutes:g} min ({_fmt_mmss(target_s)}) wall-clock "
-            f"[80% TinyStories pretrain -> 20% Story-Chat SFT cooldown] | batch={spec.batch}, peak_lr={spec.lr:g}",
+            f"Budget   : {int(max_steps):,} total steps [{sched_desc}] (batch={spec.batch}, peak_lr={spec.lr:g})",
             flush=True,
         )
-    print(f"Checkpts : {ckpt_dir} (press Ctrl+C anytime to save & jump straight into chat)", flush=True)
+    else:
+        print(
+            f"Budget   : {minutes:g} min ({_fmt_mmss(target_s)}) wall-clock [{sched_desc}] | "
+            f"batch={spec.batch}, peak_lr={spec.lr:g}",
+            flush=True,
+        )
+    print(f"Checkpts : {ckpt_dir} (press Ctrl+C anytime to save & jump straight into REPL)", flush=True)
     print("=" * 86 + "\n", flush=True)
 
-    # Install graceful single-Ctrl+C handler so stopping early never loses work and opens chat
+    # Install graceful single-Ctrl+C handler so stopping early never loses work and opens REPL
     interrupted = False
     prev_sigint = signal.getsignal(signal.SIGINT)
 
@@ -2340,7 +2360,7 @@ def train_r2_08_for_chat(
         if not interrupted:
             interrupted = True
             print(
-                "\n[Ctrl+C] finishing current chunk, saving atomic checkpoint, and opening chat "
+                "\n[Ctrl+C] finishing current chunk, saving atomic checkpoint, and opening REPL "
                 "(press Ctrl+C again to abort immediately) ...",
                 flush=True,
             )
@@ -2355,15 +2375,23 @@ def train_r2_08_for_chat(
     val_tail = float("nan")
     chat_val_tail = float("nan")
     sample_prompts = (
-        "User: Hi! Tell me a short story about a brave little frog.\nBaby:",
-        "User: Can you tell me a story about Lily and a red kite?\nBaby:",
-        "User: Hello! Who are you?\nBaby:",
+        (
+            "User: Why does ice float on liquid water?\nBaby:",
+            "User: What is the difference between a star and a planet?\nBaby:",
+            "User: Explain how a compass works in plain English.\nBaby:",
+        )
+        if has_chat
+        else (
+            "Once upon a time, ",
+            "One day, a little ",
+            "In the morning, ",
+        )
     )
 
     if not use_step_budget and prior_elapsed_s >= target_s - 0.5:
         print(
             f"[resume] checkpoint already completed {_fmt_mmss(prior_elapsed_s)} (>= target {_fmt_mmss(target_s)}); "
-            "skipping directly to evaluation & chat (pass --no-resume to retrain or increase --minutes)",
+            "skipping directly to evaluation & REPL (pass --no-resume to retrain or increase --minutes)",
             flush=True,
         )
 
@@ -2404,8 +2432,12 @@ def train_r2_08_for_chat(
                 if use_step_budget and max_steps
                 else min(1.0, (now_elapsed + 0.5 * est_dt) / target_s)
             )
-            data_phase, stage_label, lr_now = wsd3_phase_and_lr(mid_prog, spec.lr)
-            active_stream = chat_train_mm if data_phase == "chat_sft" else train_mm
+            data_phase, stage_label, lr_now = wsd3_phase_and_lr(mid_prog, spec.lr, has_chat_sft=has_chat)
+            active_stream = (
+                chat_train_mm
+                if (data_phase == "chat_sft" and chat_train_mm is not None)
+                else train_mm
+            )
 
             c_t0 = time.time()
             tr_loss, val_tail = runner.run_chunk(active_stream, chunk_steps, lr_now)
@@ -2418,9 +2450,19 @@ def train_r2_08_for_chat(
             tokens_seen = runner.cur_step * spec.batch * spec.L
             chars_seen = int(round(tokens_seen * ws.chars_per_token))
 
-            # Evaluate chat validation loss during Phase 2 or periodically in Phase 1
-            do_chat_eval = (data_phase == "chat_sft") or (chunk_num == 1) or (chunk_num % max(1, sample_every_chunks) == 0)
+            # Evaluate chat validation loss only when dataset has native dialogue SFT
+            do_chat_eval = (
+                has_chat
+                and X_cval is not None
+                and Y_cval is not None
+                and (
+                    (data_phase == "chat_sft")
+                    or (chunk_num == 1)
+                    or (chunk_num % max(1, sample_every_chunks) == 0)
+                )
+            )
             if do_chat_eval:
+                assert X_cval is not None and Y_cval is not None
                 chat_val_tail = eval_r2_08_loss_numpy(
                     runner.params,
                     X_cval,
@@ -2454,6 +2496,7 @@ def train_r2_08_for_chat(
                 "backend": backend_banner,
                 "vocab_size": vocab_size,
                 "chars_per_token": ws.chars_per_token,
+                "has_chat_sft": has_chat,
                 "L": spec.L,
                 "DM": spec.DM,
                 "NH": spec.NH,
@@ -2510,11 +2553,16 @@ def train_r2_08_for_chat(
                     max_new_tokens=56,
                     temperature=0.70,
                     top_p=0.90,
+                    stop_strings=STOP_STRINGS if has_chat else (CHAT_END_TAG,),
+                    strip_leading_space=has_chat,
                     seed=seed + chunk_num,
                 )
                 one_line = " ".join(preview.split())[:155]
-                q_line = sp.splitlines()[0]
-                print(f"      sample | {q_line} -> Baby: {one_line}", flush=True)
+                if has_chat:
+                    q_line = sp.splitlines()[0]
+                    print(f"      sample | {q_line} -> Baby: {one_line}", flush=True)
+                else:
+                    print(f"      sample | {sp}{one_line}", flush=True)
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
 
@@ -2537,9 +2585,10 @@ def train_r2_08_for_chat(
         val_tail = eval_r2_08_loss_numpy(
             final_params, X_val, Y_val, token_char_lengths=clen, start_pos=spec.L2, dtype=np.float64
         )
-    chat_val_tail = eval_r2_08_loss_numpy(
-        final_params, X_cval, Y_cval, token_char_lengths=clen, start_pos=spec.L2, dtype=np.float32
-    )
+    if has_chat and X_cval is not None and Y_cval is not None:
+        chat_val_tail = eval_r2_08_loss_numpy(
+            final_params, X_cval, Y_cval, token_char_lengths=clen, start_pos=spec.L2, dtype=np.float32
+        )
 
     fig_path = draw_chat_training_curve(
         history,
@@ -2558,6 +2607,7 @@ def train_r2_08_for_chat(
         "backend": backend_banner,
         "vocab_size": vocab_size,
         "chars_per_token": ws.chars_per_token,
+        "has_chat_sft": has_chat,
         "L": spec.L,
         "DM": spec.DM,
         "NH": spec.NH,
@@ -2570,7 +2620,7 @@ def train_r2_08_for_chat(
         "elapsed_s": total_elapsed,
         "shards_dir": str(ws.work_dir),
         "val_tail_nats_per_char": val_tail,
-        "chat_val_tail_nats_per_char": chat_val_tail,
+        "chat_val_tail_nats_per_char": chat_val_tail if not math.isnan(chat_val_tail) else None,
         "test_tail_nats_per_char": test_tail_f64,
         "test_tail_bpc": nats_to_bpc(test_tail_f64),
     }
@@ -2604,9 +2654,10 @@ def train_r2_08_for_chat(
         encoding="utf-8",
     )
 
+    done_cval = f" | chat_val={chat_val_tail:.4f}" if not math.isnan(chat_val_tail) else ""
     print(
         f"[done] step={runner.cur_step:,} ({chars_seen / 1e6:.1f}M chars in {_fmt_mmss(total_elapsed)}) | "
-        f"val={val_tail:.4f} | chat_val={chat_val_tail:.4f} | "
+        f"val={val_tail:.4f}{done_cval} | "
         f"untouched test={test_tail_f64:.4f} nats/char ({nats_to_bpc(test_tail_f64):.4f} bpc)",
         flush=True,
     )
@@ -2692,23 +2743,31 @@ def run_chat_repl(
     n_params = int(sum(v.size for v in params.values()))
     meta = meta or {}
 
+    if "has_chat_sft" in meta:
+        chat_mode = bool(meta["has_chat_sft"])
+    else:
+        chat_mode = bool(meta.get("chat_val_tail_nats_per_char") is not None)
+
     step_s = f"step {meta['step']:,}" if "step" in meta else "loaded weights"
     loss_s = (
         f", test={meta['test_tail_nats_per_char']:.4f} nats/c ({meta['test_tail_bpc']:.3f} bpc)"
         if "test_tail_nats_per_char" in meta
         else ""
     )
+    mode_label = "chat (User:/Baby:)" if chat_mode else "raw completion"
 
     out.write("\n" + "=" * 78 + "\n")
-    out.write(f"Baby Chat (r2_08: ALiBi + RMSNorm + SwiGLU | {n_params:,} params | {step_s}{loss_s})\n")
     out.write(
-        "Commands: /reset | /trace (highlight verbatim train spans) | /raw <prompt> | "
+        f"Baby REPL (r2_08: ALiBi + RMSNorm + SwiGLU | {n_params:,} params | {step_s}{loss_s} | mode: {mode_label})\n"
+    )
+    out.write(
+        "Commands: /reset | /trace (highlight verbatim train spans) | /raw [prompt] | /chat | "
         "/temp <T> | /top_p <P> | /rep <R> | /tokens <N> | /quit\n"
     )
-    out.write(
-        "Try: \"Hi! Who are you?\", \"Tell me a story about a brave little frog.\", "
-        "or \"What happened next?\"\n"
-    )
+    if chat_mode:
+        out.write("Dialogue-trained checkpoint: ask a question or chat interactively.\n")
+    else:
+        out.write("Prose-trained checkpoint: type an opening phrase (e.g. \"Once upon a time,\") to complete.\n")
     out.write("=" * 78 + "\n\n")
     out.flush()
 
@@ -2738,7 +2797,7 @@ def run_chat_repl(
         return cached_corpus
 
     while True:
-        out.write("You > ")
+        out.write("You > " if chat_mode else "Prompt > ")
         out.flush()
         line = inp.readline()
         if not line:
@@ -2764,23 +2823,31 @@ def run_chat_repl(
                 out.write("[chat history cleared]\n\n")
                 out.flush()
                 continue
+            if cmd == "/chat":
+                chat_mode = True
+                turns.clear()
+                decoder.reset()
+                out.write("[mode = chat (User:/Baby:)]\n\n")
+                out.flush()
+                continue
             if cmd == "/help":
                 out.write(
-                    "  /reset        Clear multi-turn conversation history\n"
-                    "  /trace [txt]  Decompose last reply (or [txt]) into exact verbatim training spans\n"
-                    "  /raw <text>   Complete raw text without User:/Baby: chat framing\n"
+                    "  /reset        Clear conversation history / KV cache\n"
+                    "  /trace [txt]  Decompose last output (or [txt]) into exact verbatim training spans\n"
+                    "  /raw [text]   Complete [text] directly, or switch to raw completion mode if no text given\n"
+                    "  /chat         Switch to User:/Baby: dialogue framing\n"
                     f"  /temp <val>   Set temperature (current: {cur_temp:.2f})\n"
                     f"  /top_p <val>  Set nucleus top_p (current: {cur_top_p:.2f})\n"
                     f"  /rep <val>    Set repetition penalty (current: {cur_rep:.2f})\n"
                     f"  /tokens <int> Set max reply tokens (current: {cur_max_tok})\n"
-                    "  /quit         Exit chat\n\n"
+                    "  /quit         Exit REPL\n\n"
                 )
                 out.flush()
                 continue
             if cmd == "/trace":
                 target_txt = arg or last_generated
                 if not target_txt:
-                    out.write("[trace] no reply generated yet (chat first or pass /trace <text>)\n\n")
+                    out.write("[trace] no output generated yet (generate first or pass /trace <text>)\n\n")
                     out.flush()
                     continue
                 corp = _get_trace_corpus()
@@ -2813,7 +2880,14 @@ def run_chat_repl(
                 out.flush()
                 continue
             if cmd == "/raw":
-                raw_prompt = arg or "Once upon a time, "
+                if not arg:
+                    chat_mode = False
+                    turns.clear()
+                    decoder.reset()
+                    out.write("[mode = raw completion]\n\n")
+                    out.flush()
+                    continue
+                raw_prompt = arg
                 out.write(f"{raw_prompt}")
                 out.flush()
                 raw_gen = generate_reply(
@@ -2832,6 +2906,32 @@ def run_chat_repl(
                 out.write("\n\n")
                 out.flush()
                 continue
+
+        if not chat_mode:
+            raw_prompt = msg if msg.endswith(" ") else (msg + " ")
+            out.write(raw_prompt)
+            out.flush()
+            try:
+                raw_gen = generate_reply(
+                    decoder,
+                    bpe,
+                    raw_prompt,
+                    context_limit=context_tokens,
+                    max_new_tokens=cur_max_tok,
+                    temperature=cur_temp,
+                    top_p=cur_top_p,
+                    repetition_penalty=cur_rep,
+                    stop_strings=(CHAT_END_TAG,),
+                    stream_to=out,
+                )
+            except KeyboardInterrupt:
+                out.write(" [stopped]\n\n")
+                out.flush()
+                continue
+            last_generated = (raw_prompt + raw_gen).strip()
+            out.write("\n\n")
+            out.flush()
+            continue
 
         # Assemble rolling multi-turn prompt that fits inside context_tokens.
         # End on `Baby:` (no trailing space) so GPT-2 BPE merges the leading space

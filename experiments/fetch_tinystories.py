@@ -35,9 +35,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--corpus",
-        choices=("train", "full", "valid"),
+        choices=("train", "full", "valid", "oasst2", "simplewiki", "instruct"),
         default="train",
-        help="Corpus split to fetch: 'train'/'full' (2.23 GB GPT-4 train split, default) or 'valid' (22.5 MB)",
+        help="Corpus to fetch into ~/.cache/sel: 'train'/'full' (2.23 GB TinyStories), 'valid' (22.5 MB), 'oasst2' (human multi-turn Q&A, Apache-2.0), or 'simplewiki'/'instruct' (SimpleWiki + OASST2 + Dolly-15k)",
     )
     ap.add_argument(
         "--max-mb",
@@ -85,14 +85,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
 
-    eff_max_mb = None if (args.full or args.corpus == "valid") else args.max_mb
-    raw_path = ensure_tinystories_file(
-        args.input,
-        corpus_tier=args.corpus,
-        max_mb=eff_max_mb,
-    )
-    size_mb = raw_path.stat().st_size / 1e6
-    print(f"[fetch] raw text ready: {raw_path} ({size_mb:,.1f} MB)", flush=True)
+    from bigbabytalk.instruct_corpora import ensure_instruct_raw_files, is_instruct_corpus_tier
+
+    is_inst = (args.input is None) and is_instruct_corpus_tier(args.corpus)
+    if is_inst:
+        eff_max_mb = None if (args.full or args.corpus == "oasst2") else args.max_mb
+        raw_map = ensure_instruct_raw_files(args.corpus, max_mb=eff_max_mb)
+        for k, rp in raw_map.items():
+            print(f"[fetch] {k} ready in cache (not in git): {rp} ({rp.stat().st_size / 1e6:,.1f} MB)", flush=True)
+        raw_path = next(iter(raw_map.values()))
+    else:
+        eff_max_mb = None if (args.full or args.corpus == "valid") else args.max_mb
+        raw_path = ensure_tinystories_file(
+            args.input,
+            corpus_tier=args.corpus,
+            max_mb=eff_max_mb,
+        )
+        size_mb = raw_path.stat().st_size / 1e6
+        print(f"[fetch] raw text ready: {raw_path} ({size_mb:,.1f} MB)", flush=True)
 
     if args.download_only:
         return 0

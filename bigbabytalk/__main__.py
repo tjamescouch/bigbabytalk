@@ -954,7 +954,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Train top variant r2_08 (ALiBi + RMSNorm + SwiGLU) for --minutes 60 and chat interactively",
     )
     p_ch.add_argument("--preset", choices=tuple(CHAT_PRESETS.keys()), default="medium")
-    p_ch.add_argument("--corpus", choices=("valid", "train", "full"), default="valid")
+    p_ch.add_argument(
+        "--corpus",
+        choices=("valid", "train", "full", "oasst2", "simplewiki", "instruct"),
+        default="valid",
+    )
     p_ch.add_argument("--max-mb", type=float, default=None)
     p_ch.add_argument("--minutes", type=float, default=60.0)
     p_ch.add_argument("--steps", type=int, default=None)
