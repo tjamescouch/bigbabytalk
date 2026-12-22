@@ -225,17 +225,22 @@ def draw_prototyping_summary(
     staircase: list[dict],
     out_png: Path,
     *,
+    char_transfer: list[dict] | None = None,
     readme_ref_nats: float = 1.128751,
-    r1_winner_nats: float = 1.095696,
+    r1_winner_nats: float = 1.089440,
+    char_readme_ref_nats: float = 1.336922,
+    char_4gram_nats: float = 1.3529,
     title: str = (
         "Preliminary: Algorithmic prototyping in Selection Calculus on Apple Silicon Metal "
-        "(tiny BPE, V=512, seed=0)"
+        "(tiny BPE & char, seeds=0..2)"
     ),
     invariants: list[str] | None = None,
 ) -> Path:
-    """Two-panel summary figure for `docs/PROTOTYPING.md`:
-      - Left: ranked held-out full-split strided tail loss across `.sel` & `via` variants.
-      - Top-right: cumulative causal attribution from Round-1 control down to the Round-2 winner.
+    """Multi-panel summary figure for `docs/PROTOTYPING.md`:
+      - Left: ranked held-out full-split strided tail loss across BPE `.sel` & `via` variants.
+      - Top-right: factorial causal attribution from Round-1 control down to the 3-seed winner.
+      - Middle-right (when `char_transfer` is provided): 3-seed out-of-regime transfer onto
+        raw character modeling (`models/char.sel`, V=65, 797 holdout windows).
       - Bottom-right: exact 1-to-2-line `.sel` edits and compiler/referee invariants.
     """
     import matplotlib
@@ -246,21 +251,39 @@ def draw_prototyping_summary(
 
     ordered = sorted(bars, key=lambda r: float(r["loss"]))
     n_bars = len(ordered)
-    fig_h = max(7.1, 0.42 * n_bars + 1.85)
+    has_char = bool(char_transfer)
+    base_h = 8.8 if has_char else 7.1
+    fig_h = max(base_h, 0.41 * n_bars + (2.05 if has_char else 1.85))
 
-    fig = plt.figure(figsize=(14.8, fig_h), dpi=180)
-    gs = gridspec.GridSpec(
-        2,
-        2,
-        figure=fig,
-        width_ratios=[1.20, 1.06],
-        height_ratios=[1.10, 0.98],
-        wspace=0.18,
-        hspace=0.35,
-    )
-    ax_rank = fig.add_subplot(gs[:, 0])
-    ax_step = fig.add_subplot(gs[0, 1])
-    ax_code = fig.add_subplot(gs[1, 1])
+    fig = plt.figure(figsize=(15.6, fig_h), dpi=180)
+    if has_char:
+        gs = gridspec.GridSpec(
+            3,
+            2,
+            figure=fig,
+            width_ratios=[1.20, 1.04],
+            height_ratios=[1.05, 0.86, 0.96],
+            wspace=0.31,
+            hspace=0.40,
+        )
+        ax_rank = fig.add_subplot(gs[:, 0])
+        ax_step = fig.add_subplot(gs[0, 1])
+        ax_char = fig.add_subplot(gs[1, 1])
+        ax_code = fig.add_subplot(gs[2, 1])
+    else:
+        gs = gridspec.GridSpec(
+            2,
+            2,
+            figure=fig,
+            width_ratios=[1.20, 1.06],
+            height_ratios=[1.10, 0.98],
+            wspace=0.18,
+            hspace=0.35,
+        )
+        ax_rank = fig.add_subplot(gs[:, 0])
+        ax_step = fig.add_subplot(gs[0, 1])
+        ax_char = None
+        ax_code = fig.add_subplot(gs[1, 1])
 
     category_colors = {
         "r2_winner": "#9e2a2b",
@@ -278,7 +301,7 @@ def draw_prototyping_summary(
     labels = [str(r["label"]) for r in ordered]
 
     x_min = max(0.96, min(vals) - 0.065)
-    x_max = max(vals) + 0.082
+    x_max = max(vals) + 0.086
 
     ax_rank.barh(
         ys,
@@ -290,17 +313,18 @@ def draw_prototyping_summary(
         alpha=0.93,
         zorder=2,
     )
-    if any(s > 0.0 for s in stds):
-        ax_rank.errorbar(
-            vals,
-            ys,
-            xerr=stds,
-            fmt="none",
-            ecolor="0.2",
-            elinewidth=1.1,
-            capsize=2.5,
-            zorder=4,
-        )
+    for idx, (val, std) in enumerate(zip(vals, stds)):
+        if std > 0.0:
+            ax_rank.errorbar(
+                [val],
+                [idx],
+                xerr=[std],
+                fmt="none",
+                ecolor="0.18",
+                elinewidth=1.15,
+                capsize=2.6,
+                zorder=4,
+            )
 
     ax_rank.axvline(readme_ref_nats, color="#495057", ls="--", lw=1.05, zorder=1)
     ax_rank.text(
@@ -325,11 +349,11 @@ def draw_prototyping_summary(
 
     for idx, (r, val, std) in enumerate(zip(ordered, vals, stds)):
         bpc = val / np.log(2.0)
+        note = r.get("badge", "")
+        suffix = f"  [{note}]" if note else ""
         if std > 0.0:
-            txt = f"{val:.4f}±{std:.4f} ({bpc:.3f} bpc)"
+            txt = f"{val:.4f}±{std:.4f} ({bpc:.3f} bpc){suffix}"
         else:
-            note = r.get("badge", "")
-            suffix = f"  [{note}]" if note else ""
             txt = f"{val:.4f} ({bpc:.3f} bpc){suffix}"
         weight = "bold" if idx == 0 else "normal"
         t_col = "#7a1c1d" if idx == 0 else "0.20"
@@ -339,96 +363,197 @@ def draw_prototyping_summary(
             txt,
             va="center",
             ha="left",
-            fontsize=7.55,
+            fontsize=7.35,
             color=t_col,
             weight=weight,
-            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.72, "pad": 0.6},
+            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.74, "pad": 0.5},
             zorder=5,
         )
 
     ax_rank.set_yticks(ys)
-    ax_rank.set_yticklabels(labels, fontsize=8.0, color="0.18")
+    ax_rank.set_yticklabels(labels, fontsize=7.9, color="0.18")
     ax_rank.invert_yaxis()
     ax_rank.set_xlim(x_min, x_max)
     ax_rank.set_ylim(n_bars - 0.35, -1.18)
-    ax_rank.set_xlabel("full 325-window held-out strided tail loss (nats/char, lower is better)", fontsize=8.7)
+    ax_rank.set_xlabel("BPE full 325-window held-out strided tail loss (nats/char, lower is better)", fontsize=8.7)
     ax_rank.spines[["top", "right"]].set_visible(False)
     ax_rank.set_title(
-        "ranked 1-page .sel & via variants on identical held-out text",
+        "ranked 1-page models/bpe.sel variants on identical held-out text",
         fontsize=9.8,
         color="0.28",
         pad=8,
     )
 
     legend_handles = [
-        mpatches.Patch(color="#bc4749", label="Round 2 .sel edits (ALiBi / RMSNorm / SwiGLU / RegXent)"),
-        mpatches.Patch(color="#2a6f97", label="Unmodified bpe.sel + multi-stage >> WSD"),
-        mpatches.Patch(color="#5c8aa8", label="Round 1 .sel edits on PosEnc"),
+        mpatches.Patch(color="#bc4749", label="Round 2 .sel edits (ALiBi / RMSNorm / SwiGLU / RegXent / tied)"),
+        mpatches.Patch(color="#2a6f97", label="Unmodified bpe.sel + WSD / floor schedules"),
+        mpatches.Patch(color="#5c8aa8", label="Round 1 .sel edits on learned PosEnc"),
         mpatches.Patch(color="#495057", label="Reference / Round-1 cosine baseline"),
     ]
     ax_rank.legend(
         handles=legend_handles,
         frameon=False,
-        fontsize=7.25,
+        fontsize=7.2,
         ncol=2,
         loc="upper center",
-        bbox_to_anchor=(0.46, -0.105),
-        columnspacing=1.1,
+        bbox_to_anchor=(0.46, -0.082 if has_char else -0.105),
+        columnspacing=1.0,
     )
 
-    # Top-right: cumulative causal staircase
+    # Top-right: factorial causal staircase
     sx = np.arange(len(staircase))
     sy = [float(s["loss"]) for s in staircase]
+    s_stds = [float(s.get("std", 0.0) or 0.0) for s in staircase]
     s_labels = [str(s["step_label"]) for s in staircase]
 
-    ax_step.plot(sx, sy, "o-", color="#2a6f97", lw=2.1, ms=5.8, zorder=3)
-    ax_step.plot([sx[-1]], [sy[-1]], "o", color="#9e2a2b", ms=7.2, zorder=4)
+    ax_step.plot(sx, sy, "o-", color="#2a6f97", lw=2.1, ms=5.6, zorder=3)
+    ax_step.plot([sx[-1]], [sy[-1]], "o", color="#9e2a2b", ms=7.0, zorder=4)
+    for i, (yv, sv) in enumerate(zip(sy, s_stds)):
+        if sv > 0.0:
+            ax_step.errorbar(
+                [i],
+                [yv],
+                yerr=[sv],
+                fmt="none",
+                ecolor="0.25",
+                elinewidth=1.05,
+                capsize=2.5,
+                zorder=4,
+            )
+
     ax_step.axhline(readme_ref_nats, color="0.52", ls="--", lw=1.0, zorder=1)
     ax_step.text(
-        sx[-1] + 0.15,
+        sx[-1] + 0.16,
         readme_ref_nats + 0.0055,
         f"README AdamW + clip ({readme_ref_nats:.4f})",
         ha="right",
         va="bottom",
-        fontsize=7.4,
+        fontsize=7.3,
         color="0.32",
     )
 
-    for i, (pt, y_val) in enumerate(zip(staircase, sy)):
+    for i, (pt, y_val, sv) in enumerate(zip(staircase, sy, s_stds)):
         delta = (y_val - sy[i - 1]) if i > 0 else 0.0
         tag = f"{y_val:.4f}" if i == 0 else f"{y_val:.4f}\n({delta:+.4f})"
-        dy = 0.010 if i == 0 else -0.013
+        dy = (0.011 + sv) if i == 0 else -(0.014 + sv)
         va = "bottom" if dy > 0 else "top"
         col = "#9e2a2b" if i == len(sy) - 1 else "0.20"
         wt = "bold" if i == len(sy) - 1 else "normal"
-        ax_step.text(i, y_val + dy, tag, ha="center", va=va, fontsize=7.4, color=col, weight=wt)
+        ax_step.text(i, y_val + dy, tag, ha="center", va=va, fontsize=7.25, color=col, weight=wt)
 
     ax_step.set_xticks(sx)
-    ax_step.set_xticklabels(s_labels, fontsize=7.6, color="0.20")
-    ax_step.set_xlim(-0.38, len(sx) - 0.50)
-    ax_step.set_ylim(min(sy) - 0.058, max(sy) + 0.044)
-    ax_step.set_ylabel("full-holdout tail (nats/char)", fontsize=8.5)
+    ax_step.set_xticklabels(s_labels, fontsize=7.4, color="0.20")
+    ax_step.set_xlim(-0.38, len(sx) - 0.48)
+    ax_step.set_ylim(min(sy) - 0.068, max(sy) + 0.046)
+    ax_step.set_ylabel("BPE holdout (nats/c)", fontsize=8.4)
     ax_step.spines[["top"]].set_visible(False)
 
     ax_bpc = ax_step.twinx()
     y0, y1 = ax_step.get_ylim()
     ax_bpc.set_ylim(y0 / np.log(2.0), y1 / np.log(2.0))
-    ax_bpc.set_ylabel("bits / char", fontsize=8.3, color="0.38")
-    ax_bpc.tick_params(axis="y", labelsize=7.8, colors="0.38")
+    ax_bpc.set_ylabel("bits / char", fontsize=8.2, color="0.38")
+    ax_bpc.tick_params(axis="y", labelsize=7.6, colors="0.38")
     ax_bpc.spines[["top"]].set_visible(False)
 
     ax_step.set_title(
-        f"step-by-step attribution ({sy[-1] - sy[0]:+.4f} nats/char vs. control, −4,096 params)",
-        fontsize=9.5,
+        f"3-seed BPE factorial attribution ({sy[-1] - sy[0]:+.4f} nats/c vs. control, −3,796 params)",
+        fontsize=9.4,
         color="0.28",
-        pad=8,
+        pad=7,
     )
+
+    # Middle-right: 3-seed transfer onto raw character model (`models/char.sel`)
+    if ax_char is not None and char_transfer:
+        c_ord = sorted(char_transfer, key=lambda r: float(r["loss"]))
+        cy = np.arange(len(c_ord))
+        c_vals = [float(r["loss"]) for r in c_ord]
+        c_stds = [float(r.get("std", 0.0) or 0.0) for r in c_ord]
+        c_cols = [category_colors.get(r.get("category", "schedule"), "#2a6f97") for r in c_ord]
+        c_lbls = [str(r["label"]) for r in c_ord]
+
+        cx_min = 1.19
+        cx_max = max(max(c_vals) + 0.095, char_4gram_nats + 0.030)
+        ax_char.barh(
+            cy,
+            [v - cx_min for v in c_vals],
+            left=cx_min,
+            height=0.60,
+            color=c_cols,
+            alpha=0.93,
+            zorder=2,
+        )
+        for idx, (cv, cs) in enumerate(zip(c_vals, c_stds)):
+            if cs > 0.0:
+                ax_char.errorbar(
+                    [cv],
+                    [idx],
+                    xerr=[cs],
+                    fmt="none",
+                    ecolor="0.18",
+                    elinewidth=1.1,
+                    capsize=2.5,
+                    zorder=4,
+                )
+
+        ax_char.axvline(char_readme_ref_nats, color="#495057", ls="--", lw=1.0, zorder=1)
+        ax_char.text(
+            char_readme_ref_nats - 0.002,
+            -0.62,
+            f"README char ({char_readme_ref_nats:.4f})",
+            fontsize=7.0,
+            color="#343a40",
+            ha="right",
+            va="bottom",
+        )
+        ax_char.axvline(char_4gram_nats, color="0.58", ls=":", lw=1.0, zorder=1)
+        ax_char.text(
+            char_4gram_nats + 0.002,
+            -0.62,
+            f"4-gram ({char_4gram_nats:.4f})",
+            fontsize=7.0,
+            color="0.38",
+            ha="left",
+            va="bottom",
+        )
+
+        ctrl_char = max(c_vals)
+        for idx, (r, cv, cs) in enumerate(zip(c_ord, c_vals, c_stds)):
+            cbpc = cv / np.log(2.0)
+            delta_c = cv - ctrl_char
+            d_str = f" [{delta_c:+.4f}]" if idx < len(c_ord) - 1 else " [ctrl]"
+            txt = f"{cv:.4f}±{cs:.4f} ({cbpc:.3f} bpc){d_str}"
+            ax_char.text(
+                cv + cs + 0.003,
+                idx,
+                txt,
+                va="center",
+                ha="left",
+                fontsize=7.25,
+                color="#7a1c1d" if idx == 0 else "0.20",
+                weight="bold" if idx == 0 else "normal",
+                bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.75, "pad": 0.4},
+                zorder=5,
+            )
+
+        ax_char.set_yticks(cy)
+        ax_char.set_yticklabels(c_lbls, fontsize=7.65, color="0.18")
+        ax_char.invert_yaxis()
+        ax_char.set_xlim(cx_min, cx_max)
+        ax_char.set_ylim(len(c_ord) - 0.35, -1.05)
+        ax_char.set_xlabel("models/char.sel full 797-window holdout tail (nats/char, seeds=0..2)", fontsize=8.2)
+        ax_char.spines[["top", "right"]].set_visible(False)
+        ax_char.set_title(
+            "out-of-regime transfer: raw character baby (V=65, −0.0654 nats/c vs. WSD control)",
+            fontsize=9.3,
+            color="0.28",
+            pad=7,
+        )
 
     # Bottom-right: declarative .sel edits + referee invariants
     ax_code.set_axis_off()
     ax_code.set_title(
         "declarative .sel edits & verification invariants (0 compiler lines touched)",
-        fontsize=9.5,
+        fontsize=9.3,
         color="0.28",
         pad=4,
     )
@@ -437,12 +562,12 @@ def draw_prototyping_summary(
         "slope[h: 0..NH-1] = 2 ^ (-8 * (h + 1) / NH)\n"
         "alibi[h, i, j]    = M[i, j] + sqrt(DK) * slope[h] * relu(pos[i] - pos[j])\n"
         "rms(x)            = x / sqrt(mean(x * x) + 1e-5)\n"
-        "ffn_relu2         : relu(W1 norm(x) + b1) ^ 2\n"
+        "ffn_swiglu        : W2 (silu(Wg nx + bg) * (Wu nx + bu)) + b2   [DHG = 2/3 DH]\n"
         "reg_xent(z, y)    = 0.985*xent(z,y) + 0.015*(lse(z)-mean(z)) + 1e-4*lse(z)^2\n"
-        "via               : adam(0.008, 578) >> adam(0.0024, 153) >> adam(0.0008, 119)"
+        "codec(v, dm, f)   ? Em[v, dm] = \\x. map(\\h. Em rms(h)) (f Em[x])"
     )
     box_patch = mpatches.FancyBboxPatch(
-        (0.0, 0.43),
+        (0.0, 0.44),
         0.995,
         0.54,
         boxstyle="round,pad=0.02,rounding_size=0.02",
@@ -454,37 +579,37 @@ def draw_prototyping_summary(
     ax_code.add_patch(box_patch)
     ax_code.text(
         0.022,
-        0.935,
+        0.94,
         sel_snippet,
         transform=ax_code.transAxes,
         va="top",
         ha="left",
         family="monospace",
-        fontsize=6.95,
+        fontsize=6.85,
         color="#1d3557",
-        linespacing=1.35,
+        linespacing=1.32,
     )
 
     inv_lines = invariants or [
         "• 0 sel / sel2metal lowering, VJP, or Metal codegen lines changed across 12 variants",
-        "• 254–357 Metal kernels emitted in 20–30 ms; 850-step GPU training in 4.0–7.2 s",
-        "• 20/20 GPU checkpoints verified vs. float64 NumPy (max |diff| = 4.99e-7 nats/char)",
-        "• Preliminary: seed=0 on tiny BPE (13.7 passes); 3-seed, ablations & A0 queued next",
+        "• 55/55 Metal f32 GPU runs (BPE + char, seeds 0..2) verified vs. float64 NumPy (< 5.8e-7)",
+        "• Bit-exact deterministic Metal GPU trajectories across repeated runs; 3.3–4.1 s warm / run",
+        "• Preliminary scope: tiny rung complete (BPE + char); 1-pass Rung A0 (1.4M params) next",
     ]
     ax_code.text(
         0.0,
-        0.35,
+        0.36,
         "\n".join(inv_lines),
         transform=ax_code.transAxes,
         va="top",
         ha="left",
-        fontsize=7.35,
+        fontsize=7.25,
         color="0.22",
-        linespacing=1.38,
+        linespacing=1.35,
     )
 
-    fig.suptitle(title, y=0.975, fontsize=11.1, weight="bold", color="0.14")
-    fig.subplots_adjust(left=0.225, right=0.945, top=0.895, bottom=0.145)
+    fig.suptitle(title, y=0.978, fontsize=11.1, weight="bold", color="0.14")
+    fig.subplots_adjust(left=0.22, right=0.945, top=0.915, bottom=0.115)
 
     out_png = Path(out_png)
     out_png.parent.mkdir(parents=True, exist_ok=True)

@@ -212,24 +212,22 @@ autodiff, or Metal codegen changes** (extending `sel`'s one-line-edit thesis
 from textbook exposition in `zoo`/`denoise` to empirical architecture and
 objective search).
 
-In **preliminary** `seed=0` sweeps on the `tiny` BPE rung (`850` steps,
-`3.15M` characters seen in `4.0–7.2 s` per run on Apple M3 Ultra `metal-f32`,
-`20/20` checkpoints cross-checked to $\lt 5\times 10^{-7}\ \mathrm{nats/char}$
-against pure-NumPy `float64`), chaining a 3-stage `>>` WSD cooldown schedule
-with two lines of shift-invariant ALiBi attention (dropping `posenc`,
-$-4{,}096$ weights) and squared-ReLU (`r2_06`) lowered full 325-window
-held-out strided tail loss from **`1.2811` $\to$ `1.0665` $\mathrm{nats/char}$
-(`1.5386` $\mathrm{bpc}$)**—**$0.0623\ \mathrm{nats/char}$ below** the tuned
-AdamW + gradient-clipping receipt (`1.1288`) above:
+Across **55 Metal `f32` GPU runs** on the `tiny` rung (`3.3–4.1 s` per warm
+850-step run on Apple M3 Ultra, `55/55` checkpoints verified to
+$\lt 5.8\times 10^{-7}\ \mathrm{nats/char}$ against pure-NumPy `float64`,
+labeled preliminary pending 1-pass Rung `A0` scale-up), pairing a 3-stage `>>`
+WSD schedule with 2-line shift-invariant ALiBi attention, 1-line `RMSNorm`, and
+2-line iso-parameter `SwiGLU` (`r2_08`, $-3{,}796$ parameters) won across
+`seeds = 0, 1, 2` on **both** tokenizations:
+
+- **`models/bpe.sel` (`V = 512`, full 325-window holdout):** **`1.0658 ± 0.0091` $\mathrm{nats/char}$ (`1.5376` $\mathrm{bpc}$)**—down from `1.2811` Round-1 control and **`0.0629` $\mathrm{nats/char}$ below** the `1.1288` AdamW + clip receipt above (`r2_06` `ALiBi + ReLU^2`: `1.0682 ± 0.0052`; `-21.9%`-param tied `codec` `r2_11`: `1.0754`).
+- **`models/char.sel` (`V = 65`, full 797-window holdout, out-of-regime transfer):** **`1.2516 ± 0.0050` $\mathrm{nats/char}$ (`1.8057` $\mathrm{bpc}$)**—**`0.0654` $\mathrm{nats/char}$ below** matched WSD control (`1.3170 ± 0.0076`) and **`0.0853` $\mathrm{nats/char}$ (`0.123` $\mathrm{bpc}$) below** the `1.3369` `char.sel` receipt above:
 
 ![Preliminary: Algorithmic prototyping in Selection Calculus](figures/sel_prototyping_preliminary.png)
 
-See [`docs/PROTOTYPING.md`](docs/PROTOTYPING.md) for the exact 1–3 line `.sel`
-diffs (ALiBi, `RMSNorm` cutting `45` Metal kernels, $\mathrm{ReLU}^2$,
-iso-parameter `SwiGLU`, tied `codec` embeddings, and label-smoothed/Z-loss
-`reg_xent`), full Round-1 and Round-2 receipts, scope boundaries, and the
-queued multi-seed / extended-ablation / Rung-`A0` follow-up commands
-(`python3 experiments/plot_prototyping.py` refreshes the chart automatically).
+See [`docs/PROTOTYPING.md`](docs/PROTOTYPING.md) for the factorial ablations,
+exact 1–3 line `.sel` diffs, scope boundaries, and reproduction commands
+(`python3 experiments/plot_prototyping.py` renders the chart).
 
 ## Pre-registered Ladder A scaling plan (full 2.2 GB TinyStories)
 

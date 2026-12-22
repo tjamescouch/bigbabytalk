@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Render the Selection Calculus algorithmic-prototyping summary figure
 (`figures/sel_prototyping_preliminary.png`) from `artifacts/sweeps/` JSON receipts
-(or from the verified preliminary baseline table when `artifacts/sweeps/` is absent).
+(with verified multi-seed BPE and `models/char.sel` transfer fallbacks embedded so
+the figure is reproducible even in a clean checkout).
 
-Re-running this script after longer sweeps (`--suite all`, `--seeds 0,1,2`, etc.)
-automatically folds in newly completed Round-2 ablations and multi-seed error bars:
-
+Usage:
   python3 experiments/plot_prototyping.py
-  python3 experiments/plot_prototyping.py --round2 artifacts/sweeps/sel2metal_round2/summary.json
 """
 from __future__ import annotations
 
@@ -22,53 +20,85 @@ if str(REPO_ROOT) not in sys.path:
 
 from bigbabytalk.plots import draw_prototyping_summary  # noqa: E402
 
-# Verified preliminary receipts on full 325-window strided holdout (`tiny` BPE, V=512, seed=0)
+# Verified BPE receipts on full 325-window strided holdout (`tiny` BPE, V=512; 3-seed where noted)
 VERIFIED_PRELIMINARY_BARS: list[dict] = [
     {
-        "id": "r2_06_alibi_relu2_wsd3_lr8e3",
-        "label": "r2_06  ALiBi + ReLU² + WSD-3",
-        "loss": 1.0664722515739713,
-        "std": 0.0,
+        "id": "r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3",
+        "label": "r2_08  ALiBi + RMSNorm + SwiGLU (3-seed)",
+        "loss": 1.065805590397433,
+        "std": 0.009141478903319511,
         "category": "r2_winner",
-        "badge": "−4,096 params",
+        "badge": "−3.8k params",
     },
     {
-        "id": "r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3",
-        "label": "r2_08  ALiBi + RMSNorm + SwiGLU",
-        "loss": 1.0693080321887907,
+        "id": "r2_09_alibi_rmsnorm_relu2_wsd3_lr1e2",
+        "label": "r2_09  ALiBi + RMSNorm + ReLU² (lr=1e-2)",
+        "loss": 1.066430886516445,
         "std": 0.0,
         "category": "r2_arch",
-        "badge": "−3,796 params",
+        "badge": "−45 kernels",
+    },
+    {
+        "id": "r2_12_alibi_rmsnorm_swiglu_batch16_wsd3",
+        "label": "r2_12  ALiBi + RMSNorm + SwiGLU (batch=16)",
+        "loss": 1.0677740815285495,
+        "std": 0.0,
+        "category": "r2_arch",
+        "badge": "1.5× steps",
+    },
+    {
+        "id": "r2_06_alibi_relu2_wsd3_lr8e3",
+        "label": "r2_06  ALiBi + ReLU² + WSD-3 (3-seed)",
+        "loss": 1.0682407762357455,
+        "std": 0.005213007329089705,
+        "category": "r2_arch",
+        "badge": "−4.1k params",
     },
     {
         "id": "r2_10_alibi_rmsnorm_relu2_regxent_wsd3",
-        "label": "r2_10  ALiBi + RMSNorm + ReLU² + RegXent",
-        "loss": 1.0708427509172436,
-        "std": 0.0,
+        "label": "r2_10  ALiBi + RMSNorm + ReLU² + RegXent (3-seed)",
+        "loss": 1.0711501888575279,
+        "std": 0.0035408197288168573,
         "category": "r2_arch",
-        "badge": "−40 kernels",
+        "badge": "lowest std",
     },
     {
         "id": "r2_07_alibi_rmsnorm_relu2_wsd3_lr8e3",
-        "label": "r2_07  ALiBi + RMSNorm + ReLU²",
+        "label": "r2_07  ALiBi + RMSNorm + ReLU² (lr=8e-3)",
         "loss": 1.073747684455724,
         "std": 0.0,
         "category": "r2_arch",
         "badge": "−45 kernels",
     },
     {
-        "id": "r2_03_wsd3_lr8e3",
-        "label": "r2_03  bpe.sel + 3-stage >> WSD (8e-3)",
-        "loss": 1.088209958810216,
+        "id": "r2_11_alibi_tied_relu2_wsd3_lr8e3",
+        "label": "r2_11  ALiBi + tied codec + RMSNorm + ReLU²",
+        "loss": 1.0753642027922565,
         "std": 0.0,
+        "category": "r2_arch",
+        "badge": "−21.9% params",
+    },
+    {
+        "id": "r2_05_alibi_relu_wsd3_lr8e3",
+        "label": "r2_05  ALiBi + plain ReLU + WSD-3 (3-seed)",
+        "loss": 1.0794343650685236,
+        "std": 0.007815184961153583,
+        "category": "r2_arch",
+        "badge": "ALiBi only",
+    },
+    {
+        "id": "r2_03_wsd3_lr8e3",
+        "label": "r2_03  bpe.sel + 3-stage >> WSD (3-seed)",
+        "loss": 1.0881359197105736,
+        "std": 0.011654369017307459,
         "category": "schedule",
         "badge": "",
     },
     {
         "id": "r2_01_r1_champion_wsd_lr6e3",
-        "label": "r2_01  Round-1 winner (2-stage >> WSD)",
-        "loss": 1.095695550370908,
-        "std": 0.0,
+        "label": "r2_01  Round-1 winner 2-stage >> WSD (3-seed)",
+        "loss": 1.0894400104023563,
+        "std": 0.013420086334556627,
         "category": "schedule",
         "badge": "",
     },
@@ -81,8 +111,16 @@ VERIFIED_PRELIMINARY_BARS: list[dict] = [
         "badge": "",
     },
     {
+        "id": "r2_02_cosine_floor_lr8e3",
+        "label": "r2_02  bpe.sel + cosine floor (8e-3 → 8e-4)",
+        "loss": 1.1097542725571485,
+        "std": 0.0,
+        "category": "schedule",
+        "badge": "",
+    },
+    {
         "id": "04_lr8e3",
-        "label": "r1_04  bpe.sel + cosine lr=8e-3",
+        "label": "r1_04  bpe.sel + cosine lr=8e-3 (floor 0)",
         "loss": 1.1165752855132946,
         "std": 0.0,
         "category": "schedule",
@@ -130,27 +168,65 @@ VERIFIED_PRELIMINARY_BARS: list[dict] = [
     },
 ]
 
+VERIFIED_CHAR_TRANSFER: list[dict] = [
+    {
+        "id": "r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3",
+        "label": "ALiBi + RMS + SwiGLU",
+        "loss": 1.251614916923299,
+        "std": 0.004973149115241009,
+        "category": "r2_winner",
+    },
+    {
+        "id": "r2_06_alibi_relu2_wsd3_lr8e3",
+        "label": "ALiBi + ReLU² + WSD-3",
+        "loss": 1.2667409945571146,
+        "std": 0.0016409733691813094,
+        "category": "r2_arch",
+    },
+    {
+        "id": "r2_03_wsd3_lr8e3",
+        "label": "char.sel + 3-stage WSD",
+        "loss": 1.3166018804198243,
+        "std": 0.013765311846757625,
+        "category": "schedule",
+    },
+    {
+        "id": "r2_01_r1_champion_wsd_lr6e3",
+        "label": "char.sel + 2-stage WSD",
+        "loss": 1.317011912162096,
+        "std": 0.007630723624801138,
+        "category": "schedule",
+    },
+]
+
 EXTENDED_LABELS: dict[str, tuple[str, str, str]] = {
     "r2_02_cosine_floor_lr8e3": ("r2_02  bpe.sel + cosine floor (8e-3 → 8e-4)", "schedule", ""),
-    "r2_05_alibi_relu_wsd3_lr8e3": ("r2_05  ALiBi + plain ReLU + WSD-3", "r2_arch", "−4,096 params"),
+    "r2_05_alibi_relu_wsd3_lr8e3": ("r2_05  ALiBi + plain ReLU + WSD-3", "r2_arch", "ALiBi only"),
     "r2_09_alibi_rmsnorm_relu2_wsd3_lr1e2": ("r2_09  ALiBi + RMSNorm + ReLU² (lr=1e-2)", "r2_arch", "−45 kernels"),
     "r2_11_alibi_tied_relu2_wsd3_lr8e3": ("r2_11  ALiBi + tied codec + RMSNorm + ReLU²", "r2_arch", "−21.9% params"),
     "r2_12_alibi_rmsnorm_swiglu_batch16_wsd3": ("r2_12  ALiBi + RMSNorm + SwiGLU (batch=16)", "r2_arch", "1.5× steps"),
 }
 
 
-def _merge_round2_json(bars_by_id: dict[str, dict], json_path: Path) -> int:
+def _merge_round2_json(bars_by_id: dict[str, dict], json_path: Path, n_seeds_by_id: dict[str, int]) -> int:
     if not json_path.exists():
         return 0
     payload = json.loads(json_path.read_text(encoding="utf-8"))
+    if payload.get("model", "bpe") != "bpe":
+        return 0
     max_seeds = 1
     for rec in payload.get("aggregated", []):
         eid = rec["id"]
         fh = rec.get("full_hold_tail_mean")
         if fh is None:
             continue
+        ns = int(rec.get("n_seeds", 1))
         fh_std = float(rec.get("full_hold_tail_std") or 0.0)
-        max_seeds = max(max_seeds, int(rec.get("n_seeds", 1)))
+        max_seeds = max(max_seeds, ns)
+        # Prefer multi-seed estimates over single-seed estimates when merging multiple files
+        if ns < n_seeds_by_id.get(eid, 0):
+            continue
+        n_seeds_by_id[eid] = ns
         if eid in bars_by_id:
             bars_by_id[eid]["loss"] = float(fh)
             bars_by_id[eid]["std"] = fh_std
@@ -167,6 +243,20 @@ def _merge_round2_json(bars_by_id: dict[str, dict], json_path: Path) -> int:
     return max_seeds
 
 
+def _merge_char_json(char_by_id: dict[str, dict], json_path: Path) -> None:
+    if not json_path.exists():
+        return
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    if payload.get("model") != "char":
+        return
+    for rec in payload.get("aggregated", []):
+        eid = rec["id"]
+        fh = rec.get("full_hold_tail_mean")
+        if fh is not None and eid in char_by_id:
+            char_by_id[eid]["loss"] = float(fh)
+            char_by_id[eid]["std"] = float(rec.get("full_hold_tail_std") or 0.0)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Render SEL algorithmic prototyping summary chart")
     ap.add_argument(
@@ -177,11 +267,19 @@ def main(argv: list[str] | None = None) -> int:
             "artifacts/sweeps/sel2metal_round2_ext/summary.json",
             "artifacts/sweeps/sel2metal_round2_3seed/summary.json",
         ],
-        help="Optional Round-2 summary.json path(s) to merge over preliminary receipts",
+        help="Optional Round-2 BPE summary.json path(s) to merge",
+    )
+    ap.add_argument(
+        "--char-transfer",
+        default="artifacts/sweeps/sel2metal_char_transfer/summary.json",
+        help="Optional char-model transfer summary.json path",
     )
     ap.add_argument(
         "--title",
-        default=None,
+        default=(
+            "Preliminary: Algorithmic prototyping in Selection Calculus on Apple Silicon Metal "
+            "(tiny BPE & char, seeds=0..2)"
+        ),
         help="Custom figure suptitle",
     )
     ap.add_argument(
@@ -193,10 +291,17 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     bars_by_id = {b["id"]: dict(b) for b in VERIFIED_PRELIMINARY_BARS}
-    max_seeds = 1
+    n_seeds_by_id = {
+        b["id"]: (3 if float(b.get("std") or 0.0) > 0.0 else 1)
+        for b in VERIFIED_PRELIMINARY_BARS
+    }
     for p_str in args.round2:
         p = Path(p_str) if Path(p_str).is_absolute() else (REPO_ROOT / p_str)
-        max_seeds = max(max_seeds, _merge_round2_json(bars_by_id, p))
+        _merge_round2_json(bars_by_id, p, n_seeds_by_id)
+
+    char_by_id = {c["id"]: dict(c) for c in VERIFIED_CHAR_TRANSFER}
+    cp = Path(args.char_transfer) if Path(args.char_transfer).is_absolute() else (REPO_ROOT / args.char_transfer)
+    _merge_char_json(char_by_id, cp)
 
     bars = list(bars_by_id.values())
     best = min(bars, key=lambda r: float(r["loss"]))
@@ -207,27 +312,41 @@ def main(argv: list[str] | None = None) -> int:
         best["category"] = "r2_winner"
 
     staircase = [
-        {"step_label": "Baseline\ncosine 3e-3", "loss": bars_by_id["01_baseline_lr3e3"]["loss"]},
-        {"step_label": "Peak LR\n8e-3", "loss": bars_by_id["04_lr8e3"]["loss"]},
-        {"step_label": "2-stage\n>> WSD", "loss": bars_by_id["r2_01_r1_champion_wsd_lr6e3"]["loss"]},
-        {"step_label": "3-stage\n>> WSD", "loss": bars_by_id["r2_03_wsd3_lr8e3"]["loss"]},
-        {"step_label": "2-line ALiBi\n+ ReLU²", "loss": bars_by_id["r2_06_alibi_relu2_wsd3_lr8e3"]["loss"]},
+        {
+            "step_label": "Baseline\ncosine 3e-3",
+            "loss": bars_by_id["01_baseline_lr3e3"]["loss"],
+            "std": bars_by_id["01_baseline_lr3e3"].get("std", 0.0),
+        },
+        {
+            "step_label": "WSD-3\nbpe.sel",
+            "loss": bars_by_id["r2_03_wsd3_lr8e3"]["loss"],
+            "std": bars_by_id["r2_03_wsd3_lr8e3"].get("std", 0.0),
+        },
+        {
+            "step_label": "+ 2-line\nALiBi",
+            "loss": bars_by_id["r2_05_alibi_relu_wsd3_lr8e3"]["loss"],
+            "std": bars_by_id["r2_05_alibi_relu_wsd3_lr8e3"].get("std", 0.0),
+        },
+        {
+            "step_label": "+ Primer\nReLU²",
+            "loss": bars_by_id["r2_06_alibi_relu2_wsd3_lr8e3"]["loss"],
+            "std": bars_by_id["r2_06_alibi_relu2_wsd3_lr8e3"].get("std", 0.0),
+        },
+        {
+            "step_label": "+ RMSNorm\n& SwiGLU",
+            "loss": bars_by_id["r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3"]["loss"],
+            "std": bars_by_id["r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3"].get("std", 0.0),
+        },
     ]
-
-    seed_note = f"seeds=0..{max_seeds - 1}" if max_seeds > 1 else "seed=0"
-    prefix = "Preliminary: " if max_seeds == 1 else ""
-    fig_title = args.title or (
-        f"{prefix}Algorithmic prototyping in Selection Calculus on Apple Silicon Metal "
-        f"(tiny BPE, V=512, {seed_note})"
-    )
 
     out_path = draw_prototyping_summary(
         bars=bars,
         staircase=staircase,
+        char_transfer=list(char_by_id.values()),
         out_png=Path(args.out),
         readme_ref_nats=bars_by_id["readme_family_receipt"]["loss"],
         r1_winner_nats=bars_by_id["r2_01_r1_champion_wsd_lr6e3"]["loss"],
-        title=fig_title,
+        title=args.title,
     )
     print(f"Wrote figure -> {out_path}")
     return 0
