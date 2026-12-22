@@ -2675,10 +2675,17 @@ def run_chat_repl(
     top_p: float = 0.90,
     repetition_penalty: float = 1.12,
     max_new_tokens: int = 220,
+    train_corpus: str | None = None,
     in_stream=None,
     out_stream=None,
 ) -> None:
     """Interactive terminal chat loop with live token streaming and slash commands."""
+    from .provenance import (
+        flatten_training_whitespace,
+        format_provenance_terminal,
+        trace_text_provenance,
+    )
+
     inp = sys.stdin if in_stream is None else in_stream
     out = sys.stdout if out_stream is None else out_stream
     decoder = ALiBiSwiGLUDecoder(params, max_seq=max(512, context_tokens * 3))
@@ -2695,7 +2702,7 @@ def run_chat_repl(
     out.write("\n" + "=" * 78 + "\n")
     out.write(f"Baby Chat (r2_08: ALiBi + RMSNorm + SwiGLU | {n_params:,} params | {step_s}{loss_s})\n")
     out.write(
-        "Commands: /reset (new chat) | /raw <prompt> (raw story completion) | "
+        "Commands: /reset | /trace (highlight verbatim train spans) | /raw <prompt> | "
         "/temp <T> | /top_p <P> | /rep <R> | /tokens <N> | /quit\n"
     )
     out.write(
@@ -2706,10 +2713,29 @@ def run_chat_repl(
     out.flush()
 
     turns: list[tuple[str, str]] = []
+    last_generated: str = ""
+    cached_corpus: str | None = flatten_training_whitespace(train_corpus) if train_corpus is not None else None
+    count_cache: dict[str, int] = {}
     cur_temp = float(temperature)
     cur_top_p = float(top_p)
     cur_rep = float(repetition_penalty)
     cur_max_tok = int(max_new_tokens)
+
+    def _get_trace_corpus() -> str | None:
+        nonlocal cached_corpus
+        if cached_corpus is not None:
+            return cached_corpus
+        shards_dir = meta.get("shards_dir")
+        if not shards_dir:
+            return None
+        tr_bin = Path(shards_dir) / "train.u16.bin"
+        if not tr_bin.exists():
+            return None
+        out.write(f"[trace] loading training shard {tr_bin} ...\n")
+        out.flush()
+        raw_txt = bpe.decode(np.fromfile(tr_bin, dtype=np.uint16))
+        cached_corpus = flatten_training_whitespace(raw_txt)
+        return cached_corpus
 
     while True:
         out.write("You > ")
@@ -2741,6 +2767,7 @@ def run_chat_repl(
             if cmd == "/help":
                 out.write(
                     "  /reset        Clear multi-turn conversation history\n"
+                    "  /trace [txt]  Decompose last reply (or [txt]) into exact verbatim training spans\n"
                     "  /raw <text>   Complete raw text without User:/Baby: chat framing\n"
                     f"  /temp <val>   Set temperature (current: {cur_temp:.2f})\n"
                     f"  /top_p <val>  Set nucleus top_p (current: {cur_top_p:.2f})\n"
@@ -2748,6 +2775,21 @@ def run_chat_repl(
                     f"  /tokens <int> Set max reply tokens (current: {cur_max_tok})\n"
                     "  /quit         Exit chat\n\n"
                 )
+                out.flush()
+                continue
+            if cmd == "/trace":
+                target_txt = arg or last_generated
+                if not target_txt:
+                    out.write("[trace] no reply generated yet (chat first or pass /trace <text>)\n\n")
+                    out.flush()
+                    continue
+                corp = _get_trace_corpus()
+                if corp is None:
+                    out.write("[trace] training shard train.u16.bin not found in checkpoint metadata\n\n")
+                    out.flush()
+                    continue
+                rep = trace_text_provenance(target_txt, corp, count_cache=count_cache)
+                out.write(format_provenance_terminal(rep) + "\n\n")
                 out.flush()
                 continue
             if cmd == "/temp" and arg:
@@ -2774,7 +2816,7 @@ def run_chat_repl(
                 raw_prompt = arg or "Once upon a time, "
                 out.write(f"{raw_prompt}")
                 out.flush()
-                _ = generate_reply(
+                raw_gen = generate_reply(
                     decoder,
                     bpe,
                     raw_prompt,
@@ -2786,6 +2828,7 @@ def run_chat_repl(
                     stop_strings=(CHAT_END_TAG,),
                     stream_to=out,
                 )
+                last_generated = (raw_prompt + raw_gen).strip()
                 out.write("\n\n")
                 out.flush()
                 continue
@@ -2833,6 +2876,7 @@ def run_chat_repl(
         out.write("\n\n")
         out.flush()
         if clean_reply:
+            last_generated = clean_reply
             turns.append((msg, clean_reply))
             if len(turns) > 8:
                 turns = turns[-8:]

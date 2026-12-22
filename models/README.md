@@ -1,33 +1,114 @@
-# The `models/` family of big babies
+# `models/` — One-Page Selection Calculus Programs
 
-Every model in `bigbabytalk` lives here as a single readable page of
-[Selection Calculus](https://github.com/tjamescouch/sel), and every member of
-the family is judged on the **same held-out character cross-entropy yardstick**
-($\mathrm{nats/char}$ and $\mathrm{bits/char}$):
+Every model in `bigbabytalk` is a single page of
+[Selection Calculus (`sel`)](https://github.com/tjamescouch/sel), scored on the
+same held-out **nats per character** yardstick ($\mathrm{bpc} = \ell / \ln 2$)
+and compiled without source edits across `sel`, `jax`, `numpy` (`float64`
+referee), and native Apple Silicon Metal (`sel2metal` in `f32` or `df64`).
 
-| Model | File | Token stream & shard | Default $V$ (`tiny` / Ladder A) | Role in the family |
-| --- | --- | --- | --- | --- |
-| **`char`** | [`char.sel`](char.sel) | Normalized characters (`train.u8.bin`, `uint8`) | `65` / `96` | Pure character-level Ladder A baseline: zero segmentation assumptions, learns spelling from raw letters |
-| **`bpe`** | [`bpe.sel`](bpe.sel) | Byte-level BPE subwords (`train.u16.bin`, `uint16`) | `512` / `4096` | Eliminates `PLAN.md`'s ~3.5–4.2× character tax and widens effective story context by $c \approx 3.5\text{--}4.2\times$ at fixed window length $L$ |
-| **`taught`** | [`taught.sel`](taught.sel) | Character soft targets (`Xtr, Ytr, Ptr`) | `65` | Teacher-to-silicon distillation student matching `babytalk`'s 34,112-weight Q5.11 Verilog chip (`talk_lm.v`) |
+| File | Stream | Default $V$ (`tiny` / Ladder A) | Parameters (`tiny`) | Role |
+| --- | --- | ---: | ---: | --- |
+| [`char.sel`](char.sel) | `uint8` (`train.u8.bin`) | `65` / `96` | `111,360` | Raw character causal transformer (`Clen[c] == 1`) |
+| [`bpe.sel`](bpe.sel) | `uint16` (`train.u16.bin`) | `512` / `4,096` | `168,576` | Byte-level BPE causal transformer with exact `Clen[y[i]]` normalization |
+| [`taught.sel`](taught.sel) | `(Xtr, Ytr, Ptr)` | `65` | `34,112` | Soft-distillation student matching `babytalk`'s Q5.11 Verilog chip (`talk_lm.v`) |
 
-## One universal yardstick across `char.sel` and `bpe.sel`
+## 1. `char.sel` to `bpe.sel`: two added lines for character cross-entropy
 
-A subword model optimizes next-token cross-entropy (`nats/token`), which scales
-with average token length $c = \mathbb{E}[\mathrm{clen}(y)]$. Because canonical
-BPE segmentation $\tau(s) = (t_1, \dots, t_M)$ is an injective map into all
-token sequences whose concatenation equals $s$ ($\lvert s \rvert = \sum_{m=1}^{M} \mathrm{clen}[t_m]$),
-summing token cross-entropies and dividing by exact character length gives a
-rigorous upper bound on per-character negative log-likelihood:
+`char.sel` and `bpe.sel` run the exact same `net` definition:
+
+```sel
+embed(v, d)  ? Em[v, d] = \x. Em[x]
+posenc(n, d) ? P[n, d]  = \xs. xs + P
+
+attn(dm, dk, nh) ? Wq[nh, dk, dm], Wk[nh, dk, dm], Wv[nh, dk, dm], Wo[nh, dm, dk] = \xs. y
+  where q[h, i] = Wq[h] norm(xs[i]),
+        k[h, j] = Wk[h] norm(xs[j]),
+        v[h, j] = Wv[h] norm(xs[j]),
+        y[i] = xs[i] + +[h: 0..nh-1] Wo[h] E[j ~ %[j; sqrt(dk)] (M[i, j] - q[h, i] . k[h, j])] v[h, j]
+
+ffn(dm, dh) ? W1[dh, dm], b1[dh], W2[dm, dh], b2[dm] = map(\x. x + W2 relu(W1 norm(x) + b1) + b2)
+out(dm, v)  ? Wo[v, dm] = map(\x. Wo norm(x))
+
+block(dm, dk, nh, dh) = attn(dm, dk, nh) >> ffn(dm, dh)
+net = embed(V, DM) >> posenc(L, DM) >> (block(DM, DK, NH, DH) ** NL) >> out(DM, V)
+```
+
+Because canonical BPE encoding $\tau(s) = (t_1, \dots, t_M)$ injects each string
+$s$ into one sequence of length $\lvert s \rvert = \sum_{m=1}^{M} \mathrm{Clen}[t_m]$,
 
 ```math
 -\frac{1}{\lvert s \rvert}\log P_\theta(s) \;\le\; -\frac{1}{\lvert s \rvert}\sum_{m=1}^{M}\log p_\theta(t_m \mid t_{\lt m})
-\quad\Longrightarrow\quad
-\ell_{\mathrm{tail}}^{\mathrm{char}}(\theta) \;=\;
-\frac{\mathbb{E}_{(x,\,y)\sim D_{\mathrm{te}}}\sum_{i=L_2}^{L-1}\mathrm{xent}\big(\mathrm{net}_\theta(x)_i,\; y_i\big)}
-     {\mathbb{E}_{(x,\,y)\sim D_{\mathrm{te}}}\sum_{i=L_2}^{L-1}\mathrm{Clen}[y_i]}
 ```
 
-[`bpe.sel`](bpe.sel) writes that normalization directly in Selection Calculus
-via `Clen[y[i]]`, so `loss` and `tail_loss` always report $\mathrm{nats/char}$
-across the whole family.
+so `bpe.sel` converts subword cross-entropy to an upper bound on character
+negative log-likelihood directly inside `.sel`:
+
+```sel
+full_chars = E[(x, y) ~ Dte] +[i] Clen[y[i]]
+tail_chars = E[(x, y) ~ Dte] +[i: L2..L-1] Clen[y[i]]
+loss       = (E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i])) / full_chars
+tail_loss  = (E[(x, y) ~ Dte] +[i: L2..L-1] xent(net(x)[i], y[i])) / tail_chars
+```
+
+## 2. `bpe.sel` to `r2_08` (`ALiBi + RMSNorm + SwiGLU`)
+
+The variant used in `experiments/train_and_chat.py` (`render_r2_08_sel` in
+`bigbabytalk/chat.py`, also saved into every chat checkpoint directory as
+`bpe_alibi_rmsnorm_swiglu.sel`) drops `posenc(L, DM)`, folds linear distance
+slopes into the soft-selection score table `alibi[h, i, j]`, replaces `norm`
+with `rms`, and swaps the 2-matrix `relu` FFN (`DH`) for an iso-parameter
+3-matrix gated `silu` FFN (`DHG = round(2 * DH / 3)`):
+
+```sel
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)
+slope[h: 0..NH-1] = 2 ^ (-8 * (h + 1) / NH)
+alibi[h, i, j] = M[i, j] + sqrt(DK) * slope[h] * relu(pos[i] - pos[j])
+
+rms(x)  = x / sqrt(mean(x * x) + 1e-5)
+silu(u) = u * sigmoid(u)
+
+embed(v, d) ? Em[v, d] = \x. Em[x]
+
+attn(dm, dk, nh) ? Wq[nh, dk, dm], Wk[nh, dk, dm], Wv[nh, dk, dm], Wo[nh, dm, dk] = \xs. y
+  where q[h, i] = Wq[h] rms(xs[i]),
+        k[h, j] = Wk[h] rms(xs[j]),
+        v[h, j] = Wv[h] rms(xs[j]),
+        y[i] = xs[i] + +[h: 0..nh-1] Wo[h] E[j ~ %[j; sqrt(dk)] (alibi[h, i, j] - q[h, i] . k[h, j])] v[h, j]
+
+ffn(dm, dhg) ? Wg[dhg, dm], bg[dhg], Wu[dhg, dm], bu[dhg], W2[dm, dhg], b2[dm] =
+  map(\x. (\nx. x + W2 (silu(Wg nx + bg) * (Wu nx + bu)) + b2) (rms(x)))
+out(dm, v)  ? Wo[v, dm] = map(\x. Wo rms(x))
+
+block(dm, dk, nh, dh) = attn(dm, dk, nh) >> ffn(dm, dh)
+net = embed(V, DM) >> (block(DM, DK, NH, DHG) ** NL) >> out(DM, V)
+```
+
+At `tiny` scale ($L = 64, d_m = 64, N_L = 2, V = 512$), dropping `posenc`
+removes $64 \times 64 = 4{,}096$ weights (`168,576 -> 164,780` on BPE;
+`111,360 -> 107,564` on `char`).
+
+## 3. `taught.sel`: distilling back into `babytalk`'s Verilog chip
+
+[`taught.sel`](taught.sel) keeps the exact 1-layer post-norm geometry of
+`babytalk`'s `talk_lm.v` ($L = 16, d_m = 64, d_k = 32, d_h = 128, V = 65$,
+$34{,}112$ weights) and minimizes an equal blend of hard character labels $y_i$
+and teacher distributions $p_i$:
+
+```sel
+soft_xent(logits, p) = lse[c] logits[c] - p . logits
+taught = @ E[(x, y, p) ~ Dtr] +[i] (0.5 xent(net(x)[i], y[i]) + 0.5 soft_xent(net(x)[i], p[i])) / L
+```
+
+## Standalone Metal shader emission
+
+Any `.sel` program in `models/` compiles to standalone Metal Shading Language
+(`.metal`, in `f32` or Knuth double-float `df64`) plus pruned Ranked Tensor SSA
+IR (`.ir.txt`):
+
+```sh
+python3 -m bigbabytalk models
+python3 -m bigbabytalk compile-metal --model char --rung tiny --out artifacts/metal/char_tiny.metal
+python3 -m bigbabytalk compile-metal --model bpe --rung tiny --out artifacts/metal/bpe_tiny.metal
+python3 -m bigbabytalk compile-metal --model taught --precision df64 --out artifacts/metal/taught_df64.metal
+```

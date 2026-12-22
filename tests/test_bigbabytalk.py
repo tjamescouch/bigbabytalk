@@ -1033,6 +1033,64 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((td_p / "ladder_shards" / "corpus.meta.json").exists())
 
+    def test_provenance_exact_matches_and_repl_trace(self) -> None:
+        import io
+        from bigbabytalk.bpe import BPETokenizer
+        from bigbabytalk.chat import CHAT_PRESETS, init_r2_08_params, run_chat_repl
+        from bigbabytalk.provenance import (
+            exact_max_matches,
+            format_provenance_markdown,
+            trace_text_provenance,
+        )
+
+        corpus = (
+            "One day, a little girl named Sue found a big, red lollipop. "
+            "The dog found a big, round ball in the yard. "
+            "Mia liked to play with the ball in her yard."
+        )
+        reply = (
+            "One day, a little girl named Sue found a big, round ball. "
+            "She wanted to play with the ball in her yard. Zyx!"
+        )
+        max_at, _ = exact_max_matches(reply, corpus)
+
+        # Cross-check every index against brute-force longest prefix
+        for idx in range(len(reply)):
+            brute = 0
+            for ln in range(1, len(reply) - idx + 1):
+                if reply[idx : idx + ln] in corpus:
+                    brute = ln
+                else:
+                    break
+            self.assertEqual(max_at[idx], brute, f"mismatch at idx={idx}")
+
+        rep = trace_text_provenance(reply, corpus)
+        self.assertEqual(rep.lcs_length, 47)
+        self.assertEqual(rep.lcs_text, "One day, a little girl named Sue found a big, r")
+        self.assertEqual("".join(f.text for f in rep.factors), reply)
+        md = format_provenance_markdown(rep, underline_min=20, bold_min=48)
+        self.assertIn("<ins>One day, a little girl named Sue found a big, r</ins>", md)
+        self.assertIn("**∣**", md)
+
+        # Verify /trace slash command inside run_chat_repl
+        bpe = BPETokenizer.train(corpus * 4, vocab_size=280)
+        spec = CHAT_PRESETS["tiny"].to_rung_spec()
+        params = init_r2_08_params(spec, bpe.vocab_size, seed=0)
+        inp = io.StringIO("Hi!\n/trace\n/quit\n")
+        out = io.StringIO()
+        run_chat_repl(
+            params,
+            bpe,
+            context_tokens=spec.L,
+            max_new_tokens=16,
+            train_corpus=corpus,
+            in_stream=inp,
+            out_stream=out,
+        )
+        transcript = out.getvalue()
+        self.assertIn("[trace] len=", transcript)
+        self.assertIn("greedy verbatim factors", transcript)
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal
