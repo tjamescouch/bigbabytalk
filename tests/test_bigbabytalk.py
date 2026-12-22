@@ -1226,6 +1226,117 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
             self.assertTrue(meta["human_authored"])
             self.assertFalse(meta["llm_distilled"])
 
+    def test_high_capacity_presets_and_sel2metal_ram_safety_guardrails(self) -> None:
+        from bigbabytalk.chat import (
+            CHAT_PRESETS,
+            SEL2METAL_NPZ_MAX_PARAMS,
+            _Sel2MetalChunkRunner,
+            clamp_spec_for_sel2metal_safety,
+            estimate_sel2metal_memory_gb,
+            init_r2_08_params,
+            r2_08_param_count,
+            sel2metal_gpu_eval_windows,
+        )
+
+        # 1. Exact parameter counts for large -> max presets
+        expected_counts = {
+            "large": 4_201_816,
+            "xlarge": 12_204_288,
+            "xxlarge": 29_381_968,
+            "ultra": 54_441_820,
+            "max": 70_036_224,
+        }
+        for name, exp_n in expected_counts.items():
+            p = CHAT_PRESETS[name]
+            self.assertEqual(r2_08_param_count(p.to_rung_spec(), p.vocab_size), exp_n, name)
+
+        # 2. 96 GiB Mac Studio (`103,079,215,104` bytes) comfortably fits `max` (70.04M) under 55% RAM cap
+        ram_96_gib = 96 * (1024 ** 3)
+        max_preset = CHAT_PRESETS["max"]
+        max_spec = max_preset.to_rung_spec()
+        clamped_spec, est, notes = clamp_spec_for_sel2metal_safety(
+            max_spec,
+            max_preset.vocab_size,
+            eval_windows=96,
+            precision="metal-f32",
+            max_ram_fraction=0.55,
+            system_ram_bytes=ram_96_gib,
+        )
+        self.assertEqual(clamped_spec.batch, 16)
+        self.assertEqual(notes, [])
+        self.assertEqual(int(est["eval_windows_gpu"]), 16)
+        self.assertGreater(est["peak_gb"], 44.0)
+        self.assertLess(est["peak_gb"], 50.0)
+        self.assertLess(est["eval_mtl_gb"], est["fit_mtl_gb"] * 0.5)
+
+        # 3. Over-large batch on 96 GiB (`batch=32` on 70M -> ~89 GB) auto-clamps batch down safely
+        over_spec = replace(max_spec, batch=32)
+        safe_spec, safe_est, safe_notes = clamp_spec_for_sel2metal_safety(
+            over_spec,
+            max_preset.vocab_size,
+            eval_windows=96,
+            precision="metal-f32",
+            max_ram_fraction=0.55,
+            system_ram_bytes=ram_96_gib,
+        )
+        self.assertLess(safe_spec.batch, 32)
+        self.assertGreaterEqual(safe_spec.batch, 16)
+        self.assertLessEqual(safe_est["peak_gb"], safe_est["budget_gb"])
+        self.assertEqual(len(safe_notes), 1)
+        self.assertIn("auto-clamped batch", safe_notes[0])
+
+        # 4. Simulated 16 GiB laptop refuses `max` cleanly with MemoryError before allocating Metal buffers
+        ram_16_gib = 16 * (1024 ** 3)
+        with self.assertRaises(MemoryError):
+            clamp_spec_for_sel2metal_safety(
+                max_spec,
+                max_preset.vocab_size,
+                eval_windows=96,
+                precision="metal-f32",
+                max_ram_fraction=0.55,
+                system_ram_bytes=ram_16_gib,
+            )
+
+        # 5. >150M parameter config trips 32-bit .npz uint32 safety check cleanly
+        too_many_params_spec = replace(max_spec, DM=1280, DH=5120, NL=12)
+        self.assertGreater(
+            r2_08_param_count(too_many_params_spec, 4096),
+            SEL2METAL_NPZ_MAX_PARAMS,
+        )
+        with self.assertRaises(ValueError):
+            clamp_spec_for_sel2metal_safety(
+                too_many_params_spec,
+                4096,
+                system_ram_bytes=ram_96_gib,
+            )
+
+        # 6. _Sel2MetalChunkRunner caps X_val windows on >=10M models and uses float32 state under metal-f32
+        self.assertEqual(sel2metal_gpu_eval_windows(4_201_816, 32, 96), 96)
+        self.assertEqual(sel2metal_gpu_eval_windows(70_036_224, 16, 96), 16)
+        xl = CHAT_PRESETS["xlarge"]
+        xl_spec = xl.to_rung_spec()
+        xl_params = init_r2_08_params(xl_spec, xl.vocab_size, seed=0)
+        X96 = np.zeros((96, xl_spec.L), dtype=np.int32)
+        Y96 = np.zeros((96, xl_spec.L), dtype=np.int32)
+        runner = _Sel2MetalChunkRunner(
+            exe=Path("/bin/echo"),
+            s2m_backend="metal-f32",
+            sel_path=Path("/tmp/dummy.sel"),
+            spec=replace(xl_spec, batch=16),
+            vocab_size=xl.vocab_size,
+            clen=np.ones((xl.vocab_size,), dtype=np.float64),
+            X_val=X96,
+            Y_val=Y96,
+            params=xl_params,
+            opt_m={},
+            opt_v={},
+            cur_step=0,
+            seed=0,
+        )
+        self.assertEqual(len(runner.X_val), 16)
+        self.assertEqual(runner.state_dtype, np.float32)
+        self.assertEqual(next(iter(runner.params.values())).dtype, np.float32)
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal
