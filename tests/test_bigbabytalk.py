@@ -1916,6 +1916,40 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         self.assertLess(abs(d_neutral.combined_score), 0.15)  # inside deadzone -> gated 0.0
         self.assertEqual(apply_sentiment_deadzone(d_neutral.combined_score, 0.15), 0.0)
 
+    def test_phase4_baseline_torch_model_parity_and_variant_loc_audit(self) -> None:
+        """Phase 4 baseline harness check: `TorchR208Model` matches `forward_r2_08_numpy`
+        to `< 1e-5` in float32, round-trips parameter shapes cleanly, and `variant_loc_audit`
+        computes deterministic unified-diff line counts across `.sel`, MLX, and PyTorch.
+        """
+        from bigbabytalk.chat import forward_r2_08_numpy, init_r2_08_params
+        from experiments.bench_stack_baseline import TorchR208Model, variant_loc_audit
+
+        loc = variant_loc_audit()
+        self.assertEqual(set(loc), {"sel", "mlx", "pytorch"})
+        self.assertEqual(loc["sel"]["added_lines"], 4)
+        self.assertEqual(loc["sel"]["removed_lines"], 3)
+        self.assertLess(loc["sel"]["total_lines_after"], loc["pytorch"]["total_lines_after"])
+        self.assertLess(loc["sel"]["total_lines_after"], loc["mlx"]["total_lines_after"])
+
+        try:
+            import torch
+        except ImportError:
+            return
+
+        small_spec = replace(get_rung("tiny"), L=12, DM=16, DK=4, NH=2, DH=24, NL=2)
+        p0 = init_r2_08_params(small_spec, 32, seed=19)
+        m = TorchR208Model(p0, L=small_spec.L, device=torch.device("cpu"))
+        X = np.array([[1, 4, 7, 2, 9, 11, 3, 8, 0, 5, 14, 6]], dtype=np.int32)
+        with torch.no_grad():
+            th_logits = m(torch.as_tensor(X, dtype=torch.long)).cpu().numpy()
+        np_logits = forward_r2_08_numpy(p0, X, dtype=np.float32)
+        np.testing.assert_allclose(th_logits, np_logits, atol=1e-5, rtol=1e-5)
+
+        exported = m.export_numpy_params()
+        self.assertEqual(set(exported), set(p0))
+        for k in p0:
+            np.testing.assert_allclose(exported[k], p0[k], atol=1e-7)
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal

@@ -58,7 +58,7 @@ measure.
 | [`tokenizer/`](tokenizer/README.md) | [`models/char.sel`](../models/char.sel) vs. [`models/bpe.sel`](../models/bpe.sel) | single run | `1.337 [1.304, 1.370] -> 1.129 [1.088, 1.170]` (`tiny`); `0.717 [0.710, 0.724] -> 0.554 [0.547, 0.561]` (`A1`) | Matched optimizer steps and sequence length `L`; equal-weight and equal-character-context controls pending |
 | [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M` & `6.86M` weights, `L=128`) | single run | `0.406 [0.399, 0.412]` (`A2_1M4`), `0.360 [0.354, 0.367]` (`A2_5M`) | `A0` & `A1` complete; `2` of `4` `A2` sizes run across `2.20B` chars (no scaling-law fit yet) |
 | [`prototyping/`](prototyping/README.md) | 12 `.sel` variants (`55` M3 Ultra GPU runs) | `3 seeds` (key rows) | `1.317 ± 0.014 -> 1.252 ± 0.005 nats/c` on `char.sel` (`r2_08`) | Preliminary `tiny` multi-pass sweeps; single-pass `A0` validation/test gate pending |
-| [`epochs/`](epochs/README.md) | `r2_08` (`2,167,552` weights, `1 hr` M3 Ultra) | single run | pre-cooldown `0.479` vs. `0.424`; exit `test 0.557 [0.545, 0.569]` vs. `0.507 [0.497, 0.516]` | Multi-epoch saturation curve plus unseen-split greedy LZ77 evidence from two replies |
+| [`epochs/`](epochs/README.md) | `r2_08` (`2,167,552` weights, `1 hr` M3 Ultra) | single run (`3 seeds` on `blind_50` eval) | pre-cooldown `0.479` vs. `0.424`; `blind_50` sampled LCS `48.8 ± 15.1c` vs. `53.5 ± 16.3c` on `400` held-out stories | **Phase 2 control complete:** `400` untouched held-out stories (`60.5% >= 48c` len-matched) beside `50` `blind_50.txt` prompts (greedy & 3-seed sampled) |
 
 ---
 
@@ -75,7 +75,7 @@ corpora (`DraCor` `CC BY-NC`) are excluded.
 | --- | --- | --- | --- | --- |
 | [`plays/`](plays/README.md) | `r2_08` `large` (`4.20M` weights) on `113` CC0 plays | single run | min `val = 1.165` @ `2.71x`; exit `val 1.339 [1.288, 1.396]`, `test 1.277 [1.243, 1.314]` | `CC0-1.0`-verified Standard Ebooks Drama (`41,717` dialogue blocks) and greedy LZ77 splice breakdown of 3 REPL turns |
 | [`oasst2/`](oasst2/README.md) | `r2_08` `large` (`4.20M`) on `oasst2`; `max` (`70.04M`) on `simplewiki` | single run | `oasst2` min `val = 1.005` @ `8.1x`; `simplewiki` `0.20`-pass `val 1.009 [0.982, 1.041]`, `test 1.015 [0.991, 1.041]` | `oasst2` multi-epoch curve (`4,768` trees) plus a separate `0.20`-pass `70.04M` throughput run on a different corpus |
-| [`grpo/`](grpo/README.md) | [`models/grpo.sel`](../models/grpo.sel) on `r2_08` (`4.20M` weights) | mechanism only | **Implemented; no measured policy-improvement effect yet** | Dual-group advantage specification (`bigbabytalk/grpo.py`), contextual reaction scorer, and differential unit tests; shuffled-reward control pending |
+| [`grpo/`](grpo/README.md) | [`models/grpo.sel`](../models/grpo.sel) on `r2_08` (`4.20M` weights) | `3 seeds` (`200` turns, mechanism only) | **Mechanism only (null vs. shuffled control):** `eval24` `-0.105` (`std 0.077`), `chat_val` `1.228 -> 1.231 ± 0.004`, flattery `0.53 ± 0.05 / 100w` | **Phase 2 control complete:** 200-turn scripted-user + shuffled-reward + flattery benchmark; retains `mechanism only` label |
 
 ---
 

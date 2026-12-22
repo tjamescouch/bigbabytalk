@@ -40,15 +40,86 @@ synthetic prompt wrapping on plain prose corpora.)*
 
 ---
 
-## 2. Unseen-split LZ77 evidence from two replies (`400 MB`, `2.41x` passes)
+## 2. Phase 2 control: `400` untouched held-out stories vs. `50` blind prompts (`prompts/blind_50.txt`)
 
-Generated TinyStories passages from the `400 MB` run contain `50–70`-character
-substrings that match `train.u16.bin`. Scoring the two REPL replies below with
-`bigbabytalk.provenance.trace_text_provenance` against both the **seen
-`392.0M`-character `train` split** and the **disjoint, unseen `21.5M`-character
-`valid` split** (`0.00x` passes) provides evidence from two replies that these
-long spans are stock GPT-4 TinyStories templates rather than memorized training
-stories:
+Pre-registered in [`docs/PREDICTIONS.md`](../../docs/PREDICTIONS.md) (`e7c48b6`)
+before execution and reproduced by
+[`experiments/eval_epochs_control.py`](../../experiments/eval_epochs_control.py)
+(cross-checked bit-for-bit against `bigbabytalk.provenance.trace_text_provenance`),
+this control evaluates **both** checkpoints on all `50` frozen prompts in
+[`prompts/blind_50.txt`](../../prompts/blind_50.txt) (`max_new_tokens = 120`,
+scoring strictly the generated continuation after stripping the prompt) under
+**greedy decoding** (`T = 0.0`, `n = 50`) and **sampled decoding** (`T = 0.72,
+top_p = 0.90, rep = 1.12`, `3 seeds × 50 prompts = 150` continuations), side by
+side with the **`400` untouched held-out `test` stories themselves** (both full
+stories and `~290`-character slices skipping the prompt-length opening offset so
+passage length and story position match the generated continuations):
+
+```sh
+python3 experiments/eval_epochs_control.py --out artifacts/epochs_control_receipt.json
+python3 experiments/plot_results_gallery.py
+```
+
+<img src="blind50_control.png" width="880" alt="Phase 2 verbatim-span control comparing 400 untouched held-out TinyStories stories against all 50 blind_50.txt continuations (greedy and 3-seed sampled)">
+
+### A. Against `392.0M`-character `train400` split (`train400_2x` = seen `2.41x`; `valid_45x` = unseen `0.00x`)
+
+| Passage set (scored against `392.0M` `train400` chars) | $n$ | Mean chars | Max LCS (`mean ± std`, med `[IQR]`) | `3-seed` mean ± std | Passages `>= 48c` | Chars in `>= 48c` (`mean ± std`) | Novel 16-grams | Novel 32-grams |
+| --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: |
+| `400` untouched held-out stories *(full stories, unseen)* | `400` | `796 ± 331` | `73.7 ± 23.1` (`70 [59, 85]`, max `239`) | deterministic | `92.8%` | `27.6 ± 17.2%` | `17.0 ± 9.0%` | `71.8 ± 13.7%` |
+| `400` untouched held-out stories *(length-matched slices, unseen)* | `400` | `297 ± 120` | `53.5 ± 16.3` (`52 [43, 62]`, max `158`) | deterministic | `60.5%` | `20.9 ± 22.3%` | `16.5 ± 11.6%` | `71.2 ± 22.5%` |
+| `train400` (`2.41x`, **seen**) · `blind_50` sampled (`3 × 50`) | `150` | `291 ± 125` | `48.8 ± 15.1` (`47 [40, 57]`, max `103`) | `48.8 ± 1.4` (`48.0 ± 4.3%` $\ge 48\text{c}$) | `48.0%` | `14.7 ± 19.3%` | `18.0 ± 13.9%` | `76.9 ± 17.9%` |
+| `valid` (`45.2x`, **unseen** on `train400`) · `blind_50` sampled (`3 × 50`) | `150` | `278 ± 129` | `49.6 ± 15.3` (`48 [41, 58]`, max `104`) | `49.6 ± 0.6` (`50.0 ± 1.6%` $\ge 48\text{c}$) | `50.0%` | `14.5 ± 18.9%` | `20.7 ± 15.3%` | `77.5 ± 18.6%` |
+| `train400` (`2.41x`, **seen**) · `blind_50` greedy (`T = 0`) | `50` | `276 ± 118` | `52.4 ± 15.3` (`52 [46, 62]`, max `86`) | deterministic | `70.0%` | `29.7 ± 26.6%` | `12.2 ± 12.3%` | `62.1 ± 23.1%` |
+| `valid` (`45.2x`, **unseen** on `train400`) · `blind_50` greedy (`T = 0`) | `50` | `295 ± 111` | `55.3 ± 18.0` (`55 [44, 70]`, max `99`) | deterministic | `62.0%` | `28.6 ± 29.3%` | `15.5 ± 16.4%` | `66.7 ± 23.3%` |
+
+### B. Against `21.5M`-character `valid` split (`valid_45x` = seen `45.2x`; `train400_2x` = unseen `0.00x`)
+
+| Passage set (scored against `21.5M` `valid` chars) | $n$ | Mean chars | Max LCS (`mean ± std`, med `[IQR]`) | `3-seed` mean ± std | Passages `>= 48c` | Chars in `>= 48c` (`mean ± std`) | Novel 16-grams | Novel 32-grams |
+| --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: |
+| `400` untouched held-out stories *(full stories, unseen)* | `400` | `808 ± 334` | `59.5 ± 17.5` (`57 [47, 69]`, max `154`) | deterministic | `74.8%` | `11.6 ± 10.2%` | `40.5 ± 12.3%` | `87.9 ± 7.9%` |
+| `400` untouched held-out stories *(length-matched slices, unseen)* | `400` | `281 ± 128` | `41.9 ± 13.3` (`40 [33, 49]`, max `114`) | deterministic | `27.8%` | `6.5 ± 12.7%` | `40.5 ± 17.2%` | `88.9 ± 15.1%` |
+| `valid` (`45.2x`, **seen**) · `blind_50` sampled (`3 × 50`) | `150` | `278 ± 129` | `43.1 ± 13.5` (`42 [34, 50]`, max `92`) | `43.1 ± 0.1` (`33.3 ± 2.5%` $\ge 48\text{c}$) | `33.3%` | `7.3 ± 12.0%` | `39.1 ± 16.8%` | `88.9 ± 11.8%` |
+| `train400` (`2.41x`, **unseen** on `valid`) · `blind_50` sampled (`3 × 50`) | `150` | `291 ± 125` | `41.1 ± 12.0` (`40 [34, 47]`, max `74`) | `41.1 ± 1.0` (`24.7 ± 7.4%` $\ge 48\text{c}$) | `24.7%` | `5.5 ± 11.3%` | `38.0 ± 16.2%` | `89.3 ± 14.0%` |
+| `valid` (`45.2x`, **seen**) · `blind_50` greedy (`T = 0`) | `50` | `295 ± 111` | `49.0 ± 16.3` (`46 [39, 56]`, max `98`) | deterministic | `48.0%` | `17.3 ± 23.1%` | `32.5 ± 20.3%` | `81.2 ± 17.4%` |
+| `train400` (`2.41x`, **unseen** on `valid`) · `blind_50` greedy (`T = 0`) | `50` | `276 ± 118` | `45.6 ± 13.5` (`45 [40, 51]`, max `86`) | deterministic | `46.0%` | `11.8 ± 15.9%` | `28.9 ± 18.7%` | `78.8 ± 20.4%` |
+
+What the 400-story and 50-prompt distributions show:
+
+1. **Untouched held-out TinyStories stories routinely exceed `48` verbatim characters.**
+   Against `392.0M` training characters, **`92.8%` of full untouched held-out
+   stories** (`LCS = 73.7 ± 23.1c`, max `239c`) and **`60.5%` of length-matched
+   `~297`-character held-out slices** (`LCS = 53.5 ± 16.3c`) contain a `>= 48`-character
+   verbatim substring because GPT-3.5/4 TinyStories reuses stock clauses across
+   millions of stories. Against the `18.3x` smaller `21.5M`-character `valid`
+   split, length-matched held-out stories drop to `41.9 ± 13.3c` (`27.8% >= 48c`).
+   Consequently, a raw `< 48`-character single-sample check (`docs/PLAN.md` Risk #1)
+   is sensitive to reference-corpus size and dataset boilerplate; verbatim overlap
+   must be judged relative to length-matched held-out text on the same reference
+   split.
+2. **At `2.41` passes (`400 MB`), sampled `blind_50` continuations show no excess
+   verbatim overlap over untouched held-out stories or an unseen checkpoint.**
+   Against `392.0M` `train400` characters, `train400` (`2.41x`, seen) sampled
+   continuations score `LCS = 48.8 ± 15.1c` (`48.0% >= 48c`, `76.9%` novel
+   32-grams), which is slightly lower overlap than length-matched untouched
+   held-out stories (`53.5 ± 16.3c`, `60.5% >= 48c`, `71.2%` novel 32-grams) and
+   within `0.8` chars of `valid_45x` (`49.6 ± 15.3c`), which never trained on
+   `train400`.
+3. **Greedy decoding (`T = 0`) and `45.2` passes increase high-frequency span reuse.**
+   Greedy argmax decoding raises characters inside `>= 48c` spans from `14.7%`
+   (sampled) to `29.7%` on `train400`, and on `21.5M` `valid` the `45.2x`-pass
+   checkpoint exhibits a modest seen-vs-unseen uplift (`43.1 ± 0.1c` vs.
+   `41.1 ± 1.0c` sampled across 3 seeds; `17.3%` vs. `11.8%` chars in `>= 48c`
+   spans under greedy decoding).
+
+---
+
+## 3. Illustrative unseen-split LZ77 decomposition on two REPL replies (`400 MB`, `2.41x` passes)
+
+Scoring two interactive REPL replies with `bigbabytalk.provenance.trace_text_provenance`
+against both the **seen `392.0M`-character `train` split** and the **disjoint,
+unseen `21.5M`-character `valid` split** (`0.00x` passes) illustrates individual
+stock phrases shared across splits:
 
 <img src="train400_provenance.png" width="880" alt="400 MB train slice (2.41 passes) REPL session shaded by verbatim training-data span length">
 
@@ -59,10 +130,8 @@ stories:
 
 The `68`-character match (`"Once upon a time, there was an adorable little boy named Tim. He loved"`)
 and `63`-character match (`"sun. But then, something unexpected happened! A big wind came "`)
-also occur verbatim in the unseen `valid` split. *(Scope limitation: two
-interactive replies are illustrative evidence, not a distributional baseline;
-measuring the same LZ77 span statistics across `400` real held-out stories and
-all `50` fixed prompts in `prompts/blind_50.txt` is scheduled for Phase 2.)*
+also occur verbatim in the unseen `valid` split, consistent with the 400-story
+held-out baseline in Section 2.
 
 **Turn 1 (`400 MB`, `step 48,899`) — `Hi I'm James.`**
 
@@ -74,7 +143,7 @@ Here he <sub>8c·8×</sub> **∣** <ins>woke up in the morning. T</ins><sub>25c�
 
 ---
 
-## 3. Six-turn REPL session after `45.2x` passes (`22.5 MB` `valid`)
+## 4. Six-turn REPL session after `45.2x` passes (`22.5 MB` `valid`)
 
 <img src="valid_provenance.png" width="880" alt="22.5 MB valid split (45.2 passes) unedited REPL session shaded by verbatim training-data span length">
 
