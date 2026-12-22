@@ -1351,6 +1351,32 @@ class ALiBiSwiGLUDecoder:
     def reset(self) -> None:
         self.pos = 0
 
+    def update_params(self, params: dict[str, np.ndarray]) -> None:
+        """Hot-swap updated `r2_08` weights into the decoder after an online RL step."""
+        dt = self.dtype
+        self.Em = np.ascontiguousarray(params["embed0.Em"], dtype=dt)
+        self.Wo_out = np.ascontiguousarray(params["out0.Wo"], dtype=dt)
+        for b in range(self.nl):
+            self.Wq_2d[b] = np.ascontiguousarray(
+                np.asarray(params[f"attn{b}.Wq"], dtype=dt).reshape(self.hd, self.dm)
+            )
+            self.Wk_2d[b] = np.ascontiguousarray(
+                np.asarray(params[f"attn{b}.Wk"], dtype=dt).reshape(self.hd, self.dm)
+            )
+            self.Wv_2d[b] = np.ascontiguousarray(
+                np.asarray(params[f"attn{b}.Wv"], dtype=dt).reshape(self.hd, self.dm)
+            )
+            self.Wo_2d[b] = np.ascontiguousarray(
+                np.asarray(params[f"attn{b}.Wo"], dtype=dt).transpose(1, 0, 2).reshape(self.dm, self.hd)
+            )
+            self.Wg[b] = np.ascontiguousarray(params[f"ffn{b}.Wg"], dtype=dt)
+            self.bg[b] = np.ascontiguousarray(params[f"ffn{b}.bg"], dtype=dt)
+            self.Wu[b] = np.ascontiguousarray(params[f"ffn{b}.Wu"], dtype=dt)
+            self.bu[b] = np.ascontiguousarray(params[f"ffn{b}.bu"], dtype=dt)
+            self.W2[b] = np.ascontiguousarray(params[f"ffn{b}.W2"], dtype=dt)
+            self.b2[b] = np.ascontiguousarray(params[f"ffn{b}.b2"], dtype=dt)
+        self.pos = 0
+
     def prefill(self, token_ids: np.ndarray | list[int]) -> np.ndarray:
         """Reset cache, run vectorized causal prefill on `token_ids`, and return final-token logits `[V]`."""
         ids = np.asarray(token_ids, dtype=np.int64).ravel()
@@ -3083,10 +3109,19 @@ def run_chat_repl(
     repetition_penalty: float = 1.12,
     max_new_tokens: int = 220,
     train_corpus: str | None = None,
+    continual_rl: bool = False,
+    continual_trainer=None,
+    continual_rl_cfg=None,
+    ckpt_dir: Path | None = None,
+    rl_backend: str = "auto",
+    sel2metal_bin: str | None = None,
+    seed: int = 0,
     in_stream=None,
     out_stream=None,
 ) -> None:
-    """Interactive terminal chat loop with live token streaming and slash commands."""
+    """Interactive terminal chat loop with live token streaming, slash commands,
+    and optional Continual Predictive-Sentiment GRPO (`--continual-rl`).
+    """
     from .provenance import (
         flatten_training_whitespace,
         format_provenance_terminal,
@@ -3104,6 +3139,32 @@ def run_chat_repl(
     else:
         chat_mode = bool(meta.get("chat_val_tail_nats_per_char") is not None)
 
+    active_rl = continual_trainer
+    rl_refused_reason: str | None = None
+    if active_rl is None and continual_rl:
+        if not chat_mode:
+            rl_refused_reason = (
+                "Continual User:/Baby: GRPO requires a dialogue-trained checkpoint "
+                "(--corpus oasst2 / simplewiki or native User:/Baby: --input); "
+                "staying in static raw-completion mode."
+            )
+        else:
+            from .continual_rl import ContinualRLConfig, build_continual_rl_trainer_from_bundle
+
+            eff_cfg = continual_rl_cfg if continual_rl_cfg is not None else ContinualRLConfig()
+            active_rl = build_continual_rl_trainer_from_bundle(
+                params,
+                bpe,
+                context_tokens=context_tokens,
+                meta=meta,
+                ckpt_dir=ckpt_dir,
+                cfg=eff_cfg,
+                backend=rl_backend,
+                sel2metal_bin=sel2metal_bin,
+                require_chat_sft=True,
+                seed=seed,
+            )
+
     step_s = f"step {meta['step']:,}" if "step" in meta else "loaded weights"
     loss_s = (
         f", test={meta['test_tail_nats_per_char']:.4f} nats/c ({meta['test_tail_bpc']:.3f} bpc)"
@@ -3111,15 +3172,25 @@ def run_chat_repl(
         else ""
     )
     mode_label = "chat (User:/Baby:)" if chat_mode else "raw completion"
+    if active_rl is not None:
+        mode_label += f" + continual GRPO (G={active_rl.cfg.group_size}, lr={active_rl.cfg.lr:.1e})"
 
     out.write("\n" + "=" * 78 + "\n")
     out.write(
         f"Baby REPL (r2_08: ALiBi + RMSNorm + SwiGLU | {n_params:,} params | {step_s}{loss_s} | mode: {mode_label})\n"
     )
+    rl_cmds = " | /rl | /predict | /good | /bad" if active_rl is not None else ""
     out.write(
         "Commands: /reset | /trace (highlight verbatim train spans) | /raw [prompt] | /chat | "
-        "/temp <T> | /top_p <P> | /rep <R> | /tokens <N> | /quit\n"
+        f"/temp <T> | /top_p <P> | /rep <R> | /tokens <N>{rl_cmds} | /quit\n"
     )
+    if rl_refused_reason is not None:
+        out.write(f"[rl] disabled: {rl_refused_reason}\n")
+    elif active_rl is not None:
+        out.write(
+            f"[rl] active on {active_rl.backend_banner} | baseline val={active_rl.baseline_val_nats_per_char:.4f} nats/c "
+            f"(rollback ceiling +{active_rl.cfg.max_val_degradation_nats:.3f})\n"
+        )
     if chat_mode:
         out.write("Dialogue-trained checkpoint: ask a question or chat interactively.\n")
     else:
@@ -3129,12 +3200,32 @@ def run_chat_repl(
 
     turns: list[tuple[str, str]] = []
     last_generated: str = ""
+    pending_rollout = None
     cached_corpus: str | None = flatten_training_whitespace(train_corpus) if train_corpus is not None else None
     count_cache: dict[str, int] = {}
     cur_temp = float(temperature)
     cur_top_p = float(top_p)
     cur_rep = float(repetition_penalty)
     cur_max_tok = int(max_new_tokens)
+
+    def _emit_rl_turn_report(rep) -> None:
+        out.write(
+            f"[rl] turn #{rep.turn_id} | sentiment={rep.sentiment.score:+.2f} ({rep.sentiment.source}) | "
+            f"user-pred F1={rep.best_user_pred_f1:.2f} | +win={rep.windows_added} (buf {rep.buffer_size})\n"
+        )
+        upd = rep.update_receipt
+        if upd is not None:
+            if upd.accepted:
+                assert active_rl is not None
+                decoder.update_params(active_rl.params)
+                out.write(
+                    f"[rl:update] ACCEPTED step={upd.step:,} | obj={upd.grpo_obj:.4f} | "
+                    f"kl={upd.mean_kl:.4f} | val={upd.post_val_nats_per_char:.4f} nats/c "
+                    f"(rl={upd.rl_rows}, sft={upd.sft_rows}, {upd.elapsed_ms:.0f} ms)\n"
+                )
+            else:
+                out.write(f"[rl:update] ROLLED BACK ({upd.reason})\n")
+        out.flush()
 
     def _get_trace_corpus() -> str | None:
         nonlocal cached_corpus
@@ -3174,19 +3265,106 @@ def run_chat_repl(
                 out.flush()
                 break
             if cmd == "/reset":
+                if active_rl is not None and pending_rollout is not None:
+                    rep = active_rl.observe_user_turn(pending_rollout, "", abrupt_reset=True)
+                    _emit_rl_turn_report(rep)
+                    pending_rollout = None
                 turns.clear()
                 decoder.reset()
                 out.write("[chat history cleared]\n\n")
                 out.flush()
                 continue
+            if cmd == "/rl":
+                if active_rl is None:
+                    out.write("[rl] continual GRPO is not active (launch with --continual-rl on a dialogue checkpoint)\n\n")
+                else:
+                    st_rl = active_rl.status_summary()
+                    out.write(
+                        f"[rl] backend={st_rl['backend']} | step={st_rl['step']:,} | "
+                        f"turns={st_rl['scored_turns']} | buffer={st_rl['buffer_size']}/{st_rl['buffer_capacity']} | "
+                        f"updates={st_rl['accepted_updates']} accepted, {st_rl['rolled_back_updates']} rolled back\n"
+                        f"     val={st_rl['current_val_nats_per_char']:.4f} nats/c "
+                        f"(baseline={st_rl['baseline_val_nats_per_char']:.4f}, "
+                        f"ceiling={st_rl['trust_ceiling_nats_per_char']:.4f})\n\n"
+                    )
+                out.flush()
+                continue
+            if cmd == "/predict":
+                if active_rl is None:
+                    out.write("[predict] continual GRPO is not active (launch with --continual-rl)\n\n")
+                else:
+                    target_p = pending_rollout if pending_rollout is not None else active_rl.last_pending
+                    if target_p is None:
+                        out.write("[predict] no user-token predictions rolled out yet\n\n")
+                    else:
+                        last_rep = (
+                            active_rl.last_report
+                            if (active_rl.last_report is not None and active_rl.last_report.turn_id == target_p.turn_id)
+                            else None
+                        )
+                        out.write(f"[predict] Turn #{target_p.turn_id} predicted User continuations:\n")
+                        for idx_p, u_cand in enumerate(target_p.predicted_user_texts):
+                            s_p = float(target_p.predicted_user_sentiments[idx_p])
+                            f1_tag = (
+                                f" | F1={last_rep.user_pred_f1s[idx_p]:.2f}"
+                                if (last_rep is not None and idx_p < len(last_rep.user_pred_f1s))
+                                else ""
+                            )
+                            out.write(f"  [{idx_p + 1}] (pred_s={s_p:+.2f}{f1_tag}) {u_cand}\n")
+                        if last_rep is not None and last_rep.actual_user_text:
+                            out.write(
+                                f"  actual: (s={last_rep.sentiment.score:+.2f}) {last_rep.actual_user_text}\n"
+                            )
+                        out.write("\n")
+                out.flush()
+                continue
+            if cmd in ("/good", "/bad"):
+                if active_rl is None:
+                    out.write(f"[{cmd[1:]}] continual GRPO is not active (launch with --continual-rl)\n\n")
+                else:
+                    val_fb = 0.90 if cmd == "/good" else -0.90
+                    if pending_rollout is not None:
+                        rep = active_rl.observe_user_turn(
+                            pending_rollout,
+                            arg,
+                            explicit_sentiment=val_fb,
+                            auto_update=False,
+                        )
+                        pending_rollout = None
+                        if len(active_rl.buffer) >= 1:
+                            upd = active_rl.run_update()
+                            from dataclasses import replace as _dc_replace
+
+                            rep = _dc_replace(rep, update_receipt=upd)
+                            active_rl.last_report = rep
+                        _emit_rl_turn_report(rep)
+                        out.write("\n")
+                    else:
+                        rep = active_rl.apply_explicit_feedback_on_last_turn(val_fb, note_text=arg, force_update=True)
+                        if rep is None:
+                            out.write(f"[{cmd[1:]}] no completed turn available to score yet\n\n")
+                        else:
+                            _emit_rl_turn_report(rep)
+                            out.write("\n")
+                out.flush()
+                continue
             if cmd == "/chat":
                 chat_mode = True
+                pending_rollout = None
                 turns.clear()
                 decoder.reset()
                 out.write("[mode = chat (User:/Baby:)]\n\n")
                 out.flush()
                 continue
             if cmd == "/help":
+                rl_help = (
+                    "  /rl           Show continual GRPO status, buffer fill & trust-region metrics\n"
+                    "  /predict      Inspect Baby's G predicted User continuations for the last turn\n"
+                    "  /good [note]  Reinforce the last Baby reply (+0.90 sentiment) and run an RL step\n"
+                    "  /bad [note]   Penalize the last Baby reply (-0.90 sentiment) and run an RL step\n"
+                    if active_rl is not None
+                    else ""
+                )
                 out.write(
                     "  /reset        Clear conversation history / KV cache\n"
                     "  /trace [txt]  Decompose last output (or [txt]) into exact verbatim training spans\n"
@@ -3196,6 +3374,7 @@ def run_chat_repl(
                     f"  /top_p <val>  Set nucleus top_p (current: {cur_top_p:.2f})\n"
                     f"  /rep <val>    Set repetition penalty (current: {cur_rep:.2f})\n"
                     f"  /tokens <int> Set max reply tokens (current: {cur_max_tok})\n"
+                    f"{rl_help}"
                     "  /quit         Exit REPL\n\n"
                 )
                 out.flush()
@@ -3289,6 +3468,12 @@ def run_chat_repl(
             out.flush()
             continue
 
+        # Score previous turn's user-token predictions & policy group against the user's actual message!
+        if active_rl is not None and pending_rollout is not None:
+            rep_prev = active_rl.observe_user_turn(pending_rollout, msg)
+            _emit_rl_turn_report(rep_prev)
+            pending_rollout = None
+
         # Assemble rolling multi-turn prompt that fits inside context_tokens.
         # End on `Baby:` (no trailing space) so GPT-2 BPE merges the leading space
         # onto the first predicted word token (`" Once"`, `" Hi"`) identically to SFT.
@@ -3310,20 +3495,35 @@ def run_chat_repl(
         out.write("Baby > ")
         out.flush()
         try:
-            reply = generate_reply(
-                decoder,
-                bpe,
-                full_prompt,
-                context_limit=context_tokens,
-                max_new_tokens=cur_max_tok,
-                temperature=cur_temp,
-                top_p=cur_top_p,
-                repetition_penalty=cur_rep,
-                stop_strings=STOP_STRINGS,
-                strip_leading_space=True,
-                stream_to=out,
-            )
+            if active_rl is not None:
+                pending_rollout = active_rl.rollout_reply_and_user_predictions(
+                    decoder,
+                    full_prompt,
+                    context_limit=context_tokens,
+                    max_new_tokens=cur_max_tok,
+                    temperature=cur_temp,
+                    top_p=cur_top_p,
+                    repetition_penalty=cur_rep,
+                )
+                reply = pending_rollout.chosen_reply
+                out.write(reply)
+                out.flush()
+            else:
+                reply = generate_reply(
+                    decoder,
+                    bpe,
+                    full_prompt,
+                    context_limit=context_tokens,
+                    max_new_tokens=cur_max_tok,
+                    temperature=cur_temp,
+                    top_p=cur_top_p,
+                    repetition_penalty=cur_rep,
+                    stop_strings=STOP_STRINGS,
+                    strip_leading_space=True,
+                    stream_to=out,
+                )
         except KeyboardInterrupt:
+            pending_rollout = None
             out.write(" [stopped]\n\n")
             out.flush()
             continue

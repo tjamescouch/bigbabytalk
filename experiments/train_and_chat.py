@@ -129,6 +129,53 @@ def build_chat_argparser(prog: str | None = None) -> argparse.ArgumentParser:
         default=3,
         help="Print a live Baby sample reply every N chunks during training (default: 3; 0 to disable)",
     )
+    ap.add_argument(
+        "--continual-rl",
+        action="store_true",
+        help="Enable continual Predictive-Sentiment GRPO (models/grpo.sel) during interactive dialogue chat",
+    )
+    ap.add_argument(
+        "--rl-group-size",
+        type=int,
+        default=6,
+        help="GRPO rollout group size G for Baby replies and predicted User continuations (default: 6)",
+    )
+    ap.add_argument(
+        "--rl-lr",
+        type=float,
+        default=8.0e-5,
+        help="Online continual GRPO Adam learning rate (default: 8e-5)",
+    )
+    ap.add_argument(
+        "--rl-steps",
+        type=int,
+        default=4,
+        help="Adam steps per online continual GRPO micro-chunk update (default: 4)",
+    )
+    ap.add_argument(
+        "--rl-update-every",
+        type=int,
+        default=2,
+        help="Run an online GRPO micro-chunk every N scored dialogue turns (default: 2)",
+    )
+    ap.add_argument(
+        "--rl-kl-beta",
+        type=float,
+        default=0.04,
+        help="Schulman reverse-KL penalty coefficient against frozen base checkpoint (default: 0.04)",
+    )
+    ap.add_argument(
+        "--rl-sft-alpha",
+        type=float,
+        default=0.50,
+        help="Human-dialogue SFT anchor replay weight in models/grpo.sel (default: 0.50)",
+    )
+    ap.add_argument(
+        "--rl-max-val-drop",
+        type=float,
+        default=0.035,
+        help="Max allowed held-out validation degradation (nats/char) before automatic rollback (default: 0.035)",
+    )
     return ap
 
 
@@ -141,8 +188,29 @@ def resolve_default_ckpt(ckpt_arg: str | None, corpus_arg: str) -> Path:
     return REPO_ROOT / "checkpoints" / f"chat_r2_08_{tier}"
 
 
+def _build_rl_cfg_from_args(args: argparse.Namespace):
+    if not getattr(args, "continual_rl", False):
+        return None
+    from bigbabytalk.continual_rl import ContinualRLConfig
+    from bigbabytalk.grpo import GRPOConfig
+
+    return ContinualRLConfig(
+        group_size=int(args.rl_group_size),
+        lr=float(args.rl_lr),
+        steps_per_update=int(args.rl_steps),
+        update_every_turns=int(args.rl_update_every),
+        max_val_degradation_nats=float(args.rl_max_val_drop),
+        grpo=GRPOConfig(
+            eps=0.20,
+            beta=float(args.rl_kl_beta),
+            alpha_sft=float(args.rl_sft_alpha),
+        ),
+    )
+
+
 def run_from_args(args: argparse.Namespace) -> int:
     ckpt_dir = resolve_default_ckpt(args.ckpt, args.corpus)
+    rl_cfg = _build_rl_cfg_from_args(args)
     if args.chat_only:
         params, bpe, meta = load_chat_bundle(
             ckpt_dir,
@@ -158,6 +226,12 @@ def run_from_args(args: argparse.Namespace) -> int:
             top_p=args.top_p,
             repetition_penalty=args.rep_penalty,
             max_new_tokens=args.max_tokens,
+            continual_rl=bool(args.continual_rl),
+            continual_rl_cfg=rl_cfg,
+            ckpt_dir=ckpt_dir,
+            rl_backend=args.backend,
+            sel2metal_bin=args.sel2metal,
+            seed=args.seed,
         )
         return 0
 
@@ -202,6 +276,12 @@ def run_from_args(args: argparse.Namespace) -> int:
         top_p=args.top_p,
         repetition_penalty=args.rep_penalty,
         max_new_tokens=args.max_tokens,
+        continual_rl=bool(args.continual_rl),
+        continual_rl_cfg=rl_cfg,
+        ckpt_dir=ckpt_dir,
+        rl_backend=args.backend,
+        sel2metal_bin=args.sel2metal,
+        seed=args.seed,
     )
     return 0
 

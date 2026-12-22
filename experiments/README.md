@@ -51,12 +51,19 @@ Corpora larger than `64 MB` use a two-pass constant-RAM streaming tokenizer and
 rotate `8M`-token (`~25 MB`) `memmap` slices across `sel2metal` chunks so the
 trainer sweeps linearly across hundreds of millions of tokens without cycling.
 
-Inside the REPL, slash commands control decoding, mode switching, and live
-provenance inspection:
+Inside the REPL, slash commands control decoding, mode switching, live
+provenance inspection, and optional Continual Predictive-Sentiment GRPO
+(`--continual-rl`, active strictly on dialogue-trained checkpoints):
 
 - `/trace` (or `/trace <custom text>`): decomposes the last output into exact greedy verbatim factors against `train.u16.bin`
 - `/raw [prompt]` and `/chat`: toggle between raw continuation and `User:` / `Baby:` dialogue framing
+- `/rl`, `/predict`, `/good [note]`, `/bad [note]`: inspect continual GRPO buffer/KL/`nats/char` trust-region status, view `Baby`'s `G` predicted `User:` continuations from the last turn, or apply explicit sentiment reinforcement
 - `/temp <T>`, `/top_p <P>`, `/rep <R>`, `/tokens <N>`, `/reset`, `/quit`
+
+```sh
+python3 experiments/train_and_chat.py --corpus oasst2 --preset large --minutes 12 --continual-rl
+python3 experiments/train_and_chat.py --chat-only --ckpt checkpoints/chat_r2_08_oasst2 --continual-rl --rl-group-size 6
+```
 
 ## 3. Verbatim training-data provenance on the 1-hour TinyStories `valid`-split session
 
