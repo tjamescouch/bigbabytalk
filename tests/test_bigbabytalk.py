@@ -1383,8 +1383,13 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
 
         # 2. End-to-end train_r2_08_for_chat catches _ChunkInterrupted, evaluates last committed
         #    checkpoint cleanly, and returns summary.interrupted == True ready for Baby REPL.
+        #    Use a portable temp stub executable so Linux CI (without sel2metal compiled) exercises
+        #    the exact _Sel2MetalChunkRunner handoff path deterministically.
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
+            fake_exe = td_p / "fake_sel2metal"
+            fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_exe.chmod(0o755)
             corpus_p = td_p / "stories.txt"
             corpus_p.write_text(
                 "\n\n".join(
@@ -1393,14 +1398,18 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with mock.patch.object(_Sel2MetalChunkRunner, "run_chunk", side_effect=_ChunkInterrupted()):
+            with (
+                mock.patch("bigbabytalk.chat.sel2metal_info", return_value={"gpu": "no (mocked)"}),
+                mock.patch.object(_Sel2MetalChunkRunner, "run_chunk", side_effect=_ChunkInterrupted()),
+            ):
                 summary, _, _, _ = train_r2_08_for_chat(
                     preset_name="tiny",
                     max_steps=8,
                     ckpt_dir=td_p / "ckpt_int",
                     work_dir=td_p / "work_int",
                     explicit_input=corpus_p,
-                    backend="cpu",
+                    backend="sel2metal-cpu",
+                    sel2metal_bin=str(fake_exe),
                     vocab_override=288,
                     context_override=24,
                     batch_override=4,
