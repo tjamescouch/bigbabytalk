@@ -1585,9 +1585,22 @@ def detect_best_backend(requested: str = "auto", sel2metal_bin: str | None = Non
         return "sel2metal", "metal-f32"
     if req in ("metal-df64", "sel2metal-df64", "df64"):
         return "sel2metal", "metal-df64"
-    if req in ("sel2metal-cpu", "cpu"):
+    if req == "sel2metal-cpu":
+        find_sel2metal(sel2metal_bin)
+        return "sel2metal", "cpu"
+    if req == "cpu":
         if has_sel2metal(sel2metal_bin):
             return "sel2metal", "cpu"
+        try:
+            import jax
+            return "jax", f"jax-{jax.default_backend()}"
+        except ImportError:
+            pass
+        try:
+            import torch  # noqa: F401
+            return "torch", "cpu"
+        except ImportError:
+            pass
         return "numpy", "numpy-cpu"
     if req == "torch":
         import torch
@@ -2045,6 +2058,7 @@ class _TorchChunkRunner:
         opt_v: dict[str, np.ndarray],
         cur_step: int,
         seed: int,
+        device_hint: str | None = None,
     ) -> None:
         import torch
         import torch.nn.functional as F
@@ -2060,7 +2074,10 @@ class _TorchChunkRunner:
         self.cur_step = int(cur_step)
         self.seed = int(seed)
 
-        dev_str = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+        if device_hint == "cpu":
+            dev_str = "cpu"
+        else:
+            dev_str = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
         self.device = torch.device(dev_str)
         self.t_params: dict[str, torch.Tensor] = {
             k: torch.tensor(np.asarray(v, dtype=np.float32), device=self.device, requires_grad=True)
@@ -2608,6 +2625,7 @@ def train_r2_08_for_chat(
             opt_v=opt_v,
             cur_step=cur_step,
             seed=seed,
+            device_hint="cpu" if backend_detail == "cpu" else None,
         )
         backend_banner = f"torch ({backend_detail})"
     elif backend_kind == "jax":
