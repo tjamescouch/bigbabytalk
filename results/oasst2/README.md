@@ -34,25 +34,29 @@ python3 experiments/trace_provenance.py --oasst2-only
 
 ## 1. Two separate single runs (`oasst2` multi-epoch curve & `70.04M` `simplewiki` `0.20`-pass run)
 
-| Run (`r2_08` on M3 Ultra `metal-f32`, `seed = 0`) | Params $N$ | Corpus & license | Chars read (passes) | In-loop `val` ($\mathrm{nats/c}$) | `chat_val` ($\mathrm{nats/c}$) | Exit `float64` `val` / `test` `[95% CI]` |
+| Run (`r2_08` on M3 Ultra `metal-f32`, `seed = 0`) | Params $N$ | Corpus & license | Chars read (passes) | In-loop `val` ($\mathrm{nats/c}$) | `chat_val` ($\mathrm{nats/c}$) | Exit `float64` `val` / `test` `[95% moving-block CI]` |
 | --- | ---: | --- | ---: | ---: | ---: | --- |
-| `oasst2` `large` (`10:45` min `val`, single run) | `4,201,816` | `OpenAssistant/oasst2` (`4,768` trees, `Apache-2.0`) | `124.5M` (`8.10x`) | `1.005` (`1.450 bpc`) | `0.991` | *(checkpoint overwritten by 60m run)* |
-| `oasst2` `large` (`60:00` overfit end, single run) | `4,201,816` | `OpenAssistant/oasst2` (`15.37M` train chars) | `695.4M` (`45.24x`) | `1.248` (`96` win) | `1.229` | `val 1.234 [1.214, 1.254]` / `test 1.318 [1.292, 1.344]` |
-| `simplewiki` `max` (`120:05` throughput run, single run) | `70,036,224` | `SimpleWiki` (`CC-BY-SA-4.0`) + `Dolly-15k` + `oasst2` | `87.4M` (`0.20x`) | `0.989` (`24` win) | `0.997` | `128`-win `test 1.028` (`1.484 bpc`) |
+| `oasst2` `large` (`10:45` min `val`, single run) | `4,201,816` | `OpenAssistant/oasst2` (`4,768` trees, `Apache-2.0`) | `124.5M` (`8.10x`) | `1.005` (`96`w) | `0.991` (`64`w) | *(checkpoint overwritten by 60m run)* |
+| `oasst2` `large` (`60:00` overfit end, single run) | `4,201,816` | `OpenAssistant/oasst2` (`15.37M` train chars) | `695.4M` (`45.24x`) | `1.248` (`96`w) | `1.229` (`64`w) | `val 1.234 [1.199, 1.269]` (`1,206`w) / `test 1.318 [1.279, 1.360]` (`1,246`w) |
+| `simplewiki` `max` (`120:05` throughput run, single run) | `70,036,224` | `SimpleWiki` (`CC-BY-SA-4.0`) + `Dolly-15k` + `oasst2` | `87.4M` (`0.20x`) | `0.989` (`24`w) | `0.997` (`24`w) | `val 1.009 [0.982, 1.041]` (`256`w) / `test 1.015 [0.991, 1.041]` (`256`w) |
 
 - **`oasst2` (`4.20M` weights):** on `15.37M` training characters (`3.66`
   characters/weight), `96`-window in-loop `val` reached its minimum (`1.005`
   nats/char) at `10:45` (`step 4,984`, `8.10x` passes), then climbed to `1.248`
-  by `60:00` (`45.24x` passes). Scored across all strided windows in `float64` at
-  step `27,826`, `val` (`1,206` windows, `238` trees) is `1.234` `[1.214, 1.254]`
-  and `test` (`1,246` windows, `238` trees) is `1.318` `[1.292, 1.344]`; tree-level
-  heterogeneity across the `238`-tree splits plus `96`-window vs. `128`-window
-  subsampling accounted for the `1.248` vs. `1.384` summary gap.
+  by `60:00` (`45.24x` passes). Scored across all strided windows in `float64`
+  with moving-block 95% bootstrap intervals at step `27,826`, `val` (`1,206`
+  windows, `238` trees) is `1.234` `[1.199, 1.269]` and `test` (`1,246` windows,
+  `238` trees) is `1.318` `[1.279, 1.360]`; unstratified tree heterogeneity across
+  the `238`-tree splits plus `96`-window vs. `128`-window subsampling accounted for
+  the `1.248` vs. `1.384` summary gap.
 - **`simplewiki` `max` (`70.04M` weights: $L = 256, d_m = 768, N_H = 12, N_L = 9,
   d_{hg} = 2048, V = 4096$):** a `0.20`-pass (`6,886`-step, `87.4M`-character,
-  `0.40` tokens/weight) 2-hour throughput run on `SimpleWiki + Dolly-15k + oasst2`
-  reaching `24`-window `val = 0.989` and `128`-window `float64` `test = 1.028
-  nats/char`. Comparing model sizes on `simplewiki` requires running the `4.20M`
+  `0.40` tokens/weight) 2-hour throughput run on `SimpleWiki + Dolly-15k + oasst2`.
+  Scoring `256` symmetric strided windows in `float64` on both splits gives
+  `val = 1.009 [0.982, 1.041]` and `test = 1.015 [0.991, 1.041] nats/char`
+  (overlapping intervals; the earlier `0.989` vs. `1.028` summary came from
+  comparing `24` in-loop `f32` `val` windows against `128` exit `f64` `test`
+  windows). Comparing model sizes on `simplewiki` requires running the `4.20M`
   model on the same `simplewiki` shards and running `70.04M` for at least one
   full pass (Phase 2).
 

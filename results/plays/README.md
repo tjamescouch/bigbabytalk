@@ -58,10 +58,12 @@ across `113` plays).
 *(Measurement note: because `113` whole plays were partitioned randomly without
 length stratification into `6` `val` plays and `6` `test` plays, `test` landed
 with nearly twice as many tokens as `val`. Scored across all strided windows in
-`float64` at step `9,358`, `val` is `1.339` `[1.321, 1.358]` across `548`
-windows while `test` is `1.277` `[1.264, 1.290]` across `1,044` windows —
-play-to-play heterogeneity across only `6` plays per split dominates window
-variance.)*
+`float64` with autocorrelation-aware moving-block 95% bootstrap intervals at step
+`9,358` (`bigbabytalk.reference.bootstrap_char_loss_interval`), `val` is `1.339`
+`[1.288, 1.396]` across `548` windows while `test` is `1.277` `[1.243, 1.314]`
+across `1,044` windows — the two intervals overlap (`[1.288, 1.314]`) once
+within-play window correlation is accounted for, and `prepare_chat_workspace` now
+stratifies whole plays by lexical era and length.)*
 
 ---
 
@@ -79,7 +81,7 @@ the 101 training plays (`bigbabytalk.chat.eval_r2_08_loss_numpy`):
 | Lowest `val` | `03:48` | `1,719` | `43.0M` (`2.71x`) | `0.888` | `1.165` / `1.680` | `1.183` | *"You may; and you are not a gentleman; I am a man of honor..."* |
 | Mid-peak drift | `09:45` | `4,545` | `113.6M` (`7.17x`) | `0.692` | `1.202` / `1.734` | `1.219` | *"Well, what is it then?"* |
 | `P1-cool` (`0.33x` LR) | `16:14` | `7,636` | `190.9M` (`12.05x`) | `0.641` | `1.280` / `1.847` | `1.301` | *"I am a faithful man."* |
-| Final `P2-chat-sft` | `20:02` | `9,358` | `234.0M` (`14.77x`) | `0.675` | `1.351` / `1.950` (`1.339` full) | `1.383` | `128`-win `test = 1.270` (`1.277` full `[1.264, 1.290]`) |
+| Final `P2-chat-sft` | `20:02` | `9,358` | `234.0M` (`14.77x`) | `0.675` | `1.351` (`96`w; full `1.339 [1.288, 1.396]`) | `1.383` | `test = 1.277 [1.243, 1.314]` (`1,044`w) |
 
 At `3.76` training characters per parameter (`15.81M / 4.20M`), held-out `val`
 reaches its minimum near `2.7` passes (`~4 minutes` on M3 Ultra) before rising by

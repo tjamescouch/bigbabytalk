@@ -32,10 +32,11 @@ passes, the `22.5 MB` run flattens at pre-cooldown `val = 0.479 nats/char`
 
 *(Note: both checkpoints come from an earlier harness revision that ran a final
 12-minute synthetic prompt cooldown, raising terminal prose `val` to `0.551`
-`[0.541, 0.561]` / `test = 0.557` `[0.547, 0.566]` on the `22.5 MB` run and
-`val = 0.493` `[0.484, 0.501]` / `test = 0.507` `[0.498, 0.515]` on the `400 MB`
-run when scored over all strided windows in `float64`; `train_and_chat.py` has
-since removed synthetic prompt wrapping on plain prose corpora.)*
+`[0.539, 0.563]` (`1,027`w) / `test = 0.557` `[0.545, 0.569]` (`1,068`w) on the
+`22.5 MB` run and `val = 0.492` `[0.483, 0.502]` (`1,015`w) / `test = 0.507`
+`[0.497, 0.516]` (`1,054`w) on the `400 MB` run under full-split `float64`
+moving-block 95% bootstrap intervals; `train_and_chat.py` has since removed
+synthetic prompt wrapping on plain prose corpora.)*
 
 ---
 

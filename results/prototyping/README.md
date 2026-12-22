@@ -41,8 +41,8 @@ Separating **tooling checks**, **schedule tuning**, and **matched-schedule archi
 
 | Variant ID | Declarative specification | Seeds | Params | Kernels | Warm `ms/step` | Full 325-win (`mean ± std`) | Per-seed (`s0, s1, s2`) | Paired $\Delta$ vs. `r2_03` (`s0, s1, s2`) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
-| `01_baseline_lr3e3` *(undertuned ref)* | Unmodified `bpe.sel`, cosine `3e-3 -> 0` | single run | 168,576 | 299 | 4.32 | `1.281` | `1.281` | — |
-| `tiny_local_bpe` *(family-receipt ref)* | Pure-NumPy `f64` (`lr=6e-3`, floor `6e-4`, AdamW, clip) | single run | 168,576 | — | — | `1.129` | `1.129` | — |
+| `01_baseline_lr3e3` *(undertuned ref)* | Unmodified `bpe.sel`, cosine `3e-3 -> 0` | single run | 168,576 | 299 | 4.32 | `1.281 [1.241, 1.320]` | `1.281` | — |
+| `tiny_local_bpe` *(family-receipt ref)* | Pure-NumPy `f64` (`lr=6e-3`, floor `6e-4`, AdamW, clip) | single run | 168,576 | — | — | `1.129 [1.088, 1.170]` | `1.129` | — |
 | `r2_01_r1_champion_wsd_lr6e3` | Unmodified `bpe.sel`, 2-stage WSD `6e-3 >> 1.2e-3` | `3 seeds` | 168,576 | 299 | 4.08 | `1.089 ± 0.013` | `1.096, 1.099, 1.074` | `+0.008, -0.001, -0.002` |
 | `r2_03_wsd3_lr8e3` *(WSD-3 control)* | Unmodified `bpe.sel`, `8e-3 >> 2.4e-3 >> 8e-4` | `3 seeds` | 168,576 | 299 | 4.17 | `1.088 ± 0.012` | `1.088, 1.100, 1.076` | `0, 0, 0` (anchor) |
 | `r2_05_alibi_relu_wsd3_lr8e3` | WSD-3 + 2-line `alibi` (plain ReLU, drops `posenc`) | `3 seeds` | 164,480 | 293 | 4.34 | `1.079 ± 0.008` | `1.071, 1.085, 1.083` | `-0.018, -0.015, +0.006` |
@@ -63,7 +63,7 @@ What the paired BPE numbers do and do not support at `n = 3`:
 | Variant ID on `models/char.sel` | Seeds | Params | Warm `ms/step` | 128-win (`mean ± std`) | Full 797-win (`mean ± std`) | Per-seed (`s0, s1, s2`) | Paired $\Delta$ vs. `r2_03` (`s0, s1, s2`) |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
 | 4-gram smoothed character counts | deterministic | — | — | `1.353` | `1.353` | — | — |
-| `models/char.sel` (`f64` AdamW + clip) | single run | 111,360 | — | — | `1.337` | `1.337` | — |
+| `models/char.sel` (`f64` AdamW + clip) | single run | 111,360 | — | — | `1.337 [1.304, 1.370]` | `1.337` | — |
 | `r2_01_r1_champion_wsd_lr6e3` *(WSD-2)* | `3 seeds` | 111,360 | 4.08 | `1.336 ± 0.011` | `1.317 ± 0.008` | `1.320, 1.323, 1.308` | `-0.006, +0.000, +0.007` |
 | `r2_03_wsd3_lr8e3` *(WSD-3 control)* | `3 seeds` | 111,360 | 3.85 | `1.335 ± 0.012` | `1.317 ± 0.014` | `1.326, 1.323, 1.301` | `0, 0, 0` (anchor) |
 | `r2_06_alibi_relu2_wsd3_lr8e3` | `3 seeds` | 107,264 | 4.07 | `1.288 ± 0.003` | `1.267 ± 0.002` | `1.268, 1.267, 1.265` | `-0.058, -0.056, -0.036` |
@@ -112,38 +112,38 @@ In this repository, [`experiments/sweep_sel2metal.py`](../../experiments/sweep_s
 
 ### Round 2 BPE 12-variant matrix (`seed = 0`, single run per row, `V = 512`)
 
-| Rank | Variant ID | Arch | Init | Params | Kernels | `ms/step` | 128-win tail (`nats/c`) | Full 325-win tail (`nats/c`) | Full-hold `bpc` |
+| Rank | Variant ID | Arch | Init | Params | Kernels | `ms/step` | 128-win tail (`nats/c`) | Full 325-win tail `[95% CI]` (`nats/c`) | Full-hold `bpc` |
 | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | `r2_09_alibi_rmsnorm_relu2_wsd3_lr1e2` | `alibi_rmsnorm_relu2` | `fan_in` | 164,480 | 254 | 4.40 | 1.085 | 1.066 | 1.539 |
-| 2 | `r2_06_alibi_relu2_wsd3_lr8e3` | `alibi_relu2` | `fan_in` | 164,480 | 295 | 4.80 | 1.085 | 1.067 | 1.539 |
-| 3 | `r2_12_alibi_rmsnorm_swiglu_batch16_wsd3` | `alibi_rmsnorm_swiglu` | `fan_in` | 164,780 | 282 | 5.09 | 1.086 | 1.068 | 1.541 |
-| 4 | `r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3` | `alibi_rmsnorm_swiglu` | `fan_in` | 164,780 | 282 | 4.74 | 1.091 | 1.069 | 1.543 |
-| 5 | `r2_05_alibi_relu_wsd3_lr8e3` | `alibi_relu` | `fan_in` | 164,480 | 293 | 4.74 | 1.099 | 1.071 | 1.544 |
-| 6 | `r2_10_alibi_rmsnorm_relu2_regxent_wsd3` | `alibi_rmsnorm_relu2_regxent` | `fan_in` | 164,480 | 259 | 4.67 | 1.090 | 1.071 | 1.545 |
-| 7 | `r2_07_alibi_rmsnorm_relu2_wsd3_lr8e3` | `alibi_rmsnorm_relu2` | `fan_in` | 164,480 | 254 | 8.11 | 1.096 | 1.074 | 1.549 |
-| 8 | `r2_11_alibi_tied_relu2_wsd3_lr8e3` | `alibi_tied_relu2` | `res_scaled` | 131,712 | 254 | 7.17 | 1.096 | 1.075 | 1.551 |
-| 9 | `r2_03_wsd3_lr8e3` | `baseline` | `fan_in` | 168,576 | 299 | 4.18 | 1.108 | 1.088 | 1.570 |
-| 10 | `r2_01_r1_champion_wsd_lr6e3` *(control)* | `baseline` | `fan_in` | 168,576 | 299 | 4.06 | 1.122 | 1.096 | 1.581 |
-| 11 | `r2_04_relu2_fanin_wsd3_lr8e3` | `relu2` | `fan_in` | 168,576 | 301 | 5.19 | 1.117 | 1.096 | 1.581 |
-| 12 | `r2_02_cosine_floor_lr8e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.95 | 1.130 | 1.110 | 1.601 |
+| 1 | `r2_09_alibi_rmsnorm_relu2_wsd3_lr1e2` | `alibi_rmsnorm_relu2` | `fan_in` | 164,480 | 254 | 4.40 | 1.085 | `1.066 [1.026, 1.109]` | 1.539 |
+| 2 | `r2_06_alibi_relu2_wsd3_lr8e3` | `alibi_relu2` | `fan_in` | 164,480 | 295 | 4.80 | 1.085 | `1.066 [1.024, 1.110]` | 1.539 |
+| 3 | `r2_12_alibi_rmsnorm_swiglu_batch16_wsd3` | `alibi_rmsnorm_swiglu` | `fan_in` | 164,780 | 282 | 5.09 | 1.086 | `1.068 [1.025, 1.113]` | 1.541 |
+| 4 | `r2_08_alibi_rmsnorm_swiglu_wsd3_lr8e3` | `alibi_rmsnorm_swiglu` | `fan_in` | 164,780 | 282 | 4.74 | 1.091 | `1.069 [1.027, 1.114]` | 1.543 |
+| 5 | `r2_05_alibi_relu_wsd3_lr8e3` | `alibi_relu` | `fan_in` | 164,480 | 293 | 4.74 | 1.099 | `1.071 [1.026, 1.116]` | 1.544 |
+| 6 | `r2_10_alibi_rmsnorm_relu2_regxent_wsd3` | `alibi_rmsnorm_relu2_regxent` | `fan_in` | 164,480 | 259 | 4.67 | 1.090 | `1.071 [1.027, 1.114]` | 1.545 |
+| 7 | `r2_07_alibi_rmsnorm_relu2_wsd3_lr8e3` | `alibi_rmsnorm_relu2` | `fan_in` | 164,480 | 254 | 8.11 | 1.096 | `1.074 [1.029, 1.120]` | 1.549 |
+| 8 | `r2_11_alibi_tied_relu2_wsd3_lr8e3` | `alibi_tied_relu2` | `res_scaled` | 131,712 | 254 | 7.17 | 1.096 | `1.075 [1.034, 1.118]` | 1.551 |
+| 9 | `r2_03_wsd3_lr8e3` | `baseline` | `fan_in` | 168,576 | 299 | 4.18 | 1.108 | `1.088 [1.050, 1.126]` | 1.570 |
+| 10 | `r2_01_r1_champion_wsd_lr6e3` *(control)* | `baseline` | `fan_in` | 168,576 | 299 | 4.06 | 1.122 | `1.096 [1.057, 1.135]` | 1.581 |
+| 11 | `r2_04_relu2_fanin_wsd3_lr8e3` | `relu2` | `fan_in` | 168,576 | 301 | 5.19 | 1.117 | `1.096 [1.056, 1.135]` | 1.581 |
+| 12 | `r2_02_cosine_floor_lr8e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.95 | 1.130 | `1.110 [1.071, 1.148]` | 1.601 |
 
 ### Round 1 BPE 13-variant matrix (`seed = 0`, single run per row, `V = 512`)
 
-| Rank | Variant ID | Arch | Init | Params | Kernels | `ms/step` | 128-win tail (`nats/c`) | Full 325-win tail (`nats/c`) | Full-hold `bpc` |
+| Rank | Variant ID | Arch | Init | Params | Kernels | `ms/step` | 128-win tail (`nats/c`) | Full 325-win tail `[95% CI]` (`nats/c`) | Full-hold `bpc` |
 | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | `06_wsd_two_stage` | `baseline` | `fan_in` | 168,576 | 299 | 4.01 | 1.122 | 1.096 | 1.581 |
-| 2 | `04_lr8e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.98 | 1.136 | 1.117 | 1.611 |
-| 3 | `09_relu2_primer` | `relu2` | `depth_mup` | 168,576 | 301 | 4.04 | 1.146 | 1.126 | 1.624 |
-| 4 | `07_small_batch16_eq_tokens` | `baseline` | `fan_in` | 168,576 | 299 | 5.46 | 1.156 | 1.133 | 1.634 |
-| 5 | `05_warmup12pct_lr6e3` | `baseline` | `fan_in` | 168,576 | 299 | 4.53 | 1.162 | 1.138 | 1.642 |
-| 6 | `03_lr6e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.99 | 1.161 | 1.142 | 1.647 |
-| 7 | `10_silu_ffn` | `silu` | `depth_mup` | 168,576 | 301 | 4.61 | 1.174 | 1.151 | 1.660 |
-| 8 | `08_depth_scaled_init` | `baseline` | `depth_mup` | 168,576 | 299 | 4.01 | 1.175 | 1.157 | 1.669 |
-| 9 | `12_combined_qknorm_silu` | `qknorm_silu` | `depth_mup` | 168,584 | 357 | 4.32 | 1.183 | 1.160 | 1.674 |
-| 10 | `02_lr5e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.96 | 1.187 | 1.168 | 1.684 |
-| 11 | `13_combined_qknorm_relu2` | `qknorm_relu2` | `depth_mup` | 168,584 | 357 | 7.70 | 1.193 | 1.177 | 1.698 |
-| 12 | `11_qknorm_lr1e2` | `qknorm` | `depth_mup` | 168,584 | 355 | 7.74 | 1.214 | 1.187 | 1.713 |
-| 13 | `01_baseline_lr3e3` *(control)* | `baseline` | `fan_in` | 168,576 | 299 | 4.32 | 1.302 | 1.281 | 1.848 |
+| 1 | `06_wsd_two_stage` | `baseline` | `fan_in` | 168,576 | 299 | 4.01 | 1.122 | `1.096 [1.057, 1.135]` | 1.581 |
+| 2 | `04_lr8e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.98 | 1.136 | `1.117 [1.079, 1.155]` | 1.611 |
+| 3 | `09_relu2_primer` | `relu2` | `depth_mup` | 168,576 | 301 | 4.04 | 1.146 | `1.126 [1.083, 1.169]` | 1.624 |
+| 4 | `07_small_batch16_eq_tokens` | `baseline` | `fan_in` | 168,576 | 299 | 5.46 | 1.156 | `1.133 [1.092, 1.171]` | 1.634 |
+| 5 | `05_warmup12pct_lr6e3` | `baseline` | `fan_in` | 168,576 | 299 | 4.53 | 1.162 | `1.138 [1.096, 1.179]` | 1.642 |
+| 6 | `03_lr6e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.99 | 1.161 | `1.142 [1.101, 1.182]` | 1.647 |
+| 7 | `10_silu_ffn` | `silu` | `depth_mup` | 168,576 | 301 | 4.61 | 1.174 | `1.151 [1.110, 1.191]` | 1.660 |
+| 8 | `08_depth_scaled_init` | `baseline` | `depth_mup` | 168,576 | 299 | 4.01 | 1.175 | `1.157 [1.117, 1.196]` | 1.669 |
+| 9 | `12_combined_qknorm_silu` | `qknorm_silu` | `depth_mup` | 168,584 | 357 | 4.32 | 1.183 | `1.160 [1.119, 1.202]` | 1.674 |
+| 10 | `02_lr5e3` | `baseline` | `fan_in` | 168,576 | 299 | 3.96 | 1.187 | `1.167 [1.128, 1.205]` | 1.684 |
+| 11 | `13_combined_qknorm_relu2` | `qknorm_relu2` | `depth_mup` | 168,584 | 357 | 7.70 | 1.193 | `1.177 [1.137, 1.216]` | 1.698 |
+| 12 | `11_qknorm_lr1e2` | `qknorm` | `depth_mup` | 168,584 | 355 | 7.74 | 1.214 | `1.187 [1.146, 1.228]` | 1.713 |
+| 13 | `01_baseline_lr3e3` *(control)* | `baseline` | `fan_in` | 168,576 | 299 | 4.32 | 1.302 | `1.281 [1.241, 1.320]` | 1.848 |
 
 ## Reproducing the 55-run suite & figure
 

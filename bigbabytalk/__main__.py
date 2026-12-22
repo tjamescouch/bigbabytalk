@@ -931,10 +931,12 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             ckpt_dir = PACKAGE_ROOT / "checkpoints" / "chat_r2_08"
 
+        prefer_best = not bool(getattr(args, "use_latest", False))
         if args.chat_only:
             params, bpe, meta = load_chat_bundle(
                 ckpt_dir,
                 bpe_override=Path(args.bpe) if args.bpe else None,
+                prefer_best=prefer_best,
             )
             ctx = int(args.context) if args.context else int(meta.get("L", 192))
             run_chat_repl(
@@ -965,6 +967,7 @@ def build_parser() -> argparse.ArgumentParser:
             context_override=args.context,
             sample_every_chunks=args.sample_every,
             resume=not args.no_resume,
+            prefer_best=prefer_best,
             seed=args.seed,
         )
         if not args.no_chat:
@@ -992,7 +995,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--preset", choices=tuple(CHAT_PRESETS.keys()), default="medium")
     p_ch.add_argument(
         "--corpus",
-        choices=("valid", "train", "full", "oasst2", "simplewiki", "instruct"),
+        choices=(
+            "valid",
+            "train",
+            "full",
+            "oasst2",
+            "simplewiki",
+            "instruct",
+            "standard_ebooks",
+            "plays",
+            "drama",
+            "standard_ebooks_all",
+            "plays_all",
+        ),
         default="valid",
     )
     p_ch.add_argument("--max-mb", type=float, default=None)
@@ -1009,6 +1024,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--seed", type=int, default=0)
     p_ch.add_argument("--sel2metal", default=None)
     p_ch.add_argument("--no-resume", action="store_true")
+    p_ch.add_argument("--use-latest", action="store_true")
     p_ch.add_argument("--chat-only", action="store_true")
     p_ch.add_argument("--no-chat", action="store_true")
     p_ch.add_argument("--bpe", default=None)
