@@ -9,7 +9,8 @@ straight to Apple Silicon Metal compute shaders by
 [`sel2metal`](https://github.com/tjamescouch/sel2metal) across all **`2.23 GB`
 (`2.19 billion` characters, `2.72 million` stories)** of
 [TinyStories](https://arxiv.org/abs/2305.07759)—and then out onto 100%-human
-dialogue—without adding a single device, autograd, or kernel line to the model.
+theatrical and assistant dialogue—without adding a single device, autograd, or
+kernel line to the model.
 
 ```math
 \hat\theta \;=\; \arg\min_{\theta}\ \mathbb{E}_{(x,\,y) \sim D_{\mathrm{tr}}}\ \frac{1}{L}\sum_{i=0}^{L-1} \mathrm{xent}\big(\mathrm{net}_\theta(x)_i,\; y_i\big)
@@ -52,142 +53,57 @@ tail_chars = E[(x, y) ~ Dte] +[i: L2..L-1] Clen[y[i]]
 tail_loss  = (E[(x, y) ~ Dte] +[i: L2..L-1] xent(net(x)[i], y[i])) / tail_chars
 ```
 
-## The climb on `2.23 GB` TinyStories (Ladder A)
+## The results
 
-After dropping the `297` stories shipped in `babytalk/corpus.txt` by SHA-256
-hash (`86` exact duplicates removed from the `2.23 GB` train file) and holding
-out `524,288` untouched characters, every checkpoint is re-scored by an
-independent `float64` NumPy forward pass (`|Metal - NumPy| < 3e-7 nats/char`)
-alongside smoothed `1..4`-gram character tables counted over all `2.19B`
-training characters:
+Every empirical run is self-contained in **[`results/`](results/README.md)**,
+carrying its `.sel` diff, reproduction command, co-located figure, independent
+`float64` NumPy forward-pass check (`|Metal - NumPy| < 3e-7 nats/char`), and
+exact greedy LZ77 verbatim provenance audit. Synthetic TinyStories prose and
+100%-human dialogue are kept strictly separate:
 
-| Rung & program | Params $N$ | Vocab $V$ | Chars / tok | Context (chars) | Train chars read | Held-out full ($\mathrm{nats/c}$) | Strided tail ($\mathrm{nats/c}$) | Tail ($\mathrm{bpc}$) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1-gram (`mumble`, full `2.19B` tr) | 216 | 216 | 1.00 | 1 | `2.19B` | 3.0583 | 3.0583 | 4.4122 |
-| 2-gram (`parrot`, full `2.19B` tr) | 46,656 | 216 | 1.00 | 1 | `2.19B` | 2.2842 | 2.2842 | 3.2954 |
-| 3-gram smoothed counts | — | 216 | 1.00 | 2 | `2.19B` | 1.6523 | 1.6523 | 2.3838 |
-| `babytalk` 1-layer `talk` (`255 KB`) | 34,112 | 65 | 1.00 | 16 | `0.23M` | 1.4970 | — | 2.1597 |
-| 4-gram smoothed counts | — | 216 | 1.00 | 3 | `2.19B` | 1.2524 | 1.2524 | 1.8069 |
-| **A0 · `char.sel`** (`L=128`) | 1,437,504 | 216 | 1.00 | 128 | `17.2M` | 0.9806 | **0.9629** | **1.3892** |
-| **A0 · `bpe.sel`** (`L=128`) | 2,927,424 | 4,096 | 3.94 | 505 | `17.2M` | 0.8558 | **0.8326** | **1.2012** |
-| **A1 · `char.sel`** (`L=128` winner) | 1,437,504 | 216 | 1.00 | 128 | `110.0M` | 0.7684 | **0.7170** | **1.0344** |
-| **A1 · `bpe.sel`** (`L=128` winner) | 2,927,424 | 4,096 | 3.94 | 505 | `110.0M` | 0.5760 | **0.5542** | **0.7996** |
-| **A2 · `bpe.sel` (`A2_1M4`, 1 pass)** | **2,927,424** | **4,096** | **3.94** | **505** | **`2,200.0M`** | **0.4390** | **0.4055** | **0.5850** |
-| *A2 · `bpe.sel` (`5M`, `20M`, `80M`)* | *6.86M–84.3M* | *4,096* | *3.94* | *505* | *`2,200.0M`* | *running* | *running* | *running* |
+| Track & rung | Program | Params $N$ | Corpus & chars read | Held-out tail ($\mathrm{nats/c}$) | Tail ($\mathrm{bpc}$) | Study |
+| --- | --- | ---: | --- | ---: | ---: | --- |
+| TinyStories `1..4`-gram ceiling | count table | — | `2.19B` (`2.23 GB`) | `1.2524` | `1.8069` | [`results/ladder/`](results/ladder/README.md) |
+| `babytalk` 1-layer `talk` | `talk.sel` | `34,112` | `0.23M` (`255 KB`) | `1.4970` (`1.430` distilled) | `2.1597` | [`results/silicon/`](results/silicon/README.md) |
+| Ladder A · `A1` (`L=128` winner) | `char.sel` $\to$ `bpe.sel` | `1.44M` $\to$ `2.93M` | `110.0M` TinyStories | `0.7170` $\to$ **`0.5542`** | `0.7996` | [`results/tokenizer/`](results/tokenizer/README.md) |
+| Ladder A · `A2_1M4` (1 full pass) | `bpe.sel` | `2,927,424` | `2,200.0M` TinyStories | **`0.4055`** | **`0.5850`** | [`results/ladder/`](results/ladder/README.md) |
+| **Ladder A · `A2_5M` (1 full pass)** | **`bpe.sel`** | **`6,856,192`** | **`2,200.0M` TinyStories** | **`0.3599`** | **`0.5193`** | [`results/ladder/`](results/ladder/README.md) |
+| Human drama (`113` CC0 plays) | `r2_08` `large` | `4,201,816` | `43.0M` (`2.71x`, `CC0-1.0`) | **`1.1647`** (`0% >= 48c`) | **`1.6804`** | [`results/plays/`](results/plays/README.md) |
+| Human trees (`OpenAssistant/oasst2`) | `r2_08` `large` | `4,201,816` | `124.5M` (`8.10x`, `Apache-2.0`) | **`1.0049`** (`0% >= 48c`) | **`1.4498`** | [`results/oasst2/`](results/oasst2/README.md) |
+| Human encyclopedic + chat (`max`) | `r2_08` `max` | `70,036,224` | `87.4M` (`SimpleWiki` + `oasst2`) | **`0.9889`** (`test 1.0283`) | **`1.4267`** | [`results/oasst2/`](results/oasst2/README.md) |
 
-### 1. Cutting the character tax (`char.sel` vs. `bpe.sel`)
+<table align="center">
+  <tr>
+    <td align="center"><a href="results/ladder/README.md"><img src="results/ladder/ladder.png" width="420" alt="Ladder A context sweep picking L = 128 across char.sel and bpe.sel on 2.23 GB TinyStories"></a></td>
+    <td align="center"><a href="results/prototyping/README.md"><img src="results/prototyping/prototyping.png" width="420" alt="55-run Selection Calculus prototyping ablation on Apple Silicon Metal"></a></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="results/plays/README.md"><img src="results/plays/plays.png" width="420" alt="20-minute Apple M3 Ultra training curve and 2.71x-pass generalization elbow on 113 CC0 Standard Ebooks plays"></a></td>
+    <td align="center"><a href="results/plays/README.md"><img src="results/plays/plays_provenance.png" width="420" alt="Exact greedy LZ77 verbatim span &amp; splice decomposition on unedited CC0 plays dialogue"></a></td>
+  </tr>
+</table>
 
-Even on `babytalk`'s tiny `255 KB` corpus at identical optimizer steps and
-attention FLOPs (`850` steps, $B = 24, L = 64$), packing $2.41\text{--}3.94$
-characters into each subword lets [`models/bpe.sel`](models/bpe.sel) look
-nearly four times farther back per attention operation while spending its
-capacity on story structure rather than relearning English spelling:
+| | What it shows |
+| --- | --- |
+| [`results/tokenizer/`](results/tokenizer/README.md) | Cutting the spelling tax: [`models/char.sel`](models/char.sel) vs. [`models/bpe.sel`](models/bpe.sel) at identical steps and attention FLOPs (`2.41–3.94` chars/token) |
+| [`results/ladder/`](results/ladder/README.md) | Scaling across leak-filtered `2.23 GB` TinyStories: `A0` vs. `1..4`-gram tables, `A1` context-window sweep (`L=128`), and `A2` reaching **`0.3599 nats/char` (`0.519 bpc`)** |
+| [`results/prototyping/`](results/prototyping/README.md) | 12 published transformer variants (`ALiBi`, `RMSNorm`, `ReLU^2`, `SwiGLU`, tied `codec`, `>>` WSD) across 55 M3 Ultra Metal runs with zero C++ compiler edits |
+| [`results/epochs/`](results/epochs/README.md) | Why `2.41` passes on `400 MB` beat `45.2` passes on `22.5 MB`, plus unseen-split greedy LZ77 proof that `0.61 bpc` samples stock GPT-4 clauses rather than memorized stories |
+| [`results/plays/`](results/plays/README.md) | Public-domain theatre as dialogue pretraining: `113` `CC0-1.0`-verified Standard Ebooks plays, the `2.71x`-pass elbow (`1.1647 nats/c`), zero RLHF disclaimers, and `100%` novel 32-grams |
+| [`results/oasst2/`](results/oasst2/README.md) | 100%-human `OpenAssistant/oasst2` conversation trees (`1.0049 nats/c` @ `8.1x` passes) and single-pass `70.04M`-parameter `simplewiki` scaling (`1.0283` untouched `test`) |
+| [`results/grpo/`](results/grpo/README.md) | Continual Predictive-Sentiment GRPO ([`models/grpo.sel`](models/grpo.sel)): clipped ratio + Schulman KL + SFT replay driven by user-prediction F1 and contextual `(u_t, a_t, u_{t+1})` reactions |
+| [`results/silicon/`](results/silicon/README.md) | Closing the loop down to silicon: [`models/taught.sel`](models/taught.sel) soft-distills a multi-layer teacher back into `babytalk`'s 34,112-weight `Q5.11` `talk_lm.v` chip (`1.483 -> 1.430 nats/c`) |
 
-<img src="figures/family_char_vs_bpe.png" width="880" alt="Head-to-head comparison of models/char.sel vs models/bpe.sel at equal steps and attention FLOPs">
-
-### 2. Picking the context window (Rung `A1`, `110M` characters)
-
-Rung `A1` sweeps $L \in \{128, 256, 512, 1024\}$ tokens at fixed `110M`-character
-compute across both tokenizers ([`docs/PLAN.md`](docs/PLAN.md)):
-
-<img src="figures/ladder_a_a1_context_sweep.png" width="880" alt="Ladder A Rung A1 context sweep across L = 128, 256, 512, 1024 for char.sel and bpe.sel on full 2.23 GB TinyStories">
-
-| Model (`110M` chars) | `L = 128` | `L = 256` | `L = 512` | `L = 1024` | `judge_a1` pick |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `models/char.sel` ($1.00\ \mathrm{ch/tok}$) | **0.7170** | 0.7600 | 0.8549 | 1.0041 | **`L = 128`** (`1.034 bpc`) |
-| `models/bpe.sel` ($3.94\ \mathrm{ch/tok}$) | **0.5542** | 0.6356 | 0.7489 | 0.7968 | **`L = 128`** (`0.800 bpc`) |
-
-Under a fixed character budget, doubling $L$ halves the number of gradient steps
-($\text{tokens/step} = B \cdot L$). Both models unanimously select **`L = 128`**:
-for `bpe.sel`, `128` tokens already cover **`505` characters** (more than half an
-average `900`-character TinyStory) while keeping four times the optimizer updates
-of `L = 512`.
-
-### 3. Scaling across all `2.20B` characters (Rung `A2`, preliminary)
-
-Reading the full `2.23 GB` corpus once at `L = 128` (`34,058` steps at $B = 128$)
-already pushes the smallest `A2` model (`A2_1M4`, `2.93M` weights) down to
-**`0.4055 nats/char` (`0.5850 bits/char`)**—below Shannon's `0.60 bpc` lower
-bound for general English, with a maximum verbatim overlap of `46` characters
-across all `2.19B` training characters (`parrot = False`). Larger `A2` rungs
-(`6.86M`, `23.01M`, `84.29M` weights) are actively running on the M3 Ultra to
-fit TinyStories' empirical entropy floor $L(N) = E_\infty + A\,N^{-\alpha}$ in a
-follow-up update.
-
-## Prototyping in `.sel` on Metal
-
-Because `sel2metal` lowers arbitrary Selection Calculus expressions directly to
-fused Metal kernels, trying published transformer ideas (`ALiBi`, `RMSNorm`,
-$\mathrm{ReLU}^2$, `SwiGLU`, `QK-Norm`, tied `codec` heads, piecewise `>>` WSD
-schedules) edits only the `.sel` math—zero compiler or autodiff code changes:
-
-```sel
-slope[h: 0..NH-1] = 2 ^ (-8 * (h + 1) / NH)
-alibi[h, i, j]    = M[i, j] + sqrt(DK) * slope[h] * relu(pos[i] - pos[j])
-rms(x)            = x / sqrt(mean(x * x) + 1e-5)
-silu(u)           = u * sigmoid(u)
-
-ffn(dm, dhg) ? Wg[dhg, dm], bg[dhg], Wu[dhg, dm], bu[dhg], W2[dm, dhg], b2[dm] =
-  map(\x. (\nx. x + W2 (silu(Wg nx + bg) * (Wu nx + bu)) + b2) (rms(x)))
-```
-
-<img src="figures/sel_prototyping_preliminary.png" width="880" alt="Prototyping 12 published transformer variants in Selection Calculus on Apple Silicon Metal">
-
-Across 55 deterministic M3 Ultra runs (`~3.7 s` per 850-step `tiny` run), WSD
-schedule tuning accounts for `-0.193 nats/char` on subword BPE while
-`ALiBi + RMSNorm + SwiGLU` (`r2_08`) cuts raw-character held-out loss by a
-further **`-0.065 nats/char`** using `3,796` fewer weights. Full 3-seed tables
-live in [`docs/PROTOTYPING.md`](docs/PROTOTYPING.md).
-
-## Beyond stories: repetition vs. fresh text, and human dialogue
-
-### 1. Why fresh stories beat 45 epochs (`2.17M` weights, 1 hour on M3 Ultra)
-
-Training `r2_08` (`2.17M` weights) for one hour on the `22.5 MB` TinyStories
-validation slice (`45.2` passes) versus a `400 MB` training slice (`2.41` passes)
-shows multi-epoch saturation directly: both runs track for `14` minutes, then
-the `22.5 MB` run stalls at `0.4793 nats/char` while fresh stories carry the
-same model down to **`0.4235 nats/char`** (`0.611 bpc`). Scoring its generated
-stories against an **unseen** `21.5M`-character split yields the exact same
-`68`-character longest substring match as against its training split—at `0.61 bpc`
-the model is sampling GPT-4's stock TinyStories clauses rather than replaying
-memorized training stories (full greedy LZ77 provenance traces in
-[`docs/PROVENANCE.md`](docs/PROVENANCE.md)).
-
-<img src="figures/chat_r2_08_curve.png" width="860" alt="1-hour M3 Ultra training curves comparing 45.2 passes on 22.5 MB against 2.41 passes on 400 MB">
-
-### 2. Moving to 100%-human dialogue (`oasst2` & `simplewiki`, up to `70.04M` weights)
-
-Real human writing has more than twice the per-character entropy of synthetic
-children's stories. Kept strictly separate from TinyStories, `train_and_chat.py`
-activates `User:` / `Baby:` dialogue SFT, chat REPL framing, and optional
-continual Predictive-Sentiment GRPO ([`models/grpo.sel`](models/grpo.sel))
-**only** on native human dialogue corpora:
-
-| Human dialogue run (`r2_08` on M3 Ultra) | Params $N$ | Corpus (`Apache-2.0` / `CC-BY-SA`) | Train chars | Best held-out `val` ($\mathrm{nats/c}$) | Untouched `test` ($\mathrm{nats/c}$ / $\mathrm{bpc}$) | Max `>= 48c` verbatim |
-| --- | ---: | --- | ---: | ---: | ---: | ---: |
-| `--corpus oasst2 --preset large` (`11 min`, `8.1x`) | 4,201,816 | `OpenAssistant/oasst2` (`4,768` trees) | `15.4M` | **1.0049** (`1.450 bpc`) | — | **0%** (max `38c`) |
-| `--corpus simplewiki --preset max` (`2 hr`, `0.40` tok/$N$) | 70,036,224 | `SimpleWiki` + `Dolly-15k` + `oasst2` | `~445M` | **0.9889** (`chat_val 0.9966`) | **1.0283** / **1.4835** | **0%** |
-
-<img src="figures/chat_r2_08_oasst2_curve.png" width="860" alt="Training and multi-epoch overfitting curve on 100% human OpenAssistant OASST2">
-
-## Closing the loop: down to silicon
-
-[`models/taught.sel`](models/taught.sel) distills a multi-layer teacher back
-into `babytalk`'s exact 34,112-weight 1-layer student geometry
-($L = 16, d_m = 64, d_k = 32, d_h = 128$) via `0.5 xent + 0.5 soft_xent`, so
-exported Q5.11 weights run byte-for-byte on `babytalk`'s synthesized Verilog FSM
-(`talk_lm.v`) with zero RTL changes. See [`models/README.md`](models/README.md)
-for all four `.sel` programs, [`experiments/README.md`](experiments/README.md)
-for sweep and REPL harnesses, and [`docs/`](docs/) for
-[`PLAN.md`](docs/PLAN.md), [`PROTOTYPING.md`](docs/PROTOTYPING.md),
-[`PROVENANCE.md`](docs/PROVENANCE.md), and [`DATA_LOADERS.md`](docs/DATA_LOADERS.md).
+See [`models/README.md`](models/README.md) for all four one-page `.sel` programs,
+[`experiments/README.md`](experiments/README.md) for Metal sweep and interactive
+REPL harnesses, and [`docs/`](docs/) for [`PLAN.md`](docs/PLAN.md),
+[`DATA_LOADERS.md`](docs/DATA_LOADERS.md), and [`WORKPLAN.md`](docs/WORKPLAN.md).
 
 ## What is checked
 
-- **Clean held-out text:** all `297` stories from `babytalk/corpus.txt` are hashed and dropped before sharding TinyStories.
+- **Clean held-out text:** all `297` stories from `babytalk/corpus.txt` are hashed and dropped before sharding TinyStories; plays and conversation trees split strictly at whole-play / whole-tree boundaries.
 - **Independent `float64` forward pass:** pure NumPy (`bigbabytalk/reference.py`) re-evaluates every saved checkpoint within `< 3e-7 nats/char` of Metal `f32` (`< 2e-14` against `metal-df64`).
-- **No parrots:** every Ladder A verify step reports exact longest shared character runs and `16`-gram novelty across all `2.19B` training characters.
+- **No parrots:** Ladder A reports exact longest shared character runs across all `2.19B` training characters, and dialogue studies report exact greedy LZ77 splice factorizations (`bigbabytalk/provenance.py`).
 - **Zero redistributed data:** third-party text, BPE vocabularies, binary shards, and `.npz` checkpoints are gitignored and built locally in `~/.cache/sel/` and `artifacts/`.
 
 ## Run it
@@ -199,8 +115,8 @@ python3 -m unittest discover -s tests -v
 python3 -m bigbabytalk family-receipt --steps 850 --schedule-steps 850 --batch 24 --bpe-vocab 512
 python3 experiments/sweep_sel2metal.py --suite quick --verify-numpy
 
-python3 experiments/train_and_chat.py --corpus train --max-mb 400 --minutes 60
-python3 experiments/train_and_chat.py --corpus oasst2 --preset large --minutes 12
+python3 experiments/train_and_chat.py --corpus plays --preset large --minutes 20
+python3 experiments/train_and_chat.py --corpus oasst2 --preset large --minutes 12 --continual-rl
 python3 experiments/train_and_chat.py --corpus simplewiki --preset max --minutes 120
 
 python3 -m bigbabytalk compile-metal --model bpe --rung A0 --out artifacts/metal/bpe_a0.metal

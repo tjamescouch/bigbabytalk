@@ -1,18 +1,21 @@
 # `experiments/` — Metal Sweeps, Live Training, and Provenance
 
-Harnesses for the empirical runs summarized in [`README.md`](../README.md).
-Detailed 3-seed ablation tables live in
-[`docs/PROTOTYPING.md`](../docs/PROTOTYPING.md); turn-by-turn greedy LZ77
-verbatim factorizations and dataset license audits live in
-[`docs/PROVENANCE.md`](../docs/PROVENANCE.md).
+Harnesses for the empirical studies in **[`results/`](../results/README.md)**
+and [`README.md`](../README.md). Detailed 3-seed ablation tables live in
+[`results/prototyping/`](../results/prototyping/README.md); turn-by-turn greedy
+LZ77 verbatim factorizations and license audits live in
+[`results/plays/`](../results/plays/README.md),
+[`results/oasst2/`](../results/oasst2/README.md), and
+[`results/epochs/`](../results/epochs/README.md).
 
 | Script | Purpose |
 | --- | --- |
 | [`sweep_sel2metal.py`](sweep_sel2metal.py) | Deterministic `sel2metal` Apple Silicon GPU ablations across 12 `.sel` schedule and architecture edits (`--suite quick` / `all`, `--model bpe` / `char`, `--seeds 0,1,2`, `--verify-numpy`) |
-| [`plot_prototyping.py`](plot_prototyping.py) | Re-renders [`figures/sel_prototyping_preliminary.png`](../figures/sel_prototyping_preliminary.png) from `artifacts/sweeps/` receipts |
+| [`plot_prototyping.py`](plot_prototyping.py) | Re-renders [`results/prototyping/prototyping.png`](../results/prototyping/prototyping.png) from `artifacts/sweeps/` receipts |
 | [`train_and_chat.py`](train_and_chat.py) | Wall-clock WSD-3 trainer and KV-cached streaming REPL for `r2_08` (`ALiBi + RMSNorm + SwiGLU`), scaling from `165K` (`tiny`) up to `70.04M` (`max`) on Metal |
 | [`fetch_tinystories.py`](fetch_tinystories.py) | Downloads and constant-RAM-shards TinyStories (`--max-mb 400`, `--full`) or 100%-human dialogue corpora (`--corpus plays`, `--corpus oasst2`, `--corpus simplewiki`) into `~/.cache/sel` and `artifacts/` |
-| [`trace_provenance.py`](trace_provenance.py) | Computes exact greedy LZ77 verbatim factors and per-character training-set spans, rendering separate TinyStories and OASST2 provenance figures |
+| [`trace_provenance.py`](trace_provenance.py) | Computes exact greedy LZ77 verbatim factors and per-character training-set spans, rendering the curve and splice-map figures in [`results/epochs/`](../results/epochs/README.md), [`results/oasst2/`](../results/oasst2/README.md), and [`results/plays/`](../results/plays/README.md) |
+| [`plot_results_gallery.py`](plot_results_gallery.py) | Renders [`results/grpo/grpo.png`](../results/grpo/grpo.png) and [`results/silicon/silicon.png`](../results/silicon/silicon.png) (`--all` regenerates prototyping and provenance figures too) |
 
 ## 1. `sweep_sel2metal.py`: 4-second `.sel` GPU ablations
 
@@ -45,7 +48,7 @@ corpus:
 | `python3 experiments/train_and_chat.py --minutes 60` | `22.5 MB` | `TinyStoriesV2-GPT4-valid` (`CDLA-Sharing-1.0`) | `Prompt >` (`checkpoints/chat_r2_08`) |
 | `python3 experiments/train_and_chat.py --corpus train --max-mb 400 --minutes 60` | `400 MB` | `TinyStoriesV2-GPT4-train` slice (`CDLA-Sharing-1.0`) | `Prompt >` (`checkpoints/chat_r2_08_train`) |
 | `python3 experiments/train_and_chat.py --corpus full --minutes 60` | `2.23 GB` | `TinyStoriesV2-GPT4-train` full (`CDLA-Sharing-1.0`) | `Prompt >` (`checkpoints/chat_r2_08_train`) |
-| `python3 experiments/train_and_chat.py --corpus plays --preset large --minutes 15` | `18.5 MB` | 116 CC0-verified `Standard Ebooks` Drama plays (`CC0-1.0` + US Public Domain) | `You >` / `Baby >` (`checkpoints/chat_r2_08_standard_ebooks`) |
+| `python3 experiments/train_and_chat.py --corpus plays --preset large --minutes 20` | `18.5 MB` | 116 CC0-verified `Standard Ebooks` Drama plays (`CC0-1.0` + US Public Domain) | `You >` / `Baby >` (`checkpoints/chat_r2_08_standard_ebooks`) |
 | `python3 experiments/train_and_chat.py --corpus oasst2 --preset large --minutes 12` | `54.4 MB` | 100%-human `OpenAssistant/oasst2` (`Apache-2.0`) | `You >` / `Baby >` (`checkpoints/chat_r2_08_oasst2`) |
 | `python3 experiments/train_and_chat.py --corpus simplewiki --preset max --minutes 120` | `~430 MB` | 100%-human `SimpleWiki` (`CC-BY-SA-4.0`) + `oasst2` + `Dolly-15k` (`CC-BY-SA-3.0`) | `You >` / `Baby >` (`checkpoints/chat_r2_08_simplewiki_max`) |
 
@@ -55,14 +58,15 @@ drops straight into the streaming KV-cached REPL (`/trace`, `/raw`, `/chat`,
 `/reset`, `/quit`).
 
 ```sh
-python3 experiments/train_and_chat.py --corpus oasst2 --preset large --minutes 12 --continual-rl
+python3 experiments/train_and_chat.py --corpus plays --preset large --minutes 4 --continual-rl
 python3 experiments/train_and_chat.py --chat-only --ckpt checkpoints/chat_r2_08_oasst2 --continual-rl --rl-group-size 6
 ```
 
-## 3. `trace_provenance.py`: exact verbatim factorizations
+## 3. `trace_provenance.py` & `plot_results_gallery.py`
 
 ```sh
 python3 experiments/trace_provenance.py
+python3 experiments/trace_provenance.py --plays-only
 python3 experiments/trace_provenance.py --oasst2-only
-python3 experiments/trace_provenance.py --markdown
+python3 experiments/plot_results_gallery.py --all
 ```
