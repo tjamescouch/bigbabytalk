@@ -327,13 +327,13 @@ def render_ladder_a2_prelim_figure(
     """Render `results/ladder/a2_prelim.png`:
       Left : Single-pass `2.20B`-character in-loop (`128`-window) strided-tail
              trajectories on `models/bpe.sel` (`L = 128`, `505` chars) across
-             completed `A2_1M4` (`2.93M`), `A2_5M` (`6.86M`), `A2_20M` (`23.01M`),
-             and in-progress `A2_80M` (`84.29M`).
+             all four completed Rung `A2` sizes (`A2_1M4` `2.93M`, `A2_5M` `6.86M`,
+             `A2_20M` `23.01M`, and `A2_80M` `84.29M`).
       Right: Fixed-model data scaling (`A0 -> A1 -> A2_1M4` at `2.93M` weights)
-             beside the three completed `2,081`-window `float64` points, the
-             earlier 2-anchor pre-run band (`E_inf in 0.22..0.28`), and the
-             exact 3-point `df = 0` interpolant (`0.285 + 509 * N^(-0.561)`)
-             to be tested out-of-sample (`df = 1`) by `A2_80M`.
+             beside all four completed `2,081`-window `float64` points, the
+             earlier 2-anchor pre-run band (`E_inf in 0.22..0.28`), the 3-point
+             `df = 0` interpolant (`0.285 + 509 * N^(-0.561)`), and the 4-point
+             `df = 1` single-pass fit (`0.259 + 68.9 * N^(-0.414)`, RMSE `0.0014`).
     """
     import json
     import matplotlib
@@ -380,6 +380,26 @@ def render_ladder_a2_prelim_figure(
         (0.183451, 0.466738),
         (0.275177, 0.424580),
         (0.366903, 0.398626),
+        (0.458628, 0.381440),
+        (0.550354, 0.371482),
+        (0.642080, 0.360756),
+        (0.733805, 0.354393),
+        (0.825531, 0.345070),
+        (0.917257, 0.341882),
+        (1.008982, 0.337663),
+        (1.100708, 0.329109),
+        (1.192434, 0.328745),
+        (1.284159, 0.322494),
+        (1.375885, 0.317373),
+        (1.467611, 0.312782),
+        (1.559336, 0.309317),
+        (1.651062, 0.306505),
+        (1.742788, 0.301878),
+        (1.834513, 0.298847),
+        (1.926239, 0.295615),
+        (2.017965, 0.292658),
+        (2.109690, 0.291151),
+        (2.199995, 0.290158),
     ]
 
     if live_ckpt_root is not None:
@@ -399,14 +419,14 @@ def render_ladder_a2_prelim_figure(
             except Exception:
                 pass
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 5.3), dpi=180)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.9, 5.35), dpi=180)
     fig.patch.set_facecolor("white")
 
     # Left panel: single-pass 2.20B-character trajectories (no general-English Shannon bound line)
     ax1.axhline(0.554228, color="#64748b", lw=1.0, ls="--", alpha=0.85)
     ax1.text(
         2.26,
-        0.5570,
+        0.5575,
         "A1 @ 110M c (0.554)",
         ha="right",
         va="bottom",
@@ -420,7 +440,7 @@ def render_ladder_a2_prelim_figure(
         "o-",
         color="#3b82f6",
         lw=1.95,
-        ms=4.3,
+        ms=4.1,
         label="A2_1M4 (2.93M, 58m) -> 0.406 nats/c (2,081w)",
         zorder=3,
     )
@@ -430,7 +450,7 @@ def render_ladder_a2_prelim_figure(
         "s-",
         color="#0f766e",
         lw=2.05,
-        ms=4.4,
+        ms=4.2,
         label="A2_5M (6.86M, 131m) -> 0.360 nats/c (2,081w)",
         zorder=4,
     )
@@ -440,56 +460,54 @@ def render_ladder_a2_prelim_figure(
         "D-",
         color="#7c3aed",
         lw=2.15,
-        ms=4.5,
+        ms=4.3,
         label="A2_20M (23.01M, 289m) -> 0.323 nats/c (2,081w)",
         zorder=5,
     )
-    last_80m_c, last_80m_l = a2_80m_traj[-1]
-    pct_80m = 100.0 * last_80m_c / 2.199995
     ax1.plot(
         [p[0] for p in a2_80m_traj],
         [p[1] for p in a2_80m_traj],
         "^-",
         color="#dc2626",
         lw=2.2,
-        ms=5.0,
-        label=f"A2_80M (84.29M, live {pct_80m:.0f}%) -> {last_80m_l:.3f} @ {last_80m_c:.2f}B c",
+        ms=4.3,
+        label="A2_80M (84.29M, 13.0h) -> 0.295 nats/c (2,081w)",
         zorder=6,
     )
 
     ax1.annotate(
-        f"In-progress A2_80M @ {last_80m_c:.2f}B c ({pct_80m:.0f}% pass):\n"
-        f"{last_80m_l:.3f} nats/c on 128w subset\n"
-        f"(vs. 0.419 on A2_20M at 0.37B c)",
-        xy=(last_80m_c, last_80m_l),
-        xytext=(0.74, 0.488),
-        fontsize=7.35,
+        "All 4 single-pass runs complete (2.20B c):\n"
+        "A2_80M reaches 0.295 nats/c (0.425 bpc)\n"
+        "on 2,081w float64 holdout (0.290 on 128w)",
+        xy=(2.199995, a2_80m_traj[-1][1]),
+        xytext=(0.76, 0.468),
+        fontsize=7.3,
         color="#7f1d1d",
         bbox={"boxstyle": "round,pad=0.30", "fc": "#fef2f2", "ec": "#fca5a5", "lw": 0.85},
         arrowprops={"arrowstyle": "->", "color": "#dc2626", "lw": 1.0},
     )
 
     ax1.set_xlim(0.0, 2.32)
-    ax1.set_ylim(0.300, 0.635)
+    ax1.set_ylim(0.275, 0.635)
     ax1.set_xlabel("Streamed training characters across 2.23 GB TinyStories (billions)", fontsize=8.9)
     ax1.set_ylabel("In-loop held-out strided tail (nats / char, 128w)", fontsize=8.9)
     ax1.set_title(
         "1. Single-pass 2.20B-char trajectories (models/bpe.sel, L = 128)",
-        fontsize=9.6,
+        fontsize=9.5,
         fontweight="bold",
         loc="left",
         pad=8,
     )
     ax1.grid(True, alpha=0.25)
-    ax1.legend(loc="upper right", fontsize=7.0, framealpha=0.95)
+    ax1.legend(loc="upper right", fontsize=6.95, framealpha=0.95)
 
-    # Right panel: 3 completed 2,081-window float64 points + df=0 interpolant + pre-run band
-    n1, l1 = 2_927_424.0, 0.405505
-    n2, l2 = 6_856_192.0, 0.359948
-    n3, l3 = 23_012_864.0, 0.323233
-    n4 = 84_288_768.0
+    # Right panel: all 4 completed 2,081-window float64 points + df=1 fit + df=0 & 2-pt history
+    n1, l1 = 2_927_424.0, 0.40550487723071293
+    n2, l2 = 6_856_192.0, 0.3599476958188212
+    n3, l3 = 23_012_864.0, 0.3232328258093848
+    n4, l4 = 84_288_768.0, 0.29470046417601165
 
-    xs = np.geomspace(2.2e6, 1.08e8, 260)
+    xs = np.geomspace(2.2e6, 1.12e8, 260)
 
     def _two_point_curve(e_inf: float) -> np.ndarray:
         alpha = -np.log((l2 - e_inf) / (l1 - e_inf)) / np.log(n2 / n1)
@@ -503,26 +521,56 @@ def render_ladder_a2_prelim_figure(
         np.minimum(y_shallow, y_steep),
         np.maximum(y_shallow, y_steep),
         color="#ccfbf1",
-        alpha=0.55,
+        alpha=0.50,
         zorder=1,
-        label="Prior 2-pt band (E_inf in 0.22..0.28 -> 0.314–0.322 @ 23M)",
+        label="Prior 2-pt band (E_inf in 0.22..0.28 -> 0.281–0.301 @ 84M)",
     )
 
-    # Exact 3-point `df = 0` power-law interpolant (`judge_a2` on 3 points)
+    # Earlier 3-point `df = 0` interpolant (`0.304` out-of-sample projection at 84.3M)
     e_inf_3pt = 0.2854869361976016
     coeff_a_3pt = 509.2327784971879
     alpha_3pt = 0.5609948183378414
     y_3pt = e_inf_3pt + coeff_a_3pt * (xs ** (-alpha_3pt))
-    pred_80m = float(e_inf_3pt + coeff_a_3pt * (n4 ** (-alpha_3pt)))
-
+    pred_80m_3pt = float(e_inf_3pt + coeff_a_3pt * (n4 ** (-alpha_3pt)))
     ax2.plot(
         xs,
         y_3pt,
+        ":",
+        color="#64748b",
+        lw=1.35,
+        zorder=2,
+        label=f"3-pt df = 0 interpolant (proj {pred_80m_3pt:.3f} @ 84M)",
+    )
+
+    # Verified 4-point `df = 1` power-law fit (`judge_a2` in `A2_bpe_summary.json`)
+    e_inf_4pt = 0.25920061561191393
+    coeff_a_4pt = 68.93825264685982
+    alpha_4pt = 0.4136643229600063
+    y_4pt = e_inf_4pt + coeff_a_4pt * (xs ** (-alpha_4pt))
+    ax2.plot(
+        xs,
+        y_4pt,
         "--",
         color="#0f766e",
-        lw=1.65,
-        zorder=3,
-        label="3-pt interpolant (df = 0: 0.285 + 509 * N^-0.561)",
+        lw=1.9,
+        zorder=4,
+        label="4-pt fit (df = 1: 0.259 + 68.9 * N^-0.414, RMSE 0.0014)",
+    )
+    ax2.axhline(
+        e_inf_4pt,
+        color="#0f766e",
+        lw=1.0,
+        ls="-.",
+        alpha=0.80,
+        zorder=2,
+    )
+    ax2.text(
+        2.35e6,
+        e_inf_4pt - 0.008,
+        "1-pass L=128 4-pt asymptote: 0.259 nats/c (0.374 bpc, df = 1)",
+        fontsize=6.95,
+        va="top",
+        color="#115e59",
     )
 
     # Fixed-N data scaling stack at N = 2.93M (`A0 -> A1 -> A2_1M4`)
@@ -544,74 +592,48 @@ def render_ladder_a2_prelim_figure(
         zorder=4,
         label="Same 2.93M model @ A0 (17.2M c) & A1 (110M c)",
     )
-    ax2.text(n1 * 1.07, 0.833, "A0 (17.2M c): 0.833", fontsize=7.25, va="center", color="#334155")
-    ax2.text(n1 * 1.07, 0.554, "A1 (110M c): 0.554", fontsize=7.25, va="center", color="#334155")
+    ax2.text(n1 * 1.07, 0.833, "A0 (17.2M c): 0.833", fontsize=7.2, va="center", color="#334155")
+    ax2.text(n1 * 1.07, 0.554, "A1 (110M c): 0.554", fontsize=7.2, va="center", color="#334155")
 
     # Verified 1-pass `2.20B`-char points (`2,081` windows, float64)
-    ax2.plot([n1, n2, n3], [l1, l2, l3], "-", color="#0f766e", lw=2.3, zorder=4)
     ax2.scatter(
-        [n1, n2, n3],
-        [l1, l2, l3],
-        s=58,
-        color=["#3b82f6", "#0f766e", "#7c3aed"],
+        [n1, n2, n3, n4],
+        [l1, l2, l3, l4],
+        s=60,
+        color=["#3b82f6", "#0f766e", "#7c3aed", "#dc2626"],
         edgecolors="#0f172a",
         linewidths=0.9,
         zorder=5,
         label="Completed 1-pass float64 holdout (2,081w)",
     )
-    ax2.text(n1 * 1.05, l1 + 0.020, "A2_1M4\n0.406", fontsize=7.4, fontweight="bold", color="#1e3a8a")
-    ax2.text(n2 * 1.05, l2 + 0.018, "A2_5M\n0.360", fontsize=7.4, fontweight="bold", color="#115e59")
-    ax2.text(n3 * 0.94, l3 - 0.018, "A2_20M\n0.323", fontsize=7.4, ha="center", va="top", fontweight="bold", color="#5b21b6")
-
-    # Active A2_80M early marker + out-of-sample df=1 projection target
-    ax2.scatter(
-        [n4],
-        [last_80m_l],
-        marker="^",
-        s=50,
-        color="#dc2626",
-        zorder=5,
-        label=f"A2_80M live ({pct_80m:.0f}% pass, 128w: {last_80m_l:.3f})",
-    )
-    ax2.annotate(
-        "",
-        xy=(n4, pred_80m + 0.012),
-        xytext=(n4, last_80m_l - 0.012),
-        arrowprops={"arrowstyle": "->", "color": "#dc2626", "lw": 1.25, "ls": "--"},
-    )
-    ax2.scatter(
-        [n4],
-        [pred_80m],
-        s=54,
-        facecolors="white",
-        edgecolors="#0f766e",
-        linewidths=1.5,
-        zorder=4,
-    )
+    ax2.text(n1 * 1.05, l1 + 0.020, "A2_1M4\n0.406", fontsize=7.35, fontweight="bold", color="#1e3a8a")
+    ax2.text(n2 * 1.05, l2 + 0.018, "A2_5M\n0.360", fontsize=7.35, fontweight="bold", color="#115e59")
+    ax2.text(n3 * 0.94, l3 + 0.020, "A2_20M\n0.323", fontsize=7.35, ha="center", va="bottom", fontweight="bold", color="#5b21b6")
     ax2.text(
-        n4 * 0.92,
-        pred_80m - 0.016,
-        f"A2_80M (84.3M)\n3-pt proj: {pred_80m:.3f}\n(prior 2-pt: 0.281–0.301)",
-        fontsize=7.05,
+        n4 * 0.96,
+        l4 + 0.023,
+        "A2_80M\n0.295 (0.425 bpc)",
+        fontsize=7.35,
         ha="right",
-        va="top",
-        color="#115e59",
+        va="bottom",
+        fontweight="bold",
+        color="#991b1b",
     )
 
     ax2.set_xscale("log")
-    ax2.set_xlim(2.1e6, 1.15e8)
+    ax2.set_xlim(2.1e6, 1.18e8)
     ax2.set_ylim(0.218, 0.89)
     ax2.set_xlabel("Parameters N in models/bpe.sel (log scale, V = 4,096)", fontsize=8.9)
     ax2.set_ylabel("Full-holdout strided tail (nats / char)", fontsize=8.9)
     ax2.set_title(
-        "2. Three of four A2 sizes run (df = 0 curve; 4-pt fit pending)",
-        fontsize=9.5,
+        "2. All four 1-pass A2 sizes & df = 1 fit (A3/A4 multi-pass pending)",
+        fontsize=9.35,
         fontweight="bold",
         loc="left",
         pad=8,
     )
     ax2.grid(True, which="both", alpha=0.22)
-    ax2.legend(loc="upper right", fontsize=6.85, framealpha=0.95)
+    ax2.legend(loc="upper right", fontsize=6.7, framealpha=0.95)
 
     ax2_bpc = ax2.twinx()
     y0, y1 = ax2.get_ylim()
@@ -620,8 +642,8 @@ def render_ladder_a2_prelim_figure(
     ax2_bpc.tick_params(axis="y", labelsize=7.8, colors="#475569")
 
     fig.suptitle(
-        "Ladder A · Rung A2 on 2.23 GB TinyStories: 3 of 4 sizes complete (single runs; 4-pt floor fit pending)",
-        fontsize=10.3,
+        "Ladder A · Rung A2 on 2.23 GB TinyStories: 4 single-pass sizes complete (df = 1 fit; multi-pass A3/A4 pending)",
+        fontsize=10.15,
         fontweight="bold",
         y=0.985,
     )
