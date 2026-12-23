@@ -89,3 +89,22 @@ prediction commit precedes the receipt commit).
      - **Gate S0-NLL:** paired 95% bootstrap CI lower bound on external-reference $\Delta_{\mathrm{specific}}^{(B1)}$ exceeds **`+0.010 nats/char`**, **AND**
      - **Gate S0-Behav:** 3-seed mean Turn-2 acceptance rate under `true_correction` exceeds **both** `resample_bare` and `mismatched_correction` by at least **`+5.0` percentage points** (and `>= 2x` across-seed SD).
      Any checkpoint failing either condition stops at Step 0 (no Dream weight updates claimed or run on that checkpoint), and its per-family diagnostic breakdown is published directly.
+
+---
+
+## 4. Ladder A — Rungs `A3` (`N* = 40M`, `4` passes) and `A4` (`2 N* = 80M`, `4` passes) at `L = 128`
+
+- **Date pre-registered:** `2026-12-23` (committed prior to launching `experiments/run_ladder_a3_a4.py` on `artifacts/ts_bpe_full`).
+- **Anchor from completed Rung `A2` (`checkpoints/A2_bpe_summary.json`, `models/bpe.sel`, `V = 4,096`, `L = A1_SELECTED_CONTEXT_L = 128`, `1` pass = `2.20B` chars):**
+  - Single-pass `2,081`-window `float64` strided-tail losses: `A2_1M4` (`2.93M`) `0.4055`, `A2_5M` (`6.86M`) `0.3599`, `A2_20M` (`23.01M`) `0.3232`, `A2_80M` (`84.29M`) `0.2947 [0.2891, 0.3006] nats/char`.
+  - `judge_a2` 4-point (`df = 1`) single-pass fit: $L_{1\text{-pass}}(N) = 0.2592 + 68.94 \cdot N^{-0.4137}$ (`RMSE = 0.0014`), which predicts **`0.3065 nats/char`** (`0.442 bpc`) at `44,634,240` weights in `1` pass and recommends knee size **`N* = 40,000,000`** (`2 N* = 80,000,000`) per [`docs/PLAN.md`](PLAN.md).
+- **Fixed protocol (`L = 128` held strictly constant from `A1` & `A2`, `seed = 0`, single run per rung):**
+  1. **Rung `A3` (`A3_40M` in `bigbabytalk/rungs.py`):** `models/bpe.sel` (`V = 4,096, L = 128, DM = 576, DK = 64, NH = 9, DH = 2304, NL = 10` $\to$ **`44,634,240` parameters**), trained from scratch for **`4.0` passes** (`8.80B` characters = `2.232B` BPE tokens = **`136,232` steps** at `batch = 128`, `~50.0` tokens/weight, `lr = 5e-4`, `wd = 0.1`, `clip = 1.0`, `warmup = 2,500`, cosine decay).
+  2. **Rung `A4` (`A4_80M` in `bigbabytalk/rungs.py`):** `models/bpe.sel` (`V = 4,096, L = 128, DM = 768, DK = 64, NH = 12, DH = 3072, NL = 11` $\to$ **`84,288,768` parameters**, identical geometry to `A2_80M`), trained from scratch for **`4.0` passes** (`8.80B` characters = `2.232B` BPE tokens = **`136,232` steps** at `batch = 128`, `~26.5` tokens/weight, `lr = 4e-4`, `wd = 0.1`, `clip = 1.0`, `warmup = 3,000`, cosine decay).
+  3. **Evaluation & gate (`bigbabytalk.scaling.judge_a3_a4`):**
+     - Independent `float64` NumPy strided-tail cross-entropy (`L2 = 64`) and 95% moving-block bootstrap CI (`char_tail_loss_with_ci`, `2,000` resamples) across all `2,081` strided holdout windows (`524,288` chars), plus full `2.19B`-character anti-parrot LCS check (`audit_samples`).
+- **Pre-run numerical predictions & `PLAN.md` ceiling rule:**
+  - **Rung `A3_40M` (`44.63M`, `4` passes):** moving from the 1-pass `44.63M` curve expectation (`~0.3065 nats/char` at `12.5` tokens/weight) to `4` passes (`50.0` tokens/weight) is predicted to lower strided-tail loss by `0.015–0.028 nats/char` to **`0.278–0.292 nats/char`** (point prediction: **`0.285 nats/char` = `0.411 bpc`**), beating single-pass `A2_80M` (`0.295 nats/char`) with nearly half the parameters.
+  - **Rung `A4_80M` (`84.29M`, `4` passes):** moving `84.29M` from `1` pass (`0.2947 nats/char` at `6.6` tokens/weight) to `4` passes (`26.5` tokens/weight) is predicted to reach **`0.270–0.285 nats/char`** (point prediction: **`0.278 nats/char` = `0.401 bpc`**).
+  - **`PLAN.md` Rung `A4` decision gate (`ceiling_tol = 0.010 nats/char`):**
+    - `judge_a3_a4(a2_rec_loss=0.3065, a3_loss=ell_A3, a4_loss=ell_A4, ceiling_tol=0.010)` confirms the `L = 128` 4-pass TinyStories knee if $\ell_{A3} - \ell_{A4} < 0.010\ \mathrm{nats/char}$ (or overfits). If $\ell_{A3} - \ell_{A4} \ge 0.010\ \mathrm{nats/char}$, we report `"STILL DESCENDING — TAKE ONE MORE RUNG"` honestly per `PLAN.md` (and upgrade `sel2metal` `.npz` I/O to ZIP64 for the `162.88M` `A4` rung).

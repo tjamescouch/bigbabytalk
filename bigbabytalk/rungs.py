@@ -228,14 +228,24 @@ LADDER_A: dict[str, RungSpec] = {
         dtype="bf16", predicted_nats=0.51,
         gate_rule="Beats A2_20M; anchors 4-point fit L(N) = E_inf + A * N^(-alpha)",
     ),
-    # Rung A3: size recommended by A2 fit (40M knee `A3_40M` or upper `A3` 80M), read 4 times at L=128
+    # Rung A3: size recommended by A2 fit (N* = 40M knee `A3_40M`), read 4 times at L=128
     "A3_40M": RungSpec(
         name="A3_40M", stage="A3",
         L=A1_SELECTED_CONTEXT_L, DM=576, DK=64, NH=9, DH=2304, NL=10,
         lr=5e-4, weight_decay=0.1, grad_clip=1.0,
         batch=128, passes=4.0, target_chars=4 * TINYSTORIES_TRAIN_CHARS, warmup_steps=2500,
-        dtype="bf16", predicted_nats=0.28,
+        dtype="bf16", predicted_nats=0.285,
         gate_rule="4-epoch point at judge_a2's recommended N*=40M knee (44.63M with V=4096 BPE, L=128)",
+    ),
+    # Rung A4_80M: 2x A2's recommended size (2*N* = 80M, 84.29M with V=4096 BPE), read 4 times at L=128
+    # (alias `A3` retained at the identical 80M 4-pass geometry for CLI backwards-compatibility)
+    "A4_80M": RungSpec(
+        name="A4_80M", stage="A4",
+        L=A1_SELECTED_CONTEXT_L, DM=768, DK=64, NH=12, DH=3072, NL=11,
+        lr=4e-4, weight_decay=0.1, grad_clip=1.0,
+        batch=128, passes=4.0, target_chars=4 * TINYSTORIES_TRAIN_CHARS, warmup_steps=3000,
+        dtype="bf16", predicted_nats=0.278,
+        gate_rule="THE CEILING (2*N*=80M, 4 passes, L=128): improves < 0.01 nats over A3_40M (or overfits)",
     ),
     "A3": RungSpec(
         name="A3", stage="A3",
@@ -243,16 +253,16 @@ LADDER_A: dict[str, RungSpec] = {
         lr=4e-4, weight_decay=0.1, grad_clip=1.0,
         batch=128, passes=4.0, target_chars=4 * TINYSTORIES_TRAIN_CHARS, warmup_steps=3000,
         dtype="bf16", predicted_nats=0.47,
-        gate_rule="4-epoch point at 2*N*=80M (matches A2_80M geometry at L=128; pairs with A3_40M or A4)",
+        gate_rule="80M 4-epoch spec (matches A2_80M / A4_80M geometry at L=128)",
     ),
-    # Rung A4: 2x 80M (~161M weights), 4 passes at L=128 -> upper corpus ceiling check
+    # Rung A4: 2x 80M (~161M core weights; 162.88M with V=4096 BPE; requires ZIP64 >4.29 GB .npz), 4 passes at L=128
     "A4": RungSpec(
         name="A4", stage="A4",
         L=A1_SELECTED_CONTEXT_L, DM=960, DK=64, NH=15, DH=3840, NL=14,
         lr=3e-4, weight_decay=0.1, grad_clip=1.0,
         batch=128, passes=4.0, target_chars=4 * TINYSTORIES_TRAIN_CHARS, warmup_steps=4000,
         dtype="bf16", predicted_nats=0.465,
-        gate_rule="THE CEILING: improves < 0.01 nats over A3 (or overfits) at matched L=128 -> corpus exhausted",
+        gate_rule="Extended 160M 4-pass ceiling rung if A4_80M gains >= 0.01 nats over A3_40M",
     ),
 }
 
