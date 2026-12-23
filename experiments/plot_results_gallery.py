@@ -325,20 +325,22 @@ def render_ladder_a2_prelim_figure(
     live_ckpt_root: Path | None = None,
 ) -> Path:
     """Render `results/ladder/a2_prelim.png`:
-      Left : Single-pass `2.20B`-character held-out strided-tail descent on
-             `models/bpe.sel` (`L = 128`, `505` chars) across `A2_1M4` (`2.93M`),
-             `A2_5M` (`6.86M`), and active `A2_20M` (`23.01M`).
+      Left : Single-pass `2.20B`-character in-loop (`128`-window) strided-tail
+             trajectories on `models/bpe.sel` (`L = 128`, `505` chars) across
+             completed `A2_1M4` (`2.93M`), `A2_5M` (`6.86M`), `A2_20M` (`23.01M`),
+             and in-progress `A2_80M` (`84.29M`).
       Right: Fixed-model data scaling (`A0 -> A1 -> A2_1M4` at `2.93M` weights)
-             alongside 1-pass parameter scaling (`2.93M -> 6.86M`) and the
-             two-anchor pre-registered `L(N) = E_inf + A * N^(-alpha)` band
-             being tested by `A2_20M` (`23.01M`) and `A2_80M` (`84.29M`).
+             beside the three completed `2,081`-window `float64` points, the
+             earlier 2-anchor pre-run band (`E_inf in 0.22..0.28`), and the
+             exact 3-point `df = 0` interpolant (`0.285 + 509 * N^(-0.561)`)
+             to be tested out-of-sample (`df = 1`) by `A2_80M`.
     """
     import json
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    # Verified receipts from Apple M3 Ultra `sel2metal-f32` + `float64` NumPy referee
+    # Verified in-loop (128-window) trajectories from Apple M3 Ultra `sel2metal-f32`
     a2_1m4_traj = [
         (0.275048, 0.504301),
         (0.550096, 0.467983),
@@ -347,7 +349,7 @@ def render_ladder_a2_prelim_figure(
         (1.375239, 0.427445),
         (1.650287, 0.415818),
         (1.925335, 0.409481),
-        (2.199995, 0.405505),
+        (2.199995, 0.405670),
     ]
     a2_5m_traj = [
         (0.275048, 0.472458),
@@ -357,43 +359,58 @@ def render_ladder_a2_prelim_figure(
         (1.375239, 0.380679),
         (1.650287, 0.371181),
         (1.925335, 0.364222),
-        (2.199995, 0.359948),
+        (2.199995, 0.357597),
     ]
     a2_20m_traj = [
         (0.183387, 0.480121),
         (0.366773, 0.419289),
         (0.550160, 0.394670),
+        (0.733547, 0.380441),
+        (0.916934, 0.368950),
+        (1.100320, 0.362304),
+        (1.283707, 0.349283),
+        (1.467094, 0.342531),
+        (1.650481, 0.333129),
+        (1.833867, 0.327239),
+        (2.017254, 0.322459),
+        (2.199995, 0.319067),
+    ]
+    a2_80m_traj = [
+        (0.091726, 0.604883),
+        (0.183451, 0.466738),
+        (0.275177, 0.424580),
+        (0.366903, 0.398626),
     ]
 
     if live_ckpt_root is not None:
-        latest_p = live_ckpt_root / "A2_20M_bpe" / "latest.json"
+        latest_p = live_ckpt_root / "A2_80M_bpe" / "latest.json"
         if latest_p.exists():
             try:
                 latest_meta = json.loads(latest_p.read_text(encoding="utf-8"))
-                step_p = live_ckpt_root / "A2_20M_bpe" / str(latest_meta.get("latest", ""))
+                step_p = live_ckpt_root / "A2_80M_bpe" / str(latest_meta.get("latest", ""))
                 if step_p.exists():
                     step_data = json.loads(step_p.read_text(encoding="utf-8"))
                     hist = step_data.get("history", [])
                     if hist:
-                        a2_20m_traj = [
+                        a2_80m_traj = [
                             (float(h["chars_seen"]) / 1e9, float(h["tail_loss"]))
                             for h in hist
                         ]
             except Exception:
                 pass
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.6, 5.25), dpi=180)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 5.3), dpi=180)
     fig.patch.set_facecolor("white")
 
     # Left panel: single-pass 2.20B-character trajectories (no general-English Shannon bound line)
     ax1.axhline(0.554228, color="#64748b", lw=1.0, ls="--", alpha=0.85)
     ax1.text(
-        0.05,
+        2.26,
         0.5570,
         "A1 @ 110M c (0.554)",
-        ha="left",
+        ha="right",
         va="bottom",
-        fontsize=7.35,
+        fontsize=7.3,
         color="#475569",
     )
 
@@ -402,9 +419,9 @@ def render_ladder_a2_prelim_figure(
         [p[1] for p in a2_1m4_traj],
         "o-",
         color="#3b82f6",
-        lw=2.0,
-        ms=4.6,
-        label="A2_1M4 (2.93M weights, 58m) -> 0.4055 nats/c (0.585 bpc)",
+        lw=1.95,
+        ms=4.3,
+        label="A2_1M4 (2.93M, 58m) -> 0.406 nats/c (2,081w)",
         zorder=3,
     )
     ax1.plot(
@@ -412,77 +429,101 @@ def render_ladder_a2_prelim_figure(
         [p[1] for p in a2_5m_traj],
         "s-",
         color="#0f766e",
-        lw=2.2,
-        ms=4.8,
-        label="A2_5M (6.86M weights, 131m) -> 0.3599 nats/c (0.519 bpc)",
+        lw=2.05,
+        ms=4.4,
+        label="A2_5M (6.86M, 131m) -> 0.360 nats/c (2,081w)",
         zorder=4,
     )
-    last_20m_c, last_20m_l = a2_20m_traj[-1]
     ax1.plot(
         [p[0] for p in a2_20m_traj],
         [p[1] for p in a2_20m_traj],
         "D-",
         color="#7c3aed",
-        lw=2.2,
-        ms=5.2,
-        label=f"A2_20M (23.01M weights, live) -> {last_20m_l:.4f} @ {last_20m_c:.2f}B c",
+        lw=2.15,
+        ms=4.5,
+        label="A2_20M (23.01M, 289m) -> 0.323 nats/c (2,081w)",
         zorder=5,
+    )
+    last_80m_c, last_80m_l = a2_80m_traj[-1]
+    pct_80m = 100.0 * last_80m_c / 2.199995
+    ax1.plot(
+        [p[0] for p in a2_80m_traj],
+        [p[1] for p in a2_80m_traj],
+        "^-",
+        color="#dc2626",
+        lw=2.2,
+        ms=5.0,
+        label=f"A2_80M (84.29M, live {pct_80m:.0f}%) -> {last_80m_l:.3f} @ {last_80m_c:.2f}B c",
+        zorder=6,
     )
 
     ax1.annotate(
-        "A2_5M crosses 0.4055 at 0.82B chars\n"
-        "(2.7x less text than A2_1M4)\n"
-        "and finishes at 0.3599 nats/c\n"
-        "(LCS 43c < 48c, 26.0% novel 16-g)",
-        xy=(2.20, 0.359948),
-        xytext=(0.98, 0.320),
-        fontsize=7.45,
-        color="#115e59",
-        bbox={"boxstyle": "round,pad=0.30", "fc": "#f0fdfa", "ec": "#5eead4", "lw": 0.85},
-        arrowprops={"arrowstyle": "->", "color": "#0f766e", "lw": 1.0},
+        f"In-progress A2_80M @ {last_80m_c:.2f}B c ({pct_80m:.0f}% pass):\n"
+        f"{last_80m_l:.3f} nats/c on 128w subset\n"
+        f"(vs. 0.419 on A2_20M at 0.37B c)",
+        xy=(last_80m_c, last_80m_l),
+        xytext=(0.74, 0.488),
+        fontsize=7.35,
+        color="#7f1d1d",
+        bbox={"boxstyle": "round,pad=0.30", "fc": "#fef2f2", "ec": "#fca5a5", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#dc2626", "lw": 1.0},
     )
 
     ax1.set_xlim(0.0, 2.32)
-    ax1.set_ylim(0.305, 0.580)
+    ax1.set_ylim(0.300, 0.635)
     ax1.set_xlabel("Streamed training characters across 2.23 GB TinyStories (billions)", fontsize=8.9)
-    ax1.set_ylabel("Held-out strided tail loss (nats / char)", fontsize=8.9)
+    ax1.set_ylabel("In-loop held-out strided tail (nats / char, 128w)", fontsize=8.9)
     ax1.set_title(
-        "1. Single-pass 2.20B-char descent (models/bpe.sel, L = 128)",
-        fontsize=9.7,
+        "1. Single-pass 2.20B-char trajectories (models/bpe.sel, L = 128)",
+        fontsize=9.6,
         fontweight="bold",
         loc="left",
         pad=8,
     )
     ax1.grid(True, alpha=0.25)
-    ax1.legend(loc="upper right", fontsize=7.25, framealpha=0.95)
+    ax1.legend(loc="upper right", fontsize=7.0, framealpha=0.95)
 
-    # Right panel: fixed-model data drop + 1-pass parameter scaling envelope
+    # Right panel: 3 completed 2,081-window float64 points + df=0 interpolant + pre-run band
     n1, l1 = 2_927_424.0, 0.405505
     n2, l2 = 6_856_192.0, 0.359948
-    n3 = 23_012_864.0
+    n3, l3 = 23_012_864.0, 0.323233
     n4 = 84_288_768.0
 
-    xs = np.geomspace(2.2e6, 1.05e8, 260)
+    xs = np.geomspace(2.2e6, 1.08e8, 260)
 
     def _two_point_curve(e_inf: float) -> np.ndarray:
         alpha = -np.log((l2 - e_inf) / (l1 - e_inf)) / np.log(n2 / n1)
         coeff_a = (l1 - e_inf) * (n1 ** alpha)
         return e_inf + coeff_a * (xs ** (-alpha))
 
-    y_shallow = _two_point_curve(0.22)  # alpha ~ 0.331
-    y_steep = _two_point_curve(0.28)    # alpha ~ 0.530
-    y_mid = _two_point_curve(0.25)      # alpha ~ 0.415
-
+    y_shallow = _two_point_curve(0.22)
+    y_steep = _two_point_curve(0.28)
     ax2.fill_between(
         xs,
         np.minimum(y_shallow, y_steep),
         np.maximum(y_shallow, y_steep),
         color="#ccfbf1",
-        alpha=0.65,
+        alpha=0.55,
         zorder=1,
-        label="2-pt power-law band (E_inf in 0.22..0.28 nats/c)",
+        label="Prior 2-pt band (E_inf in 0.22..0.28 -> 0.314–0.322 @ 23M)",
     )
-    ax2.plot(xs, y_mid, "--", color="#0d9488", lw=1.4, zorder=2, label="Midpoint projection (E_inf = 0.25, alpha = 0.42)")
+
+    # Exact 3-point `df = 0` power-law interpolant (`judge_a2` on 3 points)
+    e_inf_3pt = 0.2854869361976016
+    coeff_a_3pt = 509.2327784971879
+    alpha_3pt = 0.5609948183378414
+    y_3pt = e_inf_3pt + coeff_a_3pt * (xs ** (-alpha_3pt))
+    pred_80m = float(e_inf_3pt + coeff_a_3pt * (n4 ** (-alpha_3pt)))
+
+    ax2.plot(
+        xs,
+        y_3pt,
+        "--",
+        color="#0f766e",
+        lw=1.65,
+        zorder=3,
+        label="3-pt interpolant (df = 0: 0.285 + 509 * N^-0.561)",
+    )
 
     # Fixed-N data scaling stack at N = 2.93M (`A0 -> A1 -> A2_1M4`)
     ax2.plot(
@@ -503,85 +544,74 @@ def render_ladder_a2_prelim_figure(
         zorder=4,
         label="Same 2.93M model @ A0 (17.2M c) & A1 (110M c)",
     )
-    ax2.text(n1 * 1.07, 0.8326, "A0 (17.2M c): 0.8326", fontsize=7.3, va="center", color="#334155")
-    ax2.text(n1 * 1.07, 0.5542, "A1 (110M c): 0.5542", fontsize=7.3, va="center", color="#334155")
+    ax2.text(n1 * 1.07, 0.833, "A0 (17.2M c): 0.833", fontsize=7.25, va="center", color="#334155")
+    ax2.text(n1 * 1.07, 0.554, "A1 (110M c): 0.554", fontsize=7.25, va="center", color="#334155")
 
-    # Verified 1-pass `2.20B`-char points
-    ax2.plot([n1, n2], [l1, l2], "-", color="#0f766e", lw=2.4, zorder=4)
+    # Verified 1-pass `2.20B`-char points (`2,081` windows, float64)
+    ax2.plot([n1, n2, n3], [l1, l2, l3], "-", color="#0f766e", lw=2.3, zorder=4)
     ax2.scatter(
-        [n1, n2],
-        [l1, l2],
+        [n1, n2, n3],
+        [l1, l2, l3],
         s=58,
-        color=["#3b82f6", "#0f766e"],
+        color=["#3b82f6", "#0f766e", "#7c3aed"],
         edgecolors="#0f172a",
         linewidths=0.9,
         zorder=5,
-        label="Verified 1-pass 2.20B-char float64 holdout",
+        label="Completed 1-pass float64 holdout (2,081w)",
     )
-    ax2.text(n1 * 1.05, l1 + 0.020, "A2_1M4\n0.4055", fontsize=7.5, fontweight="bold", color="#1e3a8a")
-    ax2.text(n2 * 1.05, l2 + 0.018, "A2_5M\n0.3599", fontsize=7.5, fontweight="bold", color="#115e59")
+    ax2.text(n1 * 1.05, l1 + 0.020, "A2_1M4\n0.406", fontsize=7.4, fontweight="bold", color="#1e3a8a")
+    ax2.text(n2 * 1.05, l2 + 0.018, "A2_5M\n0.360", fontsize=7.4, fontweight="bold", color="#115e59")
+    ax2.text(n3 * 0.94, l3 - 0.018, "A2_20M\n0.323", fontsize=7.4, ha="center", va="top", fontweight="bold", color="#5b21b6")
 
-    # Active A2_20M early checkpoint + target band & queued A2_80M target band
-    def _pred_at(n_val: float, e_inf: float) -> float:
-        alpha = -np.log((l2 - e_inf) / (l1 - e_inf)) / np.log(n2 / n1)
-        coeff_a = (l1 - e_inf) * (n1 ** alpha)
-        return float(e_inf + coeff_a * (n_val ** (-alpha)))
-
-    p20_lo, p20_hi = _pred_at(n3, 0.22), _pred_at(n3, 0.28)
-    p80_lo, p80_hi = _pred_at(n4, 0.22), _pred_at(n4, 0.28)
-
-    ax2.scatter([n3], [last_20m_l], marker="D", s=46, color="#7c3aed", zorder=5, label=f"A2_20M live ({100.0 * last_20m_c / 2.20:.0f}% pass)")
+    # Active A2_80M early marker + out-of-sample df=1 projection target
+    ax2.scatter(
+        [n4],
+        [last_80m_l],
+        marker="^",
+        s=50,
+        color="#dc2626",
+        zorder=5,
+        label=f"A2_80M live ({pct_80m:.0f}% pass, 128w: {last_80m_l:.3f})",
+    )
     ax2.annotate(
         "",
-        xy=(n3, 0.5 * (p20_lo + p20_hi) + 0.008),
-        xytext=(n3, last_20m_l - 0.010),
-        arrowprops={"arrowstyle": "->", "color": "#7c3aed", "lw": 1.3, "ls": "--"},
+        xy=(n4, pred_80m + 0.012),
+        xytext=(n4, last_80m_l - 0.012),
+        arrowprops={"arrowstyle": "->", "color": "#dc2626", "lw": 1.25, "ls": "--"},
     )
-    ax2.errorbar(
-        [n3, n4],
-        [0.5 * (p20_lo + p20_hi), 0.5 * (p80_lo + p80_hi)],
-        yerr=[0.5 * abs(p20_hi - p20_lo), 0.5 * abs(p80_hi - p80_lo)],
-        fmt="o",
-        mfc="white",
-        mec="#0f766e",
-        ecolor="#0f766e",
-        elinewidth=1.4,
-        capsize=3.5,
+    ax2.scatter(
+        [n4],
+        [pred_80m],
+        s=54,
+        facecolors="white",
+        edgecolors="#0f766e",
+        linewidths=1.5,
         zorder=4,
     )
     ax2.text(
-        n3,
-        min(p20_lo, p20_hi) - 0.016,
-        f"A2_20M (23.0M)\npred {p20_lo:.3f}–{p20_hi:.3f}",
-        fontsize=7.25,
-        ha="center",
-        va="top",
-        color="#115e59",
-    )
-    ax2.text(
-        n4 * 1.02,
-        max(p80_lo, p80_hi) + 0.022,
-        f"A2_80M (84.3M)\npred {p80_lo:.3f}–{p80_hi:.3f}",
-        fontsize=7.25,
+        n4 * 0.92,
+        pred_80m - 0.016,
+        f"A2_80M (84.3M)\n3-pt proj: {pred_80m:.3f}\n(prior 2-pt: 0.281–0.301)",
+        fontsize=7.05,
         ha="right",
-        va="bottom",
+        va="top",
         color="#115e59",
     )
 
     ax2.set_xscale("log")
-    ax2.set_xlim(2.1e6, 1.12e8)
-    ax2.set_ylim(0.24, 0.89)
+    ax2.set_xlim(2.1e6, 1.15e8)
+    ax2.set_ylim(0.218, 0.89)
     ax2.set_xlabel("Parameters N in models/bpe.sel (log scale, V = 4,096)", fontsize=8.9)
     ax2.set_ylabel("Full-holdout strided tail (nats / char)", fontsize=8.9)
     ax2.set_title(
-        "2. Two of four A2 sizes run (pre-run band; no 4-pt fit yet)",
+        "2. Three of four A2 sizes run (df = 0 curve; 4-pt fit pending)",
         fontsize=9.5,
         fontweight="bold",
         loc="left",
         pad=8,
     )
     ax2.grid(True, which="both", alpha=0.22)
-    ax2.legend(loc="upper right", fontsize=7.05, framealpha=0.95)
+    ax2.legend(loc="upper right", fontsize=6.85, framealpha=0.95)
 
     ax2_bpc = ax2.twinx()
     y0, y1 = ax2.get_ylim()
@@ -590,8 +620,8 @@ def render_ladder_a2_prelim_figure(
     ax2_bpc.tick_params(axis="y", labelsize=7.8, colors="#475569")
 
     fig.suptitle(
-        "Ladder A · Rung A2 on 2.23 GB TinyStories: 2 of 4 sizes complete (single runs; no floor fit yet)",
-        fontsize=10.4,
+        "Ladder A · Rung A2 on 2.23 GB TinyStories: 3 of 4 sizes complete (single runs; 4-pt floor fit pending)",
+        fontsize=10.3,
         fontweight="bold",
         y=0.985,
     )
@@ -885,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--live-checkpoints",
         action="store_true",
-        help="Overlay latest local checkpoints/A2_20M_bpe history when available",
+        help="Overlay latest local checkpoints/A2_80M_bpe history when available",
     )
     ap.add_argument("--all", action="store_true", help="Also regenerate prototyping and provenance figures")
     args = ap.parse_args(argv)
