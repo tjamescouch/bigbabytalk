@@ -15,7 +15,8 @@ LZ77 verbatim factorizations and license audits live in
 | [`train_and_chat.py`](train_and_chat.py) | Wall-clock WSD-3 trainer and KV-cached streaming REPL for `r2_08` (`ALiBi + RMSNorm + SwiGLU`), scaling from `165K` (`tiny`) up to `70.04M` (`max`) on Metal |
 | [`fetch_tinystories.py`](fetch_tinystories.py) | Downloads and constant-RAM-shards TinyStories (`--max-mb 400`, `--full`) or dialogue corpora labeled human-authored by their dataset cards (`--corpus plays`, `--corpus oasst2`, `--corpus simplewiki`) into `~/.cache/sel` and `artifacts/` |
 | [`trace_provenance.py`](trace_provenance.py) | Computes exact greedy LZ77 verbatim factors and per-character training-set spans, rendering the curve and splice-map figures in [`results/epochs/`](../results/epochs/README.md), [`results/oasst2/`](../results/oasst2/README.md), and [`results/plays/`](../results/plays/README.md) |
-| [`plot_results_gallery.py`](plot_results_gallery.py) | Renders [`results/grpo/grpo.png`](../results/grpo/grpo.png) and [`results/silicon/silicon.png`](../results/silicon/silicon.png) (`--all` regenerates prototyping and provenance figures too) |
+| [`eval_dream_step0.py`](eval_dream_step0.py) | Pre-registered Dream-phase Step 0 CPU benchmark ([`docs/DREAM.md`](../docs/DREAM.md), [`docs/PREDICTIONS.md` §3](../docs/PREDICTIONS.md)) measuring behavioral and external-reference in-context correction gaps across `4.20M` and `70.04M` checkpoints |
+| [`plot_results_gallery.py`](plot_results_gallery.py) | Renders [`results/ladder/a2_prelim.png`](../results/ladder/a2_prelim.png), [`results/grpo/grpo.png`](../results/grpo/grpo.png), [`results/grpo/grpo_control.png`](../results/grpo/grpo_control.png), [`results/grpo/dream_step0.png`](../results/grpo/dream_step0.png), [`results/epochs/blind50_control.png`](../results/epochs/blind50_control.png), and [`results/silicon/silicon.png`](../results/silicon/silicon.png) |
 
 ## 1. `sweep_sel2metal.py`: 4-second `.sel` GPU ablations
 

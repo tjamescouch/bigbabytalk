@@ -1,0 +1,55 @@
+-- models/dream.sel: Dream-phase context distillation on r2_08 (ALiBi + RMSNorm + SwiGLU).
+--
+-- The teacher is the wake model with the conversation in context; its next-token
+-- distribution Ptr is data. The student sees the request alone. Combines:
+--   1. Soft cross-entropy against the teacher on masked reply tokens (DMask),
+--   2. Non-negative point-wise KL tether against frozen reference RefNLL,
+--   3. ALPHA_SFT-weighted human-dialogue anchor cross-entropy (SftMask).
+
+Dtr = data(Xtr, Ytr, Ptr, RefNLL, DMask, SftMask)
+Dte = data(Xte, Yte)
+
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)
+slope[h: 0..NH-1] = 2 ^ (-8 * (h + 1) / NH)
+alibi[h, i, j] = M[i, j] + sqrt(DK) * slope[h] * relu(pos[i] - pos[j])
+
+rms(x)  = x / sqrt(mean(x * x) + 1e-5)
+silu(u) = u * sigmoid(u)
+clip(u, lo, hi) = lo + relu(u - lo) - relu(u - hi)
+
+embed(v, d) ? Em[v, d] = \x. Em[x]
+
+attn(dm, dk, nh) ? Wq[nh, dk, dm], Wk[nh, dk, dm], Wv[nh, dk, dm], Wo[nh, dm, dk] = \xs. y
+  where q[h, i] = Wq[h] rms(xs[i]),
+        k[h, j] = Wk[h] rms(xs[j]),
+        v[h, j] = Wv[h] rms(xs[j]),
+        y[i] = xs[i] + +[h: 0..nh-1] Wo[h] E[j ~ %[j; sqrt(dk)] (alibi[h, i, j] - q[h, i] . k[h, j])] v[h, j]
+
+ffn(dm, dhg) ? Wg[dhg, dm], bg[dhg], Wu[dhg, dm], bu[dhg], W2[dm, dhg], b2[dm] =
+  map(\x. (\nx. x + W2 (silu(Wg nx + bg) * (Wu nx + bu)) + b2) (rms(x)))
+out(dm, v) ? Wo[v, dm] = map(\x. Wo rms(x))
+
+block(dm, dk, nh, dh) = attn(dm, dk, nh) >> ffn(dm, dh)
+net = embed(V, DM) >> (block(DM, DK, NH, DHG) ** NL) >> out(DM, V)
+
+soft_xent(logits, p) = lse[c] logits[c] - p . logits
+kl_tok(nll, rnll) = exp(clip(nll - rnll, 0 - 10, 10)) - (nll - rnll) - 1
+
+fit = @ E[(x, y, p, rnll, m_d, m_sft) ~ Dtr]
+  +[i] (m_d[i] * (soft_xent(logits[i], p[i]) + BETA * kl_tok(nll[i], rnll[i])) + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+fit via adam(0.0001, 64) batch 16 warmup 8 decay cosine measure 64
+
+dream_obj = E[(x, y, p, rnll, m_d, m_sft) ~ Dtr]
+  +[i] (m_d[i] * (soft_xent(logits[i], p[i]) + BETA * kl_tok(nll[i], rnll[i])) + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+
+tok_loss      = E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i]) / L
+tok_tail_loss = E[(x, y) ~ Dte] +[i: L2..L-1] xent(net(x)[i], y[i]) / (L - L2)
+full_chars = E[(x, y) ~ Dte] +[i] Clen[y[i]]
+tail_chars = E[(x, y) ~ Dte] +[i: L2..L-1] Clen[y[i]]
+loss       = (E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i])) / full_chars
+tail_loss  = (E[(x, y) ~ Dte] +[i: L2..L-1] xent(net(x)[i], y[i])) / tail_chars

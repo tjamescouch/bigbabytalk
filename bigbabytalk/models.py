@@ -1,4 +1,4 @@
-"""Registry for the `models/` family of big babies (`char`, `bpe`, `taught`, `grpo`)."""
+"""Registry for the `models/` family of big babies (`char`, `bpe`, `taught`, `grpo`, `dream`)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -64,6 +64,16 @@ MODEL_FAMILY: dict[str, ModelVariant] = {
         default_vocab_ladder=4096,
         default_chars_per_token=3.8,
         summary="Continual Predictive-Sentiment GRPO + Schulman KL + SFT anchor replay on r2_08",
+    ),
+    "dream": ModelVariant(
+        name="dream",
+        sel_filename="dream.sel",
+        tokenizer="bpe",
+        shard_dtype="uint16",
+        default_vocab_tiny=512,
+        default_vocab_ladder=4096,
+        default_chars_per_token=3.8,
+        summary="Offline Dream-phase context distillation (soft_xent against wake teacher Ptr) + SFT anchor on r2_08",
     ),
 }
 

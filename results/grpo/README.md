@@ -192,12 +192,78 @@ python3 experiments/plot_results_gallery.py
    100w` on `shuffled_grpo`, indicating mild opener reinforcement when baseline
    politeness is sparse.)*
 
+---
+
+## 4. Dream-phase context distillation & pre-registered Step 0 check
+
+To address the two bottlenecks above without introducing a reward signal that
+sycophancy can exploit, [`docs/DREAM.md`](../../docs/DREAM.md) and
+[`models/dream.sel`](../../models/dream.sel) replace per-turn scalar-reward GRPO
+with **offline Wake / Dream context distillation**
+([Snell et al., 2022](https://arxiv.org/abs/2209.15189)): rework and reactions
+serve strictly as an episode filter (`ThreadOutcomeTracker` in
+[`bigbabytalk/dream.py`](../../bigbabytalk/dream.py)), while the Dream update
+minimizes token-level `soft_xent` between the student seeing bare request $q$ and
+the frozen wake teacher seeing $(q, a_{\mathrm{bounce}}, c_{\mathrm{true}})$.
+
+Before running any Dream weight updates, [`docs/PREDICTIONS.md` §3](../../docs/PREDICTIONS.md)
+pre-registered **Step 0** ([`experiments/eval_dream_step0.py`](../../experiments/eval_dream_step0.py),
+receipt in [`experiments/dream_step0_receipt.json`](../../experiments/dream_step0_receipt.json)):
+measuring across `40` deterministic items (`8` $\times$ `5` checkable correction
+families: `one_sentence`, `no_filler`, `include_keyword`, `ask_back`,
+`topic_clarification`) and `3` seeds whether our existing `4.20M` and `70.04M`
+checkpoints exhibit a genuine content-specific in-context correction gap above a
+**cross-family mismatched-correction control** (`(q, a_other, c_other)`) and free
+of **Gibbs self-sampling inflation**:
+
+```sh
+python3 experiments/eval_dream_step0.py
+python3 experiments/plot_results_gallery.py
+```
+
+<img src="dream_step0.png" width="880" alt="Dream-Phase Step 0 check across 4.20M and 70.04M checkpoints: Turn-2 behavioral rule compliance and bias-free external-reference NLL gap vs. Gibbs self-sampling inflation">
+
+| Frozen wake checkpoint (`3 seeds x 40 items`) | Turn-2 `bare` | Turn-2 `mismatch` | Turn-2 `true` (`gain vs. mis`) | Bias-free `Test B1` $\Delta_{\mathrm{specific}}$ `[95% CI]` ($\mathrm{nats/c}$) | Self-sampled `Test B2` $\Delta_{\mathrm{specific}}$ (Gibbs `B2 - B1`) | Step 0 Gate (`S0-Behav` / `S0-NLL`) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `chat_r2_08_standard_ebooks` (`4.20M`, `113` plays) | `14.7 ± 2.0%` | `16.0 ± 0.5%` | `12.3 ± 3.5%` (`-3.7 pp`) | `-0.017 [-0.044, +0.010]` | `+0.090` (`+0.107` inflation) | **STOP** (`False` / `False`) |
+| `chat_r2_08_oasst2` (`4.20M`, `45.2x` passes) | `3.9 ± 1.4%` | `10.8 ± 3.7%` | `12.8 ± 3.7%` (`+2.0 pp`) | `+0.002 [-0.042, +0.043]` | `+0.213` (`+0.211` inflation) | **STOP** (`False` / `False`) |
+| `chat_r2_08_simplewiki_max` (`70.04M`, `0.20x` passes) | `6.1 ± 2.2%` | `11.4 ± 2.4%` | **`19.8 ± 1.7%` (`+8.5 pp`)** | **`+0.026 [+0.007, +0.047]`** | `+0.087` (`+0.061` inflation) | **STOP** (`True` / `False` @ `+0.010` bar) |
+
+### Findings from Step 0
+
+1. **Both bias controls were essential (`+0.213 nats/c` false positive prevented at `4.20M`):**
+   - Scoring the `4.20M` `oasst2` model's own accepted Turn-2 samples (`Test B2`)
+     yields `+0.213 nats/char`, and comparing `true_correction` against `bare`
+     yields `+8.8 pp` (`3.9% -> 12.8%`). Both apparent gains vanish under the two
+     controls: an unrelated mismatched correction produces `+6.9 pp` of that
+     behavioral shift (`10.8%`, leaving `+2.0 pp` noise), and fixed external human
+     references $y^\star$ (`Test B1`, never sampled from the model) measure
+     `+0.002 [-0.042, +0.043] nats/char` (`+0.211` of `+0.213` was Gibbs
+     self-sampling bias). At `4.20M` weights, only lexical sense priming
+     (`topic_clarification`: `+0.133 nats/c`) moves in the right direction, offset
+     by negative shift on abstract meta-instructions (`one_sentence`: `-0.105 nats/c`).
+2. **Real in-context correction turns on at `70.04M` (`simplewiki_max`), even at `0.20` passes:**
+   - Scaling `16.7x` to `70.04M` clears `Gate S0-Behav` cleanly: `true_correction`
+     reaches `19.8 ± 1.7%` vs. `11.4 ± 2.4%` on `mismatched_correction`
+     (`+8.5 pp`, `3.6x` seed SD; `one_sentence` doubles `16.7% -> 33.3%` and
+     `topic_clarification` rises `0.0% -> 17.4%`), and external-reference
+     $\Delta_{\mathrm{specific}}^{(B1)}$ turns strictly positive at
+     `+0.026 [+0.007, +0.047] nats/char` (`topic_clarification` `+0.082`,
+     `include_keyword` `+0.021`, `one_sentence` `+0.007`).
+3. **Honest Step 0 stop decision preserved:** Because `[+0.007, +0.047]` misses
+   the pre-committed `+0.010` `Gate S0-NLL` CI-lower-bound threshold by `0.003
+   nats/char` on this undertrained `0.20`-pass (`0.40` tokens/weight) `70.04M`
+   checkpoint, **zero Dream weight-distillation runs are executed or claimed yet**;
+   Step 0 will be re-evaluated once `70.04M` completes multi-pass pretraining.
+
 ## The checks
 
-- **Metal / CPU / PyTorch / JAX / NumPy parity (`tests/test_grpo.py`):** checks
-  `models/grpo.sel` objectives and gradients against `eval_grpo_objective_numpy`
-  to `< 1e-6`.
-- **Advantage & planted-bug gates (`tests/test_grpo_advantages.py`,
-  `tests/test_contextual_sentiment.py`, `tests/test_continual_rl.py`):** test
-  deadzone zeroing, outside-z-score sign inversion, prefix-mask isolation, and
-  validation-loss rollback.
+- **Metal / CPU / PyTorch / JAX / NumPy parity (`tests/test_grpo.py`, `tests/test_dream.py`):**
+  checks `models/grpo.sel` and `models/dream.sel` objectives and MSL emission
+  against `eval_grpo_objective_numpy` and `eval_dream_objective_numpy` (`< 1e-11`
+  in `float64` on `sel2metal --backend cpu`).
+- **Advantage, thread-tracker & planted-bug gates (`tests/test_grpo_advantages.py`,
+  `tests/test_contextual_sentiment.py`, `tests/test_continual_rl.py`, `tests/test_dream.py`):**
+  test deadzone zeroing, outside-z-score sign inversion, prefix-mask isolation,
+  validation-loss rollback, teacher causality, and bounce-vs-refinement thread
+  classification.

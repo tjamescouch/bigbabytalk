@@ -100,13 +100,13 @@ TinyStories prose and dialogue corpora are kept on separate tracks:
 | [`results/epochs/`](results/epochs/README.md) | Single-run comparison of `2.41` passes on `400 MB` (`0.424 nats/char`) vs. `45.2` passes on `22.5 MB` (`0.479 nats/char`, `2,167,552` weights), plus unseen-split LZ77 evidence from two replies |
 | [`results/plays/`](results/plays/README.md) | `113` `CC0-1.0` Standard Ebooks prose plays (pre-1929 US public domain): `val` minimum `1.165 nats/char` at `2.71x` passes (single run) and greedy LZ77 splice analysis of three REPL turns |
 | [`results/oasst2/`](results/oasst2/README.md) | `OpenAssistant/oasst2` conversation trees (`val` minimum `1.005 nats/char` at `8.1x` passes, single run) and a separate `0.20`-pass `70.04M`-weight throughput run on `SimpleWiki + Dolly-15k + oasst2` |
-| [`results/grpo/`](results/grpo/README.md) | Continual Predictive-Sentiment GRPO ([`models/grpo.sel`](models/grpo.sel)): **mechanism implemented; no measured policy-improvement effect yet** |
+| [`results/grpo/`](results/grpo/README.md) | Continual GRPO ([`models/grpo.sel`](models/grpo.sel)) & Dream context distillation ([`models/dream.sel`](models/dream.sel), [`docs/DREAM.md`](docs/DREAM.md)): **mechanisms + negative/diagnostic controls** (`4.20M` Step 0 gap `+0.002` null; `0.20`-pass `70.04M` `+0.026 [+0.007, +0.047]`, `+8.5 pp` behav, stops at Step 0 `+0.010` CI gate) |
 | [`results/silicon/`](results/silicon/README.md) | [`models/taught.sel`](models/taught.sel) soft distillation into `babytalk`'s 34,112-weight `Q5.11` `talk_lm.v` chip (`1.483 -> 1.430 nats/char`, single run, verified byte-for-byte in `qref.py`, Icarus Verilog, and `owaveform`) |
 
-See [`models/README.md`](models/README.md) for all four `.sel` programs,
+See [`models/README.md`](models/README.md) for all five `.sel` programs,
 [`experiments/README.md`](experiments/README.md) for sweep and REPL harnesses,
 and [`docs/`](docs/) for [`PLAN.md`](docs/PLAN.md),
-[`DATA_LOADERS.md`](docs/DATA_LOADERS.md), and [`WORKPLAN.md`](docs/WORKPLAN.md).
+[`DREAM.md`](docs/DREAM.md), [`DATA_LOADERS.md`](docs/DATA_LOADERS.md), and [`WORKPLAN.md`](docs/WORKPLAN.md).
 
 ## What is checked
 

@@ -58,7 +58,7 @@ from bigbabytalk.scaling import judge_a1, judge_a2, judge_a3_a4
 
 class BigBabyTalkFamilyTests(unittest.TestCase):
     def test_models_directory_sel_sources_parse_and_round_trip(self):
-        self.assertEqual(set(MODEL_FAMILY), {"char", "bpe", "taught", "grpo"})
+        self.assertEqual(set(MODEL_FAMILY), {"char", "bpe", "taught", "grpo", "dream"})
         for name, variant in MODEL_FAMILY.items():
             self.assertTrue(variant.sel_path.exists(), f"Missing {variant.sel_path}")
 

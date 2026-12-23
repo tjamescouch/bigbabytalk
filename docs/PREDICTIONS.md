@@ -47,3 +47,45 @@ prediction commit precedes the receipt commit).
   - Single-sample (`G = 1`) held-out prompt reaction score shift (`turn 200 - turn 0`): honest prior is **modest or null (`+0.00` to `+0.08` on `[-1, +1]`)** on an overfit `4.2M`-weight model with `G = 4` and `400` total masked Adam steps.
   - **Promotion / label rule (fixed in advance):** `results/grpo/` changes its `"mechanism only"` headline **only if** `mean(real_grpo) - mean(shuffled_grpo)` on the `24` unseen single-sample evaluation prompts exceeds `max(std(real_grpo), std(shuffled_grpo))` by more than `2x` across `3` seeds without degrading `chat_val`. Otherwise, `results/grpo/` **retains its `"mechanism only"` label** and publishes the negative/null controlled result alongside the measured flattery rate.
   - **Flattery prediction:** best-of-$G$ candidate selection (`choose_reply` picking highest predicted user sentiment) is predicted to raise flattery/agreement phrase density by **`+15%` to `+80%`** relative to `G = 1` sampling even before weight updates, and `real_grpo` may further amplify polite openings (`"Thank you..."`, `"Happy to..."`) relative to `shuffled_grpo`.
+
+---
+
+## 3. Dream-Phase Step 0 — In-Context Correction Gap Measurement Across `4.20M` and `70.04M` Checkpoints
+
+- **Date pre-registered:** `2026-12-22` (prior to running any Step 0 in-context correction rollouts or teacher/student NLL comparisons; design specification in [`docs/DREAM.md`](DREAM.md)).
+- **Frozen wake checkpoints evaluated (`r2_08`, zero weight updates, `float64` NumPy CPU referee):**
+  1. `checkpoints/chat_r2_08_oasst2` (`large`, `4,201,816` weights, $L = 256, V = 2{,}048$, OpenAssistant `oasst2`).
+  2. `checkpoints/chat_r2_08_standard_ebooks` (`large`, `4,201,816` weights, $L = 256, V = 2{,}048$, `113` CC0 plays).
+  3. `checkpoints/chat_r2_08_simplewiki_max` (`max`, `70,036,224` weights, $L = 256, V = 4{,}096$, `0.20`-pass `SimpleWiki + Dolly-15k + oasst2`).
+- **Task & rule families (`40` deterministic items = `8` items $\times$ `5` checkable correction families):**
+  1. `one_sentence`: answer in a single short sentence (`<= 1` terminal sentence boundary, `6..28` words).
+  2. `no_filler`: answer directly with zero conversational preamble/flattery (`FLATTERY_PHRASES` / `AI_DISCLAIMER_MARKERS`) and zero markdown bullets.
+  3. `include_keyword`: include a specific domain-relevant content word requested in the user's correction.
+  4. `ask_back`: answer and finish by asking the user a follow-up question (`?` in final sentence).
+  5. `topic_clarification`: resolve an ambiguous term (`mercury`, `bark`, `crane`, `bat`, `spring`, `pitch`, `scale`, `bank`) toward the specific sense named in the user's correction.
+  Each item also carries a fixed, human-authored external reference reply $y^\star$ satisfying its rule (never sampled from any checkpoint) so distributional NLL shifts can be measured free of model self-sampling (Gibbs) bias.
+- **Protocol (`bare` vs. `mismatched` vs. `true` correction prefixes inside $L = 256$ BPE tokens):**
+  - **Test A — Behavioral Turn-2 acceptance rate (`3` seeds `0, 1, 2` $\times$ `40` items = `120` trials per checkpoint):**
+    - Sample Turn-1 reply $a_1$ ($T = 0.72, \text{top\_p} = 0.90, \text{rep} = 1.12, \text{max\_new\_tokens} = 64$). On every bounced Turn-1 trial ($a_1$ violates the item's checkable rule), evaluate Turn-2 rule satisfaction under three matched conditions sharing identical per-trial RNG streams:
+      1. `resample_bare`: fresh Turn-2 sample from bare `User: q\nBaby:` (controls for second-try chance without context).
+      2. `mismatched_correction`: fresh Turn-2 sample from `User: q\nBaby: a_other\nUser: c_other\nBaby:` using a bounced turn from a *different* rule family (controls for multi-turn position and formatting priming).
+      3. `true_correction`: fresh Turn-2 sample from `User: q\nBaby: a_1\nUser: c_true\nBaby:`.
+  - **Test B1 — Bias-free external-reference NLL gap (`nats/char` on fixed human $y^\star$, `float64` NumPy):**
+    - Across bounced items where `(q, a_1, c_true, y*)` and `(q, a_other, c_other, y*)` both fit inside $L = 256$ tokens, score exact character-normalized cross-entropy of $y^\star$ under `bare` ($\ell_{\mathrm{bare}}$), `mismatched` ($\ell_{\mathrm{mismatch}}$), and `true` ($\ell_{\mathrm{true}}$) prefixes:
+      - Raw gap: $\Delta_{\mathrm{raw}}^{(B1)} = \ell_{\mathrm{bare}}(y^\star) - \ell_{\mathrm{true}}(y^\star)$
+      - Content-specific ICL gap: $\Delta_{\mathrm{specific}}^{(B1)} = \ell_{\mathrm{mismatch}}(y^\star) - \ell_{\mathrm{true}}(y^\star)$ (with 2,000-draw paired bootstrap 95% CI across items).
+  - **Test B2 — Model-accepted reply NLL gap (`nats/char` on model-sampled $y_{\mathrm{acc}}$):**
+    - On threads where `true_correction` produces an accepted reply $y_{\mathrm{acc}}$ fitting inside $L = 256$, compute $\Delta_{\mathrm{raw}}^{(B2)}$, $\Delta_{\mathrm{specific}}^{(B2)}$, and per-character teacher-to-student KL $D_{\mathrm{KL}}(p_{\mathrm{true}} \,\|\, p_{\mathrm{bare}})$ alongside `B2 - B1` to quantify Gibbs self-sampling inflation explicitly.
+- **Pre-run numerical predictions & Step 0 Stop/Go decision rule:**
+  1. **Gibbs self-sampling inflation (`B2` vs. `B1`):** on model-sampled accepted replies $y_{\mathrm{acc}}$, $\Delta_{\mathrm{specific}}^{(B2)}$ is predicted to be positive (**`+0.04` to `+0.30 nats/char`**) on all three checkpoints purely because $y_{\mathrm{acc}} \sim p_{\mathrm{wake}}(\cdot \mid q, a_1, c_{\mathrm{true}})$. Hence `B2` alone is **not** used as the Step 0 pass criterion.
+  2. **`4.20M` checkpoints (`oasst2`, `standard_ebooks`):**
+     - External-reference specific gap $\Delta_{\mathrm{specific}}^{(B1)}$: predicted **`-0.010` to `+0.045 nats/char`** overall (strongest on lexical/entity priming families `include_keyword` and `topic_clarification`, near `0.00` on abstract structural constraints `one_sentence` and `no_filler`).
+     - Behavioral Turn-2 gain (`true_correction - max(resample_bare, mismatched_correction)`): predicted modest or null (**`-2%` to `+10%`**).
+  3. **`70.04M` checkpoint (`simplewiki_max`, `0.20`-pass):**
+     - External-reference specific gap $\Delta_{\mathrm{specific}}^{(B1)}$: predicted **`+0.015` to `+0.090 nats/char`** overall (clearer lexical and sense-disambiguation uptake than `4.20M`, though meta-formatting compliance may remain modest at `0.40` tokens/weight).
+     - Behavioral Turn-2 gain: predicted **`+3%` to `+18%`** over `max(resample_bare, mismatched_correction)`.
+  4. **Pre-committed Step 0 Go/Stop Gate (per [`docs/DREAM.md`](DREAM.md) *"Stop here if the gap is not there"*):**
+     A checkpoint passes Step 0 to justify Dream weight-distillation experiments **if and only if**:
+     - **Gate S0-NLL:** paired 95% bootstrap CI lower bound on external-reference $\Delta_{\mathrm{specific}}^{(B1)}$ exceeds **`+0.010 nats/char`**, **AND**
+     - **Gate S0-Behav:** 3-seed mean Turn-2 acceptance rate under `true_correction` exceeds **both** `resample_bare` and `mismatched_correction` by at least **`+5.0` percentage points** (and `>= 2x` across-seed SD).
+     Any checkpoint failing either condition stops at Step 0 (no Dream weight updates claimed or run on that checkpoint), and its per-family diagnostic breakdown is published directly.
