@@ -200,7 +200,7 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         self.assertEqual(a1_char_verdict.details["chosen_L"], A1_SELECTED_CONTEXT_L)
         self.assertEqual(a1_bpe_verdict.details["chosen_L"], A1_SELECTED_CONTEXT_L)
 
-        for rname in ("A2_1M4", "A2_5M", "A2_20M", "A2_80M", "A3_40M", "A3", "A4"):
+        for rname in ("A2_1M4", "A2_5M", "A2_20M", "A2_80M", "A3_40M", "A4_80M", "A3", "A4"):
             self.assertEqual(
                 get_rung(rname).L,
                 A1_SELECTED_CONTEXT_L,
@@ -211,6 +211,8 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         self.assertEqual(get_rung("A2_5M").param_count(4096), 6_856_192)
         self.assertEqual(get_rung("A2_20M").param_count(4096), 23_012_864)
         self.assertEqual(get_rung("A2_80M").param_count(4096), 84_288_768)
+        self.assertEqual(get_rung("A3_40M").param_count(4096), 44_634_240)
+        self.assertEqual(get_rung("A4_80M").param_count(4096), 84_288_768)
 
     def test_cli_context_override_and_resume_shape_guard(self):
         from bigbabytalk.__main__ import build_parser
