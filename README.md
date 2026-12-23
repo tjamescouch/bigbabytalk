@@ -77,13 +77,14 @@ TinyStories prose and dialogue corpora are kept on separate tracks:
 | Ladder A · `A2_1M4` (1 pass) | `bpe.sel` | `2,927,424` | `2,200.0M` TinyStories | single run | `0.406` | `0.585` | [`results/ladder/`](results/ladder/README.md) |
 | Ladder A · `A2_5M` (1 pass) | `bpe.sel` | `6,856,192` | `2,200.0M` TinyStories | single run | `0.360` | `0.519` | [`results/ladder/`](results/ladder/README.md) |
 | Ladder A · `A2_20M` (1 pass) | `bpe.sel` | `23,012,864` | `2,200.0M` TinyStories | single run | `0.323` | `0.466` | [`results/ladder/`](results/ladder/README.md) |
+| Ladder A · `A2_80M` (1 pass) | `bpe.sel` | `84,288,768` | `2,200.0M` TinyStories | single run | `0.295` | `0.425` | [`results/ladder/`](results/ladder/README.md) |
 | CC0 drama (`113` plays, best `val`) | `r2_08` `large` | `4,201,816` | `43.0M` (`2.71x`, `CC0-1.0`) | single run | `1.165` (`val` @ `03:48`) | `1.680` | [`results/plays/`](results/plays/README.md) |
 | OASST2 trees (best `val`) | `r2_08` `large` | `4,201,816` | `124.5M` (`8.10x`, `Apache-2.0`) | single run | `1.005` (`val` @ `10:45`) | `1.450` | [`results/oasst2/`](results/oasst2/README.md) |
 | SimpleWiki + chat (`0.20`-pass run) | `r2_08` `max` | `70,036,224` | `87.4M` (`SimpleWiki` mix) | single run | `0.989` (`val`) / `1.028` (`test`) | `1.484` | [`results/oasst2/`](results/oasst2/README.md) |
 
 <table align="center">
   <tr>
-    <td align="center"><a href="results/ladder/README.md"><img src="results/ladder/a2_prelim.png" width="420" alt="Ladder A Rung A2 single-pass 2.20B-character trajectories (3 of 4 sizes complete) on 2.23 GB TinyStories"></a></td>
+    <td align="center"><a href="results/ladder/README.md"><img src="results/ladder/a2_prelim.png" width="420" alt="Ladder A Rung A2 single-pass 2.20B-character trajectories across all 4 sizes on 2.23 GB TinyStories"></a></td>
     <td align="center"><a href="results/prototyping/README.md"><img src="results/prototyping/prototyping.png" width="420" alt="55-run Selection Calculus prototyping ablation on Apple Silicon Metal"></a></td>
   </tr>
   <tr>
@@ -95,7 +96,7 @@ TinyStories prose and dialogue corpora are kept on separate tracks:
 | | What it shows |
 | --- | --- |
 | [`results/tokenizer/`](results/tokenizer/README.md) | [`models/char.sel`](models/char.sel) vs. [`models/bpe.sel`](models/bpe.sel) at equal optimizer steps (`2.41–3.94` chars/token); equal-weight and equal-context controls pending |
-| [`results/ladder/`](results/ladder/README.md) | Ladder A on leak-filtered `2.23 GB` TinyStories: `A0` vs. `1..4`-gram tables, `A1` fixed-character-budget context sweep, and `3` of `4` `A2` sizes (`2.93M` at `0.406`, `6.86M` at `0.360`, `23.01M` at `0.323 nats/char`, single runs; `84.29M` running, 4-pt floor fit pending) |
+| [`results/ladder/`](results/ladder/README.md) | Ladder A on leak-filtered `2.23 GB` TinyStories: `A0` vs. `1..4`-gram tables, `A1` fixed-character-budget context sweep, and all `4` single-pass `A2` sizes (`2.93M` at `0.406`, `6.86M` at `0.360`, `23.01M` at `0.323`, `84.29M` at `0.295 nats/char`, single runs; 1-pass `L = 128` `df = 1` fit `E_inf = 0.259`, multi-pass `A3`/`A4` pending) |
 | [`results/prototyping/`](results/prototyping/README.md) | 12 published transformer variants (`ALiBi`, `RMSNorm`, `ReLU^2`, `SwiGLU`, tied `codec`, `>>` WSD) across 55 M3 Ultra Metal runs (`3 seeds` on key variants) with zero C++ compiler edits |
 | [`results/epochs/`](results/epochs/README.md) | Single-run comparison of `2.41` passes on `400 MB` (`0.424 nats/char`) vs. `45.2` passes on `22.5 MB` (`0.479 nats/char`, `2,167,552` weights), plus unseen-split LZ77 evidence from two replies |
 | [`results/plays/`](results/plays/README.md) | `113` `CC0-1.0` Standard Ebooks prose plays (pre-1929 US public domain): `val` minimum `1.165 nats/char` at `2.71x` passes (single run) and greedy LZ77 splice analysis of three REPL turns |

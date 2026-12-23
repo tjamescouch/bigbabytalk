@@ -27,7 +27,7 @@ python3 -m bigbabytalk verify --ckpt checkpoints/A2_5M_bpe --shards artifacts/ts
 python3 experiments/plot_results_gallery.py
 ```
 
-<img src="a2_prelim.png" width="880" alt="Ladder A Rung A2 single-pass 2.20B-character trajectories (3 of 4 sizes complete) and df = 0 interpolant vs. pre-run band on 2.23 GB TinyStories">
+<img src="a2_prelim.png" width="880" alt="Ladder A Rung A2 single-pass 2.20B-character trajectories across all 4 sizes and df = 1 fit on 2.23 GB TinyStories">
 
 ## Ladder A scoreboard so far (`float64` NumPy referee, single runs)
 
@@ -54,7 +54,7 @@ holdout windows in `float64` with 95% moving-block bootstrap intervals by
 | A2 · `bpe.sel` (`A2_1M4`, 1 pass, `2,081`w) | 2,927,424 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | `0.439 [0.432, 0.446]` | `0.406 [0.399, 0.412]` | 0.585 | `46c` (`18.8%` novel 16-g, 1 sample) |
 | A2 · `bpe.sel` (`A2_5M`, 1 pass, `2,081`w) | 6,856,192 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | `0.398 [0.392, 0.404]` | `0.360 [0.354, 0.367]` | 0.519 | `43c` (`26.0%` novel 16-g, 1 sample) |
 | A2 · `bpe.sel` (`A2_20M`, 1 pass, `2,081`w) | 23,012,864 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | `0.363 [0.357, 0.369]` | `0.323 [0.317, 0.329]` | 0.466 | `41c` (`25.6%` novel 16-g, 1 sample) |
-| *A2 · `bpe.sel` (`A2_80M`, live @ 17%, `128`w)* | *84,288,768* | *4,096* | *3.94* | *505* | *`366.9M / 2,200M`* | *single run* | *0.441* | *`0.399` (`3-pt proj 0.304`)* | *`0.575`* | *running* |
+| A2 · `bpe.sel` (`A2_80M`, 1 pass, `2,081`w) | 84,288,768 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | `0.337 [0.331, 0.343]` | `0.295 [0.289, 0.301]` | 0.425 | `40c` (`23.3%` novel 16-g, 1 sample) |
 
 ## 1. Rung `A0`: `17.2M` characters against `1..4`-gram tables
 
@@ -87,7 +87,7 @@ length is not yet isolated from step count**. Testing equal optimizer steps and
 checking `L = 128` vs. `L = 256` at the full `2.20B`-character budget remain open
 controls.
 
-## 3. Rung `A2`: three of four sizes run; 4-point floor fit pending
+## 3. Rung `A2`: all four single-pass sizes complete (`df = 1` fit; multi-pass `A3`/`A4` pending)
 
 *(Note on naming: `A2_1M4`, `A2_5M`, `A2_20M`, and `A2_80M` are named for their
 `char.sel` core widths in `bigbabytalk/rungs.py`; with a `V = 4,096` BPE
@@ -97,51 +97,55 @@ embedding and output table, their parameter counts are **`2,927,424` (`2.93M`)**
 
 Rung `A2` reads the `2.23 GB` corpus once (`34,058` steps at $B = 128, L = 128$,
 `558.0M` subword tokens = `2.20B` characters) on unmodified
-[`models/bpe.sel`](../../models/bpe.sel). Three of the four planned model sizes
-are complete and the fourth (`A2_80M`) is running (single run per size,
-`seed = 0`):
+[`models/bpe.sel`](../../models/bpe.sel). All four planned single-pass sizes are
+complete (single run per size, `seed = 0`):
 
 | Rung (`models/bpe.sel`, `L = 128`, single runs) | Geometry $(d_m,\, N_H,\, d_h,\, N_L)$ | Params $N$ | M3 Ultra step | `@ 367M c` (`17%`, `128`w) | `@ 1.10B c` (`50%`, `128`w) | `@ 1.65B c` (`75%`, `128`w) | `@ 2.20B c` (`2,081`w `float64` `[95% CI]`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `A2_1M4` *(done)* | `(192, 4, 768, 4)` | `2,927,424` | `102.4 ms` | `0.486` *(interp)* | `0.435` | `0.416` | `0.406 [0.399, 0.412]` (`0.585 bpc`) |
 | `A2_5M` *(done)* | `(320, 5, 1280, 5)` | `6,856,192` | `230.1 ms` | `0.452` *(interp)* | `0.392` | `0.371` | `0.360 [0.354, 0.367]` (`0.519 bpc`) |
 | `A2_20M` *(done)* | `(512, 8, 2048, 6)` | `23,012,864` | `509.6 ms` | `0.419` | `0.362` | `0.333` | `0.323 [0.317, 0.329]` (`0.466 bpc`) |
-| *`A2_80M` (running)* | `(896, 14, 3584, 8)` | `84,288,768` | `1,464 ms` | `0.399` | *running* | *running* | *`3-pt proj 0.304` (`2-pt: 0.281–0.301`)* |
+| `A2_80M` *(done)* | `(896, 14, 3584, 8)` | `84,288,768` | `1,375 ms` | `0.399` | `0.329` | `0.307` | `0.295 [0.289, 0.301]` (`0.425 bpc`) |
 
-- **Completed runs (`3` of `4`):** `A2_1M4` (`2.93M` weights, `58 min`) finishes
-  at `0.406 [0.399, 0.412] nats/char` (`0.585 bpc`), `A2_5M` (`6.86M` weights,
-  `131 min`) finishes at `0.360 [0.354, 0.367] nats/char` (`0.519 bpc`), and
+- **Completed single-pass runs (`4` of `4`):** `A2_1M4` (`2.93M` weights, `58 min`)
+  finishes at `0.406 [0.399, 0.412] nats/char` (`0.585 bpc`), `A2_5M` (`6.86M`
+  weights, `131 min`) finishes at `0.360 [0.354, 0.367] nats/char` (`0.519 bpc`),
   `A2_20M` (`23.01M` weights, `289 min`) finishes at `0.323 [0.317, 0.329]
-  nats/char` (`0.466 bpc`; `0.319` on the smaller `128`-window in-loop subset).
-  At `16.7%` of a pass (`366.9M` chars, `step 5,680 / 34,058`), in-progress
-  `A2_80M` (`84.29M` weights) reaches `0.399 nats/char` on the `128`-window
-  subset (compared to `0.419` on `A2_20M` at `366.8M` chars).
-- **Check against prior two-anchor band & why `df = 0` is not yet a floor fit:**
-  the earlier two-anchor projection through `(2.93M, 0.406)` and `(6.86M, 0.360)`
-  under assumed floors $E_\infty \in [0.22, 0.28]$ predicted `0.314–0.322
-  nats/char` for `A2_20M`; the full `2,081`-window point estimate (`0.323`)
-  landed `+0.001 nats/char` above that band's upper edge, with its 95% bootstrap
-  interval `[0.317, 0.329]` overlapping `[0.314, 0.322]`. Passing the
-  3-parameter curve $L(N) = E_\infty + A\,N^{-\alpha}$ through three completed
-  points (`0.285 + 509 * N^(-0.561)`) has **zero degrees of freedom (`df = 0`)**
-  — it is an exact 3-point interpolant rather than an overdetermined floor
-  estimate. Completing `A2_80M` (`84.29M`, where the 3-point curve projects
-  `0.304 nats/char` vs. `0.281–0.301` under the prior two-anchor band) provides
-  the first out-of-sample degree of freedom (`df = 1`).
-- **Scope limits of single-pass `A2`:** all four `A2` runs read one fixed
-  `2.20B`-character (`558M`-token) pass at `L = 128` (`~505` characters). Larger
-  models therefore train at lower tokens-per-parameter ratios (`~191` tokens/weight
-  at `2.93M`, `~81` at `6.86M`, `~24` at `23.01M`, `~6.6` at `84.29M`), and BPE
-  `tail_loss` remains an upper bound over canonical tokenizations at `505`-character
-  context. Any `A2` asymptote reflects this **single-pass, `L = 128` regime**
-  until multi-pass Rungs `A3`/`A4` and longer-context controls are run.
+  nats/char` (`0.466 bpc`), and `A2_80M` (`84.29M` weights, `13.0 hr`) finishes
+  at `0.295 [0.289, 0.301] nats/char` (`0.425 bpc`; `0.290` on the `128`-window
+  in-loop subset).
+- **Out-of-sample check & 4-point (`df = 1`) single-pass fit (`judge_a2`):**
+  before `A2_80M` finished, the earlier two-anchor band ($E_\infty \in [0.22,
+  0.28]$ through `2.93M` and `6.86M`) projected `0.281–0.301 nats/char` at
+  `84.29M`, whereas the 3-point `df = 0` interpolant (`0.285 + 509 * N^(-0.561)`)
+  projected `0.304 nats/char`. `A2_80M` landed at `0.295 [0.289, 0.301]
+  nats/char`—`0.009 nats/char` below the 3-point `df = 0` projection and inside
+  the prior two-anchor band. Fitting $L(N) = E_\infty + A\,N^{-\alpha}$ across
+  all four completed points (`bigbabytalk.rungs.judge_a2`) gives
+  $E_\infty = 0.259\ \mathrm{nats/char}$ (`0.374 bpc`), $A = 68.9$,
+  $\alpha = 0.414$, $\mathrm{RMSE} = 0.0014\ \mathrm{nats/char}$ ($R^2 = 0.9989$),
+  and selects knee target $N^\star = 40\mathrm{M}$ (`2 N* = 80M`) for Rungs
+  `A3`/`A4`.
+- **Scope limits of the 4-point `df = 1` fit:** fitting three parameters
+  $(E_\infty, A, \alpha)$ to four single-seed points leaves only **one residual
+  degree of freedom (`df = 1`)**, so parameter uncertainty on the extrapolated
+  asymptote $E_\infty$ remains wide. Furthermore, all four runs read one fixed
+  `2.20B`-character (`558M`-token) pass at `L = 128` (`~505` characters), so
+  larger models train at much lower tokens-per-parameter ratios (`~191`
+  tokens/weight at `2.93M`, `~81` at `6.86M`, `~24` at `23.01M`, `~6.6` at
+  `84.29M`), and BPE `tail_loss` remains an upper bound over canonical
+  tokenizations at `505`-character context. Thus `E_inf = 0.259 nats/char`
+  describes only this **single-pass, `L = 128` curve**, not the true
+  multi-pass or unbounded-context entropy floor of TinyStories; multi-pass Rungs
+  `A3`/`A4` and longer-context controls remain pending.
 - **Single-sample overlap checks (`bigbabytalk.memorization.audit_samples`):**
   on one sampled `"Once upon a time, "` continuation (`seed = 0, T = 0.8`) per
   checkpoint, `A2_1M4` has longest shared substring `46` characters (`18.8%`
-  novel 16-grams), `A2_5M` has `43` characters (`26.0%` novel 16-grams), and
-  `A2_20M` has `41` characters (`25.6%` novel 16-grams), all with
-  `is_parrot = False`. Because each is a single `240`-character sample, no trend
-  in overlap length or n-gram novelty is claimed.
+  novel 16-grams), `A2_5M` has `43` characters (`26.0%` novel 16-grams),
+  `A2_20M` has `41` characters (`25.6%` novel 16-grams), and `A2_80M` has `40`
+  characters (`23.3%` novel 16-grams), all with `is_parrot = False`. Because each
+  is a single `240`-character sample, no trend in overlap length or n-gram
+  novelty is claimed.
 
 Single-sample continuations (`seed = 0`, $T = 0.8$) on `"Once upon a time, "`:
 
@@ -151,6 +155,8 @@ Single-sample continuations (`seed = 0`, $T = 0.8$) on `"Once upon a time, "`:
   > *"Once upon a time, Quacky saw an elephant walking by his door. He was scared, but he was brave, so he walked over to keep nearby. Quacky asked, "Where are you going, little one?" The elephant replied, "I am going to find some animal to ea..."*
 - **`A2_20M` (`0.323 nats/c`, `LCS = 41c`, `25.6%` novel 16-grams, `sha256 = 81331fcfcfc8f2e9...`):**
   > *"Once upon a time, Yesterday, George decided to be naughty. He wanted to have a special gorilla. He asked George if he could serve him some lunch. George thought it was a funny idea, but he was firm. He asked the gorilla to make some nois..."*
+- **`A2_80M` (`0.295 nats/c`, `LCS = 40c`, `23.3%` novel 16-grams, `sha256 = 141f432aa8e3c770...`):**
+  > *"Once upon a time, Yelle the monkey lived in a big jungle. One day, Yelle was very excited and asked her mom why she had to take a walk. Her mom said that if she could see the monkeys up close, it would take a few moments to appear. So, Ye..."*
 
 ## The checks
 
