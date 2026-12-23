@@ -12,6 +12,7 @@ referee), and native Apple Silicon Metal (`sel2metal` in `f32` or `df64`).
 | [`bpe.sel`](bpe.sel) | `uint16` (`train.u16.bin`) | `512` / `4,096` | `168,576` / `2,927,424` | Byte-level BPE causal transformer (`3.94` chars/tok on `2.23 GB` TinyStories) |
 | [`taught.sel`](taught.sel) | `(Xtr, Ytr, Ptr)` | `65` | `34,112` | Soft-distillation student matching `babytalk`'s Q5.11 Verilog chip (`talk_lm.v`) |
 | [`grpo.sel`](grpo.sel) | `(Xtr, Ytr, OldNLL, RefNLL, Adv, RlMask, SftMask)` | `512` / `4,096` | `164,780` | Continual Predictive-Sentiment GRPO + Schulman KL + SFT anchor replay on `r2_08` |
+| [`dream.sel`](dream.sel) | `(Xtr, Ytr, Ptr, RefNLL, DMask, SftMask)` | `512` / `4,096` | `164,780` | Offline Dream-phase context distillation (`soft_xent` against wake teacher `Ptr`) + SFT anchor on `r2_08` |
 
 ## 1. `char.sel` to `bpe.sel`: two added lines for character cross-entropy
 

@@ -33,6 +33,7 @@ MODEL_TARGETS: dict[str, tuple[str, ...]] = {
     "bpe": ("fit", "loss", "tail_loss", "tok_loss", "tok_tail_loss", "full_chars", "tail_chars"),
     "taught": ("taught", "taught_heldout"),
     "grpo": ("fit", "grpo_obj", "loss", "tail_loss", "tok_loss", "tok_tail_loss", "full_chars", "tail_chars"),
+    "dream": ("fit", "dream_obj", "loss", "tail_loss", "tok_loss", "tok_tail_loss", "full_chars", "tail_chars"),
 }
 
 DEFAULT_COMPILE_TARGET: dict[str, str] = {
@@ -40,6 +41,7 @@ DEFAULT_COMPILE_TARGET: dict[str, str] = {
     "bpe": "fit",
     "taught": "taught",
     "grpo": "fit",
+    "dream": "fit",
 }
 
 EVAL_TARGETS: dict[str, tuple[str, ...]] = {
@@ -47,6 +49,7 @@ EVAL_TARGETS: dict[str, tuple[str, ...]] = {
     "bpe": ("loss", "tail_loss", "tok_loss", "tok_tail_loss"),
     "taught": ("taught_heldout",),
     "grpo": ("grpo_obj", "loss", "tail_loss", "tok_loss", "tok_tail_loss"),
+    "dream": ("dream_obj", "loss", "tail_loss", "tok_loss", "tok_tail_loss"),
 }
 
 # Fixed architecture dimensions of `models/taught.sel` (matching babytalk's 34,112-weight talk_lm.v)
@@ -354,6 +357,7 @@ def build_sel2metal_data(
     RefNLL: np.ndarray | None = None,
     Adv: np.ndarray | None = None,
     RlMask: np.ndarray | None = None,
+    DMask: np.ndarray | None = None,
     SftMask: np.ndarray | None = None,
     grpo_eps: float = 0.2,
     grpo_beta: float = 0.04,
@@ -473,6 +477,82 @@ def build_sel2metal_data(
         payload["RefNLL"] = rnll_arr
         payload["Adv"] = adv_arr
         payload["RlMask"] = rl_m_arr
+        payload["SftMask"] = sft_m_arr
+        payload["Xte"] = Xte_arr
+        payload["Yte"] = Yte_arr
+        payload["Clen"] = (
+            np.ones((v,), dtype=np.float64)
+            if clen is None
+            else np.asarray(clen, dtype=np.float64)
+        )
+    elif variant.name == "dream":
+        if spec is None:
+            spec = get_rung("tiny")
+        if params is not None and "embed0.Em" in params:
+            v = int(params["embed0.Em"].shape[0])
+        elif Ptr is not None:
+            v = int(Ptr.shape[-1])
+        elif vocab_size is not None:
+            v = int(vocab_size)
+        else:
+            v = variant.default_vocab_tiny if spec.name == "tiny" else variant.default_vocab_ladder
+
+        for dim_k, dim_v in spec.sel_data_dims(v).items():
+            payload[dim_k] = np.asarray(float(dim_v), dtype=np.float64)
+        dhg = (
+            int(params["ffn0.Wg"].shape[0])
+            if (params is not None and "ffn0.Wg" in params)
+            else max(8, int(round((2.0 * float(spec.DH)) / 3.0)))
+        )
+        payload["DHG"] = np.asarray(float(dhg), dtype=np.float64)
+        payload["BETA"] = np.asarray(float(grpo_beta), dtype=np.float64)
+        payload["ALPHA_SFT"] = np.asarray(float(grpo_alpha_sft), dtype=np.float64)
+
+        rng = np.random.default_rng(0)
+        if Xtr is None or Ytr is None:
+            n_tr = max(2, int(spec.batch))
+            Xtr_arr = rng.integers(0, v, size=(n_tr, spec.L), dtype=np.int32)
+            Ytr_arr = rng.integers(0, v, size=(n_tr, spec.L), dtype=np.int32)
+        else:
+            Xtr_arr = np.asarray(Xtr, dtype=np.int32)
+            Ytr_arr = np.asarray(Ytr, dtype=np.int32)
+
+        tr_shape = Xtr_arr.shape
+        if Ptr is None:
+            raw_p = rng.uniform(0.05, 1.0, size=(tr_shape[0], tr_shape[1], v))
+            ptr_arr = (raw_p / raw_p.sum(axis=-1, keepdims=True)).astype(np.float64)
+        else:
+            ptr_arr = np.asarray(Ptr, dtype=np.float64)
+
+        rnll_arr = (
+            rng.uniform(1.0, 4.0, size=tr_shape).astype(np.float64)
+            if RefNLL is None
+            else np.asarray(RefNLL, dtype=np.float64)
+        )
+        d_m_arr = (
+            np.ones(tr_shape, dtype=np.float64)
+            if DMask is None
+            else np.asarray(DMask, dtype=np.float64)
+        )
+        sft_m_arr = (
+            np.zeros(tr_shape, dtype=np.float64)
+            if SftMask is None
+            else np.asarray(SftMask, dtype=np.float64)
+        )
+
+        if Xte is None or Yte is None:
+            n_ev = max(2, int(eval_windows))
+            Xte_arr = rng.integers(0, v, size=(n_ev, spec.L), dtype=np.int32)
+            Yte_arr = rng.integers(0, v, size=(n_ev, spec.L), dtype=np.int32)
+        else:
+            Xte_arr = np.asarray(Xte, dtype=np.int32)
+            Yte_arr = np.asarray(Yte, dtype=np.int32)
+
+        payload["Xtr"] = Xtr_arr
+        payload["Ytr"] = Ytr_arr
+        payload["Ptr"] = ptr_arr
+        payload["RefNLL"] = rnll_arr
+        payload["DMask"] = d_m_arr
         payload["SftMask"] = sft_m_arr
         payload["Xte"] = Xte_arr
         payload["Yte"] = Yte_arr
@@ -895,6 +975,7 @@ def eval_on_sel2metal(
     RefNLL: np.ndarray | None = None,
     Adv: np.ndarray | None = None,
     RlMask: np.ndarray | None = None,
+    DMask: np.ndarray | None = None,
     SftMask: np.ndarray | None = None,
     grpo_eps: float = 0.2,
     grpo_beta: float = 0.04,
