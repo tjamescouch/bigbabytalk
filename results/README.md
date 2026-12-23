@@ -56,7 +56,7 @@ measure.
 | Study | Model & scale | Seeds | Result (`float64` referee `[95% CI]`) | Scope & controls |
 | --- | --- | --- | --- | --- |
 | [`tokenizer/`](tokenizer/README.md) | [`models/char.sel`](../models/char.sel) vs. [`models/bpe.sel`](../models/bpe.sel) | single run | `1.337 [1.304, 1.370] -> 1.129 [1.088, 1.170]` (`tiny`); `0.717 [0.710, 0.724] -> 0.554 [0.547, 0.561]` (`A1`) | Matched optimizer steps and sequence length `L`; equal-weight and equal-character-context controls pending |
-| [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M` & `6.86M` weights, `L=128`) | single run | `0.406 [0.399, 0.412]` (`A2_1M4`), `0.360 [0.354, 0.367]` (`A2_5M`) | `A0` & `A1` complete; `2` of `4` `A2` sizes run across `2.20B` chars (no scaling-law fit yet) |
+| [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M`, `6.86M`, `23.01M` weights, `L=128`) | single run | `0.406 [0.399, 0.412]`, `0.360 [0.354, 0.367]`, `0.323 [0.317, 0.329]` | `A0` & `A1` complete; `3` of `4` `A2` sizes run across `2.20B` chars (`84.29M` in progress; 3-pt curve has `df = 0`, so 4-pt floor fit pending) |
 | [`prototyping/`](prototyping/README.md) | 12 `.sel` variants (`55` M3 Ultra GPU runs) | `3 seeds` (key rows) | `1.317 ± 0.014 -> 1.252 ± 0.005 nats/c` on `char.sel` (`r2_08`) | Preliminary `tiny` multi-pass sweeps; single-pass `A0` validation/test gate pending |
 | [`epochs/`](epochs/README.md) | `r2_08` (`2,167,552` weights, `1 hr` M3 Ultra) | single run (`3 seeds` on `blind_50` eval) | pre-cooldown `0.479` vs. `0.424`; `blind_50` sampled LCS `48.8 ± 15.1c` vs. `53.5 ± 16.3c` on `400` held-out stories | **Phase 2 control complete:** `400` untouched held-out stories (`60.5% >= 48c` len-matched) beside `50` `blind_50.txt` prompts (greedy & 3-seed sampled) |
 
