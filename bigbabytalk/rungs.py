@@ -134,6 +134,12 @@ def estimate_cost(n_params: int, tokens_read: int, h100_usd_per_hr: float = 3.0)
 
 TINYSTORIES_TRAIN_CHARS = 2_200_000_000   # ~2.2 GB full TinyStories train split
 
+# Context length selected empirically by Rung A1 (`judge_a1` in `results/ladder/README.md`)
+# across both `models/char.sel` (0.717 nats/char @ L=128) and `models/bpe.sel` (0.554 nats/char
+# @ L=128, ~505 chars). All subsequent scaling rungs (A2, A3, A4) hold L fixed at
+# `A1_SELECTED_CONTEXT_L` unless explicitly overridden via `--context` for context ablations.
+A1_SELECTED_CONTEXT_L = 128
+
 
 # Pre-registered Ladder A specifications (predictions committed ahead of runs).
 LADDER_A: dict[str, RungSpec] = {
@@ -188,18 +194,19 @@ LADDER_A: dict[str, RungSpec] = {
         dtype="bf16", predicted_nats=0.76,
         gate_rule="Natural ceiling of single TinyStories (~900 chars avg); shortest L within 0.01 wins",
     ),
-    # Rung A2: size sweep (1.4M, 5M, 20M, 80M weights), each reading 2.2 GB once at L=512
+    # Rung A2: size sweep (1.4M, 5M, 20M, 80M core weights; 2.93M..84.29M with V=4096 BPE),
+    # each reading 2.2 GB once at A1's selected context L = A1_SELECTED_CONTEXT_L (128).
     "A2_1M4": RungSpec(
         name="A2_1M4", stage="A2",
-        L=512, DM=192, DK=48, NH=4, DH=768, NL=3,
+        L=A1_SELECTED_CONTEXT_L, DM=192, DK=48, NH=4, DH=768, NL=3,
         lr=1e-3, weight_decay=0.1, grad_clip=1.0,
         batch=128, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=1000,
         dtype="bf16", predicted_nats=0.73,
-        gate_rule="Point 1 of TinyStories empirical scaling curve (1.4M, 1 pass)",
+        gate_rule="Point 1 of TinyStories empirical scaling curve (1.4M, 1 pass, L=128)",
     ),
     "A2_5M": RungSpec(
         name="A2_5M", stage="A2",
-        L=512, DM=256, DK=32, NH=8, DH=1024, NL=6,
+        L=A1_SELECTED_CONTEXT_L, DM=256, DK=32, NH=8, DH=1024, NL=6,
         lr=8e-4, weight_decay=0.1, grad_clip=1.0,
         batch=128, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=1200,
         dtype="bf16", predicted_nats=0.64,
@@ -207,7 +214,7 @@ LADDER_A: dict[str, RungSpec] = {
     ),
     "A2_20M": RungSpec(
         name="A2_20M", stage="A2",
-        L=512, DM=448, DK=56, NH=8, DH=1792, NL=8,
+        L=A1_SELECTED_CONTEXT_L, DM=448, DK=56, NH=8, DH=1792, NL=8,
         lr=6e-4, weight_decay=0.1, grad_clip=1.0,
         batch=128, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=1500,
         dtype="bf16", predicted_nats=0.56,
@@ -215,29 +222,37 @@ LADDER_A: dict[str, RungSpec] = {
     ),
     "A2_80M": RungSpec(
         name="A2_80M", stage="A2",
-        L=512, DM=768, DK=64, NH=12, DH=3072, NL=11,
+        L=A1_SELECTED_CONTEXT_L, DM=768, DK=64, NH=12, DH=3072, NL=11,
         lr=4e-4, weight_decay=0.1, grad_clip=1.0,
         batch=128, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=2000,
         dtype="bf16", predicted_nats=0.51,
         gate_rule="Beats A2_20M; anchors 4-point fit L(N) = E_inf + A * N^(-alpha)",
     ),
-    # Rung A3: recommended size (default 80M; adjustable after A2 fit) read 4 times
+    # Rung A3: size recommended by A2 fit (40M knee `A3_40M` or upper `A3` 80M), read 4 times at L=128
+    "A3_40M": RungSpec(
+        name="A3_40M", stage="A3",
+        L=A1_SELECTED_CONTEXT_L, DM=576, DK=64, NH=9, DH=2304, NL=10,
+        lr=5e-4, weight_decay=0.1, grad_clip=1.0,
+        batch=128, passes=4.0, target_chars=4 * TINYSTORIES_TRAIN_CHARS, warmup_steps=2500,
+        dtype="bf16", predicted_nats=0.28,
+        gate_rule="4-epoch point at judge_a2's recommended N*=40M knee (44.63M with V=4096 BPE, L=128)",
+    ),
     "A3": RungSpec(
         name="A3", stage="A3",
-        L=512, DM=768, DK=64, NH=12, DH=3072, NL=11,
+        L=A1_SELECTED_CONTEXT_L, DM=768, DK=64, NH=12, DH=3072, NL=11,
         lr=4e-4, weight_decay=0.1, grad_clip=1.0,
         batch=128, passes=4.0, target_chars=4 * TINYSTORIES_TRAIN_CHARS, warmup_steps=3000,
         dtype="bf16", predicted_nats=0.47,
-        gate_rule="4-epoch data-constrained point; measures multi-epoch gain vs A2_80M",
+        gate_rule="4-epoch point at 2*N*=80M (matches A2_80M geometry at L=128; pairs with A3_40M or A4)",
     ),
-    # Rung A4: 2x recommended size (~161M weights), 4 passes -> proves corpus ceiling
+    # Rung A4: 2x 80M (~161M weights), 4 passes at L=128 -> upper corpus ceiling check
     "A4": RungSpec(
         name="A4", stage="A4",
-        L=512, DM=960, DK=64, NH=15, DH=3840, NL=14,
+        L=A1_SELECTED_CONTEXT_L, DM=960, DK=64, NH=15, DH=3840, NL=14,
         lr=3e-4, weight_decay=0.1, grad_clip=1.0,
         batch=128, passes=4.0, target_chars=4 * TINYSTORIES_TRAIN_CHARS, warmup_steps=4000,
         dtype="bf16", predicted_nats=0.465,
-        gate_rule="THE CEILING: improves < 0.01 nats over A3 (or overfits) -> corpus exhausted",
+        gate_rule="THE CEILING: improves < 0.01 nats over A3 (or overfits) at matched L=128 -> corpus exhausted",
     ),
 }
 
