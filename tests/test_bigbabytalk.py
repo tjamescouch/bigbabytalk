@@ -186,8 +186,66 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
 
         self.assertTrue(4_800_000 <= get_rung("A2_5M").param_count(96) <= 5_300_000)
         self.assertTrue(19_000_000 <= get_rung("A2_20M").param_count(96) <= 21_000_000)
+        self.assertTrue(39_000_000 <= get_rung("A3_40M").param_count(96) <= 42_000_000)
         self.assertTrue(78_000_000 <= get_rung("A2_80M").param_count(96) <= 82_000_000)
         self.assertTrue(155_000_000 <= get_rung("A4").param_count(96) <= 168_000_000)
+
+        # Published Rung A2 BPE (V=4096) parameter counts & constant L=128 invariant across A2..A4:
+        # prevents A3/A4 from silently changing context length away from A1's selected L=128.
+        from bigbabytalk.rungs import A1_SELECTED_CONTEXT_L
+        from bigbabytalk.scaling import judge_a1
+
+        a1_char_verdict = judge_a1({128: 0.716977, 256: 0.759999, 512: 0.854863, 1024: 1.004137})
+        a1_bpe_verdict = judge_a1({128: 0.554228, 256: 0.635604, 512: 0.748938, 1024: 0.796778})
+        self.assertEqual(a1_char_verdict.details["chosen_L"], A1_SELECTED_CONTEXT_L)
+        self.assertEqual(a1_bpe_verdict.details["chosen_L"], A1_SELECTED_CONTEXT_L)
+
+        for rname in ("A2_1M4", "A2_5M", "A2_20M", "A2_80M", "A3_40M", "A3", "A4"):
+            self.assertEqual(
+                get_rung(rname).L,
+                A1_SELECTED_CONTEXT_L,
+                f"{rname} must inherit A1_SELECTED_CONTEXT_L={A1_SELECTED_CONTEXT_L}",
+            )
+
+        self.assertEqual(get_rung("A2_1M4").param_count(4096), 2_927_424)
+        self.assertEqual(get_rung("A2_5M").param_count(4096), 6_856_192)
+        self.assertEqual(get_rung("A2_20M").param_count(4096), 23_012_864)
+        self.assertEqual(get_rung("A2_80M").param_count(4096), 84_288_768)
+
+    def test_cli_context_override_and_resume_shape_guard(self):
+        from bigbabytalk.__main__ import build_parser
+
+        parser = build_parser()
+        tr_args = parser.parse_args(
+            ["train", "--rung", "A3", "--shards", "artifacts/ts_bpe_full", "--out", "checkpoints/A3_L512", "--context", "512"]
+        )
+        self.assertEqual(tr_args.ckpt, "checkpoints/A3_L512")
+        self.assertEqual(tr_args.context, 512)
+
+        prep_args = parser.parse_args(
+            ["prepare", "--corpus", "raw.txt", "--out", "artifacts/sh", "--model", "bpe", "--bpe-vocab", "4096"]
+        )
+        self.assertEqual(prep_args.input, ["raw.txt"])
+        self.assertEqual(prep_args.vocab_size, 4096)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            txt_path = td_path / "mini.txt"
+            txt_path.write_text(("Once upon a time, a little bird sang by the river.\n\n" * 80), encoding="utf-8")
+            shards = prepare_sharded_corpus(txt_path, td_path / "shards", hold_chars=256, tokenizer="char")
+            spec_l16 = replace(get_rung("tiny"), L=16, DM=16, DK=4, NH=2, DH=32, NL=1, batch=4, warmup_steps=1)
+            ckpt_dir = td_path / "ckpt"
+            train_rung(
+                spec_l16, shards, model="char", ckpt_dir=ckpt_dir, max_steps=2,
+                eval_every=2, ckpt_every=2, eval_windows=4, backend="numpy", resume=False, verbose=False,
+            )
+            # Planted mismatch: resuming an L=16 checkpoint into an L=32 spec must fail loudly.
+            spec_l32 = replace(spec_l16, L=32)
+            with self.assertRaisesRegex(ValueError, "parameter shape mismatch"):
+                train_rung(
+                    spec_l32, shards, model="char", ckpt_dir=ckpt_dir, max_steps=4,
+                    eval_every=2, ckpt_every=2, eval_windows=4, backend="numpy", resume=True, verbose=False,
+                )
 
     def test_babytalk_297_leak_exclusion(self):
         with tempfile.TemporaryDirectory() as td:

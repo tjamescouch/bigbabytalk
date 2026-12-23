@@ -288,6 +288,29 @@ def train_rung(
     if resume and ckpt_dir is not None and latest_checkpoint_path(ckpt_dir) is not None:
         st = load_checkpoint(ckpt_dir)
         params = st.params
+        expected_shapes = param_shapes(
+            V=corpus.vocab_size,
+            L=spec.L,
+            DM=spec.DM,
+            DK=spec.DK,
+            NH=spec.NH,
+            DH=spec.DH,
+            NL=spec.NL,
+        )
+        mismatches = [
+            f"{k}: checkpoint {tuple(params[k].shape)} vs spec {exp_sh}"
+            for k, exp_sh in expected_shapes.items()
+            if k not in params or tuple(params[k].shape) != exp_sh
+        ]
+        extra_keys = sorted(set(params) - set(expected_shapes))
+        if mismatches or extra_keys:
+            detail = "; ".join(mismatches[:4])
+            if extra_keys:
+                detail += ("; " if detail else "") + f"unexpected tensors {extra_keys[:4]}"
+            raise ValueError(
+                f"Cannot resume {ckpt_dir} into rung {spec.name!r} (L={spec.L}, V={corpus.vocab_size}): "
+                f"parameter shape mismatch ({detail})"
+            )
         opt_m = st.opt_m or {k: np.zeros_like(v) for k, v in params.items()}
         opt_v = st.opt_v or {k: np.zeros_like(v) for k, v in params.items()}
         start_step = st.step

@@ -10,9 +10,10 @@ from .metal import (
     has_sel2metal,
 )
 from .models import MODEL_FAMILY, MODELS_DIR, TRAINABLE_MODELS, ModelVariant, get_model
-from .rungs import LADDER_A, RungSpec, count_params, get_rung
+from .rungs import A1_SELECTED_CONTEXT_L, LADDER_A, RungSpec, count_params, get_rung
 
 __all__ = [
+    "A1_SELECTED_CONTEXT_L",
     "BPETokenizer",
     "LADDER_A",
     "MODELS_DIR",

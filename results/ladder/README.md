@@ -21,9 +21,10 @@ L(N) \;=\; E_\infty + A\,N^{-\alpha}
 
 ```sh
 python3 experiments/fetch_tinystories.py --full
-python3 -m bigbabytalk prepare --corpus ~/.cache/sel/TinyStoriesV2-GPT4-train.txt --out artifacts/ts_bpe_full --model bpe --bpe-vocab 4096
-python3 -m bigbabytalk train --rung A2_5M --model bpe --shards artifacts/ts_bpe_full --out checkpoints/A2_5M_bpe
+python3 -m bigbabytalk prepare --input ~/.cache/sel/TinyStoriesV2-GPT4-train.txt --out artifacts/ts_bpe_full --model bpe --vocab-size 4096
+python3 -m bigbabytalk train --rung A2_5M --model bpe --shards artifacts/ts_bpe_full --ckpt checkpoints/A2_5M_bpe
 python3 -m bigbabytalk verify --ckpt checkpoints/A2_5M_bpe --shards artifacts/ts_bpe_full
+python3 experiments/run_ladder_a2.py
 python3 experiments/plot_results_gallery.py
 ```
 
@@ -95,17 +96,20 @@ embedding and output table, their parameter counts are **`2,927,424` (`2.93M`)**
 **`6,856,192` (`6.86M`)**, **`23,012,864` (`23.01M`)**, and **`84,288,768`
 (`84.29M`)**.)*
 
-Rung `A2` reads the `2.23 GB` corpus once (`34,058` steps at $B = 128, L = 128$,
-`558.0M` subword tokens = `2.20B` characters) on unmodified
-[`models/bpe.sel`](../../models/bpe.sel). All four planned single-pass sizes are
-complete (single run per size, `seed = 0`):
+Rung `A2` reads the `2.23 GB` corpus once (`34,058` steps at $B = 128$,
+$L = \text{\texttt{A1\_SELECTED\_CONTEXT\_L}} = 128$, `558.0M` subword tokens =
+`2.20B` characters; registered directly in [`bigbabytalk/rungs.py`](../../bigbabytalk/rungs.py)
+across `A2_1M4`..`A2_80M`, `A3_40M`, `A3`, and `A4` so multi-pass `A3`/`A4` extend
+the exact same `L = 128` context unless `--context` is explicitly passed) on
+unmodified [`models/bpe.sel`](../../models/bpe.sel). All four planned
+single-pass sizes are complete (single run per size, `seed = 0`):
 
-| Rung (`models/bpe.sel`, `L = 128`, single runs) | Geometry $(d_m,\, N_H,\, d_h,\, N_L)$ | Params $N$ | M3 Ultra step | `@ 367M c` (`17%`, `128`w) | `@ 1.10B c` (`50%`, `128`w) | `@ 1.65B c` (`75%`, `128`w) | `@ 2.20B c` (`2,081`w `float64` `[95% CI]`) |
+| Rung (`models/bpe.sel`, `L = 128`, single runs) | Geometry $(d_m,\, d_k,\, N_H,\, d_h,\, N_L)$ | Params $N$ | M3 Ultra step | `@ 367M c` (`17%`, `128`w) | `@ 1.10B c` (`50%`, `128`w) | `@ 1.65B c` (`75%`, `128`w) | `@ 2.20B c` (`2,081`w `float64` `[95% CI]`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `A2_1M4` *(done)* | `(192, 4, 768, 4)` | `2,927,424` | `102.4 ms` | `0.486` *(interp)* | `0.435` | `0.416` | `0.406 [0.399, 0.412]` (`0.585 bpc`) |
-| `A2_5M` *(done)* | `(320, 5, 1280, 5)` | `6,856,192` | `230.1 ms` | `0.452` *(interp)* | `0.392` | `0.371` | `0.360 [0.354, 0.367]` (`0.519 bpc`) |
-| `A2_20M` *(done)* | `(512, 8, 2048, 6)` | `23,012,864` | `509.6 ms` | `0.419` | `0.362` | `0.333` | `0.323 [0.317, 0.329]` (`0.466 bpc`) |
-| `A2_80M` *(done)* | `(896, 14, 3584, 8)` | `84,288,768` | `1,375 ms` | `0.399` | `0.329` | `0.307` | `0.295 [0.289, 0.301]` (`0.425 bpc`) |
+| `A2_1M4` *(done)* | `(192, 48, 4, 768, 3)` | `2,927,424` | `102.4 ms` | `0.486` *(interp)* | `0.435` | `0.416` | `0.406 [0.399, 0.412]` (`0.585 bpc`) |
+| `A2_5M` *(done)* | `(256, 32, 8, 1024, 6)` | `6,856,192` | `230.1 ms` | `0.452` *(interp)* | `0.392` | `0.371` | `0.360 [0.354, 0.367]` (`0.519 bpc`) |
+| `A2_20M` *(done)* | `(448, 56, 8, 1792, 8)` | `23,012,864` | `509.6 ms` | `0.419` | `0.362` | `0.333` | `0.323 [0.317, 0.329]` (`0.466 bpc`) |
+| `A2_80M` *(done)* | `(768, 64, 12, 3072, 11)` | `84,288,768` | `1,375 ms` | `0.399` | `0.329` | `0.307` | `0.295 [0.289, 0.301]` (`0.425 bpc`) |
 
 - **Completed single-pass runs (`4` of `4`):** `A2_1M4` (`2.93M` weights, `58 min`)
   finishes at `0.406 [0.399, 0.412] nats/char` (`0.585 bpc`), `A2_5M` (`6.86M`

@@ -116,6 +116,10 @@ def cmd_prepare(args) -> int:
 
 def cmd_train(args) -> int:
     spec = get_rung(args.rung)
+    if args.context is not None:
+        if args.context < 2 or (args.context % 2) != 0:
+            raise ValueError(f"--context L must be an even integer >= 2, got {args.context}")
+        spec = replace(spec, L=int(args.context))
     corpus = load_sharded_corpus(Path(args.shards))
     res = train_rung(
         spec,
@@ -302,6 +306,10 @@ def cmd_blind_sheet(args) -> int:
 
 def cmd_bench(args) -> int:
     spec = get_rung(args.rung)
+    if args.context is not None:
+        if args.context < 2 or (args.context % 2) != 0:
+            raise ValueError(f"--context L must be an even integer >= 2, got {args.context}")
+        spec = replace(spec, L=int(args.context))
     res = bench_no_hidden_tax(spec, vocab_size=args.vocab_size, steps=args.steps, model=args.model)
     print(json.dumps(res, indent=2))
     return 0
@@ -310,7 +318,16 @@ def cmd_bench(args) -> int:
 def cmd_compile_metal(args) -> int:
     variant = get_model(args.model)
     tgt = args.target or DEFAULT_COMPILE_TARGET[variant.name]
-    rung_label = "talk_34k" if variant.name == "taught" else args.rung
+    rung_arg: str | object = args.rung
+    if args.context is not None:
+        if args.context < 2 or (args.context % 2) != 0:
+            raise ValueError(f"--context L must be an even integer >= 2, got {args.context}")
+        rung_arg = replace(get_rung(args.rung), L=int(args.context))
+    rung_label = (
+        "talk_34k"
+        if variant.name == "taught"
+        else (f"{args.rung}_L{args.context}" if args.context is not None else args.rung)
+    )
     out_path = (
         Path(args.out)
         if args.out
@@ -319,7 +336,7 @@ def cmd_compile_metal(args) -> int:
     corpus = load_sharded_corpus(Path(args.shards)) if args.shards else None
     art = compile_to_metal(
         model=variant.name,
-        rung=args.rung,
+        rung=rung_arg,
         target=tgt,
         precision=args.precision,
         out_metal=out_path,
@@ -809,8 +826,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prep = sub.add_parser("prepare", help="Normalize, deduplicate 297 leaks, and write char (u8) or bpe (u16) shards")
     p_prep.add_argument("--model", default="char", choices=list(TRAINABLE_MODELS))
-    p_prep.add_argument("--vocab-size", type=int, default=None, help="Target BPE vocabulary size (default 4096)")
-    p_prep.add_argument("--input", nargs="+", required=True)
+    p_prep.add_argument("--vocab-size", "--bpe-vocab", dest="vocab_size", type=int, default=None, help="Target BPE vocabulary size (default 4096)")
+    p_prep.add_argument("--input", "--corpus", dest="input", nargs="+", required=True)
     p_prep.add_argument("--out", required=True)
     p_prep.add_argument("--hold-chars", type=int, default=524_288)
     p_prep.set_defaults(func=cmd_prepare)
@@ -819,7 +836,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--model", default=None, choices=list(TRAINABLE_MODELS), help="Defaults to shard tokenizer")
     p_tr.add_argument("--rung", required=True, choices=list(LADDER_A))
     p_tr.add_argument("--shards", required=True)
-    p_tr.add_argument("--ckpt", default=None)
+    p_tr.add_argument("--ckpt", "--out", dest="ckpt", default=None)
+    p_tr.add_argument("--context", type=int, default=None, help="Explicit context window L override (default: rung's L)")
     p_tr.add_argument("--max-steps", type=int, default=None)
     backend_choices = ["auto", "jax", "sel2metal", "sel2metal-f32", "sel2metal-df64", "sel2metal-cpu", "sel", "numpy"]
     p_tr.add_argument("--eval-every", type=int, default=100)
@@ -835,6 +853,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cm.add_argument("--model", default="char", choices=list(MODEL_FAMILY))
     p_cm.add_argument("--rung", default="tiny", choices=list(LADDER_A))
+    p_cm.add_argument("--context", type=int, default=None, help="Explicit context window L override (default: rung's L)")
     p_cm.add_argument("--target", default=None, help="SEL target (default: fit for char/bpe, taught for taught)")
     p_cm.add_argument("--precision", default="f32", choices=["f32", "df64"])
     p_cm.add_argument("--shards", default=None, help="Optional sharded corpus directory")
@@ -874,6 +893,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bn = sub.add_parser("bench", help="Run 'No hidden tax' sel2metal / SEL / JAX / NumPy parity check for char or bpe")
     p_bn.add_argument("--model", default="char", choices=list(TRAINABLE_MODELS))
     p_bn.add_argument("--rung", default="tiny", choices=list(LADDER_A))
+    p_bn.add_argument("--context", type=int, default=None, help="Explicit context window L override (default: rung's L)")
     p_bn.add_argument("--vocab-size", type=int, default=None)
     p_bn.add_argument("--steps", type=int, default=10)
     p_bn.set_defaults(func=cmd_bench)
