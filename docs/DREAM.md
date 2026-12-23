@@ -165,3 +165,12 @@ Step 0 is a **pure measurement on frozen wake checkpoints** (zero weight updates
    - **Test B2 (Model-accepted replies $y_{\mathrm{acc}}$):** also report $\Delta_{\mathrm{raw}}^{(B2)}$ and $\Delta_{\mathrm{specific}}^{(B2)}$ on model-generated accepted replies fitting inside $L = 256$ to quantify upper-bound distillation headroom alongside the Gibbs-bias gap `B2 - B1`.
    - Evaluate across both `4.20M` (`chat_r2_08_oasst2`, `chat_r2_08_standard_ebooks`) and `70.04M` (`chat_r2_08_simplewiki_max`) checkpoints.
 3. **Decision rule:** proceed to Dream weight updates only on checkpoints that clear **both** the external-reference gap gate ($\Delta_{\mathrm{specific}}^{(B1)}$ 95% CI lower bound `> +0.010 nats/char`) **and** the behavioral Turn-2 acceptance gate (`true_correction` exceeds both `resample_bare` and `mismatched_correction` by `>= +5` percentage points).
+
+### Measured Step 0 outcome (`experiments/dream_step0_receipt.json`)
+
+<img src="../results/grpo/dream_step0.png" width="860" alt="Dream-Phase Step 0 results across 4.20M plays, 4.20M oasst2, and 70.04M simplewiki_max">
+
+- **`4.20M` (`chat_r2_08_standard_ebooks`, `chat_r2_08_oasst2`) — STOP (`GO = False`):**
+  bias-free external-reference $\Delta_{\mathrm{specific}}^{(B1)}$ is `-0.017 [-0.044, +0.010]` on `plays` and `+0.002 [-0.042, +0.043] nats/char` on `oasst2` (while naive self-sampled `Test B2` was `+0.213 nats/char` on `oasst2` purely from Gibbs self-sampling bias), and Turn-2 behavioral compliance over mismatched context is `-3.7 pp` and `+2.0 pp`. Confirming Risks #1, `4.20M` has zero generalizable in-context correction signal to distil.
+- **`70.04M` (`chat_r2_08_simplewiki_max`, `0.20` passes / `0.40` tokens per weight) — STOP pending multi-pass pretraining (`S0-Behav = True`, `S0-NLL = False`):**
+  passes the behavioral gate cleanly (`19.8 ± 1.7%` vs. `11.4 ± 2.4%` mismatched = `+8.5 pp`, `3.6x` seed SD) and reaches a statistically positive external-reference gap of **`+0.026 [+0.007, +0.047] nats/char`**, with `CI_lo = +0.0067` landing `0.0033 nats/char` below the pre-committed `+0.0100` `Gate S0-NLL` floor. Per the Step 0 rule, no Dream weight updates are run until `70.04M` completes multi-pass pretraining.

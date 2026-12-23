@@ -133,6 +133,24 @@ fit = @ E[(x, y, onll, rnll, adv, m_rl, m_sft) ~ Dtr]
         nll[i] = xent(logits[i], y[i])
 ```
 
+## 5. `dream.sel`: offline Dream-phase context distillation on `r2_08`
+
+[`dream.sel`](dream.sel) ([`docs/DREAM.md`](../docs/DREAM.md)) keeps the same
+`r2_08` backbone, `RefNLL` tether, and `SftMask` human-dialogue replay as
+`grpo.sel`, replacing scalar-reward clipped ratios (`OldNLL`, `Adv`, `EPS`) with
+per-token `soft_xent` against the frozen wake teacher's next-token distribution
+`Ptr`:
+
+```sel
+soft_xent(logits, p) = lse[c] logits[c] - p . logits
+kl_tok(nll, rnll) = exp(clip(nll - rnll, 0 - 10, 10)) - (nll - rnll) - 1
+
+fit = @ E[(x, y, p, rnll, m_d, m_sft) ~ Dtr]
+  +[i] (m_d[i] * (soft_xent(logits[i], p[i]) + BETA * kl_tok(nll[i], rnll[i])) + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+```
+
 ## Standalone Metal shader emission
 
 Any `.sel` program in `models/` compiles to standalone Metal Shading Language

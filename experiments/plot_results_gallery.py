@@ -905,6 +905,248 @@ def render_grpo_control_figure(out_png: Path) -> Path:
     return out_png
 
 
+def render_dream_step0_figure(out_png: Path) -> Path:
+    """Render `results/grpo/dream_step0.png` (`docs/DREAM.md` & `docs/PREDICTIONS.md` §3):
+      Left : Behavioral Turn-2 rule compliance (`3` seeds x `40` items) comparing
+             `resample_bare`, `mismatched_correction`, and `true_correction` across
+             `4.20M` (`plays`, `oasst2`) and `70.04M` (`simplewiki_max`).
+      Right: Bias-free external-reference content-specific NLL gap (`Test B1`,
+             95% bootstrap CI) vs. naive model-sampled gap (`Test B2`, dominated
+             by Gibbs self-sampling inflation at `4.20M`).
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 5.25), dpi=180)
+    fig.patch.set_facecolor("white")
+
+    ckpts = [
+        "4.20M plays\n(113 CC0 plays)",
+        "4.20M oasst2\n(45.2x passes)",
+        "70.04M simplewiki\n(0.20x passes)",
+    ]
+    x = np.arange(len(ckpts))
+    w = 0.25
+
+    bare_mu = [14.68, 3.92, 6.14]
+    bare_sd = [1.97, 1.39, 2.24]
+    mis_mu = [16.02, 10.78, 11.36]
+    mis_sd = [0.52, 3.67, 2.38]
+    true_mu = [12.34, 12.75, 19.84]
+    true_sd = [3.46, 3.67, 1.73]
+
+    b1 = ax1.bar(
+        x - w,
+        bare_mu,
+        yerr=bare_sd,
+        width=w,
+        color="#cbd5e1",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        capsize=3.0,
+        label="resample_bare (User: q -> retry)",
+    )
+    b2 = ax1.bar(
+        x,
+        mis_mu,
+        yerr=mis_sd,
+        width=w,
+        color="#60a5fa",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        capsize=3.0,
+        label="mismatched_correction (other rule)",
+    )
+    b3 = ax1.bar(
+        x + w,
+        true_mu,
+        yerr=true_sd,
+        width=w,
+        color="#0f766e",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        capsize=3.0,
+        label="true_correction (violated rule)",
+    )
+
+    for bars, col in ((b1, "#475569"), (b2, "#1e3a8a"), (b3, "#115e59")):
+        for bar in bars:
+            h_v = bar.get_height()
+            ax1.text(
+                bar.get_x() + bar.get_width() * 0.5,
+                h_v + 3.8,
+                f"{h_v:.1f}%",
+                ha="center",
+                va="bottom",
+                fontsize=7.1,
+                fontweight="bold",
+                color=col,
+            )
+
+    ax1.annotate(
+        "4.20M oasst2: +6.9 pp is generic\n"
+        "multi-turn framing (3.9% -> 10.8%);\n"
+        "true - mismatched = +2.0 pp (null)",
+        xy=(1.0, 10.78),
+        xytext=(0.04, 24.8),
+        fontsize=7.35,
+        color="#1e293b",
+        bbox={"boxstyle": "round,pad=0.28", "fc": "#f8fafc", "ec": "#94a3b8", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#475569", "lw": 0.95},
+    )
+    ax1.annotate(
+        "70.04M simplewiki: +8.5 pp over\n"
+        "mismatched (3.6x seed SD) ->\n"
+        "PASSES Gate S0-Behav",
+        xy=(2.0 + w, 19.84),
+        xytext=(1.32, 27.6),
+        fontsize=7.35,
+        color="#115e59",
+        bbox={"boxstyle": "round,pad=0.28", "fc": "#f0fdfa", "ec": "#5eead4", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#0f766e", "lw": 1.0},
+    )
+
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(ckpts, fontsize=8.1, color="#0f172a")
+    ax1.set_ylim(0.0, 35.5)
+    ax1.set_ylabel("Turn-2 rule satisfaction on bounced items (%)", fontsize=8.8)
+    ax1.set_title(
+        "1. Test A: Turn-2 behavioral compliance (3 seeds x 40 items)",
+        fontsize=9.2,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax1.grid(True, axis="y", alpha=0.25)
+    ax1.legend(loc="upper left", fontsize=7.15, framealpha=0.95)
+
+    # Right panel: Bias-free external reference Delta_specific (B1) vs self-sampled (B2)
+    b1_spec = [-0.0170, 0.0019, 0.0257]
+    b1_lo = [-0.0439, -0.0423, 0.0067]
+    b1_hi = [0.0097, 0.0433, 0.0471]
+
+    b2_spec = [0.0900, 0.2133, 0.0869]
+    b2_lo = [0.0498, 0.1702, 0.0659]
+    b2_hi = [0.1303, 0.2532, 0.1106]
+
+    ax2.axhline(0.0, color="#64748b", lw=0.95, zorder=1)
+    ax2.axhline(
+        0.010,
+        color="#dc2626",
+        lw=1.1,
+        ls="--",
+        zorder=2,
+        label="Gate S0-NLL 95%-CI lower-bound bar (+0.010 nats/c)",
+    )
+
+    w2 = 0.32
+    ax2.bar(
+        x - w2 * 0.54,
+        b1_spec,
+        yerr=[
+            [m - lo for m, lo in zip(b1_spec, b1_lo)],
+            [hi - m for m, hi in zip(b1_spec, b1_hi)],
+        ],
+        width=w2,
+        color="#0f766e",
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        capsize=3.2,
+        label="Test B1: fixed human reference y* (bias-free, 95% CI)",
+        zorder=4,
+    )
+    ax2.bar(
+        x + w2 * 0.54,
+        b2_spec,
+        yerr=[
+            [m - lo for m, lo in zip(b2_spec, b2_lo)],
+            [hi - m for m, hi in zip(b2_spec, b2_hi)],
+        ],
+        width=w2,
+        color="#f59e0b",
+        alpha=0.82,
+        edgecolor="#0f172a",
+        linewidth=0.75,
+        capsize=3.2,
+        label="Test B2: self-sampled y_acc (inflated by Gibbs bias)",
+        zorder=3,
+    )
+
+    for idx_c, (m1, hi1, lo1) in enumerate(zip(b1_spec, b1_hi, b1_lo)):
+        y_txt = (hi1 + 0.008) if m1 >= 0 else (lo1 - 0.022)
+        ax2.text(
+            idx_c - w2 * 0.54,
+            y_txt,
+            f"{m1:+.3f}",
+            ha="center",
+            va="bottom",
+            fontsize=7.3,
+            fontweight="bold",
+            color="#115e59",
+        )
+    for idx_c, (m2, hi2) in enumerate(zip(b2_spec, b2_hi)):
+        ax2.text(
+            idx_c + w2 * 0.54,
+            hi2 + 0.007,
+            f"{m2:+.3f}",
+            ha="center",
+            va="bottom",
+            fontsize=7.3,
+            fontweight="bold",
+            color="#92400e",
+        )
+
+    ax2.annotate(
+        "Gibbs self-sampling trap on 4.20M oasst2:\n"
+        "self-sampled B2 = +0.213 nats/c, whereas\n"
+        "bias-free B1 = +0.002 [-0.042, +0.043] (null!)",
+        xy=(1.0 + w2 * 0.54, 0.2133),
+        xytext=(-0.44, 0.215),
+        fontsize=7.2,
+        color="#78350f",
+        bbox={"boxstyle": "round,pad=0.28", "fc": "#fffbeb", "ec": "#fcd34d", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#d97706", "lw": 0.95},
+    )
+    ax2.annotate(
+        "70.04M B1 = +0.026 [+0.007, +0.047]:\n"
+        "CI > 0, but CI_lo +0.007 < +0.010 bar\n"
+        "-> STOP at Step 0 until >1-pass 70M",
+        xy=(2.0 - w2 * 0.54, 0.0471),
+        xytext=(1.33, 0.165),
+        fontsize=7.2,
+        color="#115e59",
+        bbox={"boxstyle": "round,pad=0.28", "fc": "#f0fdfa", "ec": "#5eead4", "lw": 0.85},
+        arrowprops={"arrowstyle": "->", "color": "#0f766e", "lw": 0.95},
+    )
+
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(ckpts, fontsize=8.1, color="#0f172a")
+    ax2.set_ylim(-0.082, 0.355)
+    ax2.set_ylabel("Content-specific gap: NLL(mismatch) - NLL(true) (nats/c)", fontsize=8.7)
+    ax2.set_title(
+        "2. Test B1 vs. B2: specific ICL gap & Gibbs inflation",
+        fontsize=9.2,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax2.grid(True, axis="y", alpha=0.25)
+    ax2.legend(loc="upper right", fontsize=6.95, framealpha=0.95)
+
+    fig.suptitle(
+        "Dream-Phase Step 0 (docs/DREAM.md): 4.20M has zero specific ICL gap; 0.20-pass 70.04M turns positive (+0.026 nats/c, +8.5 pp)",
+        fontsize=9.95,
+        fontweight="bold",
+        y=0.985,
+    )
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.945])
+    fig.savefig(out_png)
+    plt.close(fig)
+    return out_png
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Render results/ gallery figures")
     ap.add_argument("--a2-out", default=str(REPO_ROOT / "results" / "ladder" / "a2_prelim.png"))
@@ -912,6 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--silicon-out", default=str(REPO_ROOT / "results" / "silicon" / "silicon.png"))
     ap.add_argument("--epochs-control-out", default=str(REPO_ROOT / "results" / "epochs" / "blind50_control.png"))
     ap.add_argument("--grpo-control-out", default=str(REPO_ROOT / "results" / "grpo" / "grpo_control.png"))
+    ap.add_argument("--dream-step0-out", default=str(REPO_ROOT / "results" / "grpo" / "dream_step0.png"))
     ap.add_argument(
         "--live-checkpoints",
         action="store_true",
@@ -926,9 +1169,11 @@ def main(argv: list[str] | None = None) -> int:
     s_png = render_silicon_figure(Path(args.silicon_out))
     e_png = render_epochs_control_figure(Path(args.epochs_control_out))
     gc_png = render_grpo_control_figure(Path(args.grpo_control_out))
+    ds_png = render_dream_step0_figure(Path(args.dream_step0_out))
     print(f"Wrote Ladder A2 fig  -> {a2_png}")
     print(f"Wrote GRPO figure    -> {g_png}")
     print(f"Wrote GRPO control   -> {gc_png}")
+    print(f"Wrote Dream Step 0   -> {ds_png}")
     print(f"Wrote Silicon figure -> {s_png}")
     print(f"Wrote Epochs control -> {e_png}")
 
