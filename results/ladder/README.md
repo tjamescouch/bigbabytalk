@@ -54,8 +54,8 @@ variance (`seed = 0` single run per neural row):
 | A2 · `A2_5M` (`bpe.sel`, 1 pass) | `6.86M` / `4.76M` | 505 c | `2.20B` (`81`) | `0.360 [0.354, 0.367]` | `0.398` | `0.359 [0.353, 0.365]` | 0.519 |
 | A2 · `A2_20M` (`bpe.sel`, 1 pass) | `23.01M` / `19.34M` | 505 c | `2.20B` (`24`) | `0.323 [0.317, 0.329]` | `0.363` | `0.322 [0.316, 0.328]` | 0.466 |
 | A2 · `A2_80M` (`bpe.sel`, 1 pass) | `84.29M` / `78.00M` | 505 c | `2.20B` (`6.6`) | `0.295 [0.289, 0.301]` | `0.337` | `0.294 [0.289, 0.300]` | 0.425 |
-| *A2 · `A2_80M` (NVIDIA CUDA cross-check, live @ 15.6%)* | *`84.29M` / `78.00M`* | *505 c* | *`344.0M / 2.20B` (`B=64`, `cuda-tc`)* | *`0.390` (`step 10,650`, Gate `±0.006`)* | *`0.432`* | *pending* | *`0.562`* |
-| *A3 · `A3_40M` (live @ 88% of 4p, `128`w)* | *`44.63M` / `39.92M`* | *505 c* | *`7.70B / 8.8B` (`43.8`)* | *`0.309` (`lr 6.77e-5`)* | *`0.356`* | *running* | *`0.446`* |
+| *A2 · `A2_80M` (NVIDIA CUDA cross-check, live @ 17.7%)* | *`84.29M` / `78.00M`* | *505 c* | *`389.8M / 2.20B` (`B=64`, `cuda-tc`)* | *`0.380` (`step 12,070`, Gate `±0.006`)* | *`0.422`* | *pending* | *`0.548`* |
+| *A3 · `A3_40M` (live @ 91% of 4p, `128`w)* | *`44.63M` / `39.92M`* | *505 c* | *`7.98B / 8.8B` (`45.3`)* | *`0.307` (`lr 6.00e-5`)* | *`0.354`* | *running* | *`0.443`* |
 
 - **Paired per-window differences across `A2`:** because all four models score
   the exact same `2,081` holdout windows, their per-story difficulty cancels in
@@ -178,21 +178,21 @@ size (`A4_80M`, `84.29M` total / `78.00M` core weights, matching `A2_80M`) for
 **four passes** (`8.80B` characters = `136,232` steps at $B = 128, L = 128$,
 lifting `44.63M` to `50.0` tokens/weight and `84.29M` to `26.5` tokens/weight):
 
-<img src="a3_prelim.png" width="880" alt="Ladder A Rung A3_40M preliminary 4-pass trajectory (Chunk 28 of 32, 7.70B of 8.80B chars) and live NVIDIA CUDA A2_80M cross-check vs. completed 1-pass A2 curves">
+<img src="a3_prelim.png" width="880" alt="Ladder A Rung A3_40M preliminary 4-pass trajectory (Chunk 29 of 32, 7.98B of 8.80B chars) and live NVIDIA CUDA A2_80M cross-check vs. completed 1-pass A2 curves">
 
 | Rung (`L = 128`, `4.0` passes = `8.80B` c) | Total / core $N$ | Progress (`steps`) | Chars read (`passes`) | Current LR (`% peak`) | In-loop `128`w tail ($\mathrm{nats/c}$) | Pre-registered `8.80B` c target (`PREDICTIONS.md` §4) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| *`A3_40M` (live, Chunk 28/32)* | `44.63M` / `39.92M` | `119,224 / 136,232` (`87.5%`) | `7.70B / 8.80B` (`3.50x`) | `6.77e-5` (`13.5%`) | `0.309` (`0.446 bpc`, best `0.3090`) | `0.278–0.292` (point `0.285`, `2,081`w `float64`) |
+| *`A3_40M` (live, Chunk 29/32)* | `44.63M` / `39.92M` | `123,482 / 136,232` (`90.6%`) | `7.98B / 8.80B` (`3.63x`) | `6.00e-5` (`12.0%`) | `0.307` (`0.443 bpc`, best `0.3073`) | `0.278–0.292` (point `0.285`, `2,081`w `float64`) |
 | *`A4_80M` (queued next)* | `84.29M` / `78.00M` | `0 / 136,232` (`0.0%`) | `0.00B / 8.80B` (`0.00x`) | `4.00e-4` *(peak)* | *queued after `A3_40M`* | `0.270–0.285` (point `0.278`; `< 0.010` gain gate) |
 
-Deepening into Pass 4 (`7.70B / 8.80B` characters, `43.8` tokens/weight),
-`A3_40M`'s cosine cooldown has reached `13.5%` of peak learning rate (`6.77e-5`)
-and accelerated downward across Chunks 25–28 (`0.3225 -> 0.3181 -> 0.3153 ->
-0.3090` nats/char, `-0.0063` in Chunk 28 alone and `0.014` below single-pass
-`A2_20M`'s `0.323`, with zero multi-epoch overfitting: `held - train` gap
-`+0.0017` nats/char). Four cooldown chunks remain toward its `5.0e-5` LR floor,
-and no final multi-pass conclusion is claimed until `A3_40M` and `A4_80M` finish
-and are scored on all `2,081` holdout windows.
+Crossing `90%` of its four-pass horizon (`7.98B / 8.80B` characters, `45.3`
+tokens/weight), `A3_40M` has cooled to `12.0%` of peak learning rate (`6.00e-5`)
+and extended its Pass-4 descent across Chunks 25–29 (`0.3225 -> 0.3181 -> 0.3153
+-> 0.3090 -> 0.3073` nats/char, `0.016` below single-pass `A2_20M`'s `0.323`,
+with zero multi-epoch overfitting: `held - train` gap `+0.0017` nats/char). Three
+final cooldown chunks remain toward its `5.0e-5` LR floor, and no final
+multi-pass conclusion is claimed until `A3_40M` and `A4_80M` finish and are
+scored on all `2,081` holdout windows.
 
 ## 5. Hardware & compiler cross-check: Apple M3 Ultra Metal vs. NVIDIA CUDA (in progress)
 
@@ -229,11 +229,11 @@ weights, unmodified [`models/bpe.sel`](../../models/bpe.sel);
    SHA-256-verified `ts_bpe_full` shards is underway on an NVIDIA Tesla T4
    (`15 GB` VRAM, `--backend cuda-tc`, `batch = 64` to fit within `15 GB`,
    token-matched `warmup = 4,000`, `68,116` steps = `2.20B` chars at `~1.79 s/step`,
-   live through `step 10,650` / `344.0M` chars = `15.6%` across `16` checkpoints
-   at **`0.390` nats/char** and plotted on the shared character axis in
+   live through `step 12,070` / `389.8M` chars = `17.7%` across `18` checkpoints
+   at **`0.380` nats/char** and plotted on the shared character axis in
    `a3_prelim.png` above; the early `B = 64` vs. `B = 128` step-count lead has
    narrowed from `-0.036` nats/char at `91.7M` chars (`0.569` vs. `0.605`) to
-   `-0.015` nats/char at `344.0M` chars (`0.390` vs. `0.405`) as both runs
+   `-0.015` nats/char at `389.8M` chars (`0.380` vs. `0.394`) as both runs
    converge along the same power-law slope). Because `T4` is a `70W` inference card (`sm_75`), its `ms/step`
    does not represent `A100`/`H100` throughput, and final training equivalence
    is withheld until the run completes and is scored against the pre-registered
