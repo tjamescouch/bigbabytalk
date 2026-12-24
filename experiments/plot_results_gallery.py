@@ -1259,7 +1259,7 @@ def render_ladder_a3_prelim_figure(
         (2.199995, 0.290158),
     ]
 
-    # Verified M3 Ultra `A3_40M` in-loop (`128`-window) trajectory through Chunk 22 / 32 (`step 93,676`)
+    # Verified M3 Ultra `A3_40M` in-loop (`128`-window) trajectory through Chunk 25 / 32 (`step 106,450`)
     a3_40m_traj = [
         (0.275048, 0.436313, 4.998082e-4),
         (0.550096, 0.392005, 4.977568e-4),
@@ -1283,14 +1283,24 @@ def render_ladder_a3_prelim_figure(
         (5.500956, 0.331740, 1.934209e-4),
         (5.776004, 0.329883, 1.728889e-4),
         (6.051052, 0.329996, 1.533776e-4),
+        (6.326100, 0.327322, 1.350823e-4),
+        (6.601148, 0.321852, 1.181857e-4),
+        (6.876195, 0.322511, 1.028569e-4),
     ]
-    step_a3 = 93676
-    elapsed_h = 79005.37 / 3600.0
+    step_a3 = 106450
+    elapsed_h = 89794.72 / 3600.0
 
     a2_80m_cuda_traj: list[tuple[float, float]] = [
-        (0.006460, 1.460224),
+        (0.006460, 1.460232),
+        (0.022931, 0.917306),
+        (0.045863, 0.722987),
+        (0.068794, 0.624356),
+        (0.091726, 0.568814),
+        (0.114657, 0.520188),
+        (0.137589, 0.489763),
+        (0.160520, 0.466787),
     ]
-    step_cuda = 200
+    step_cuda = 4970
     if live_ckpt_root is not None:
         latest_p = live_ckpt_root / "A3_40M_bpe" / "latest.json"
         if latest_p.exists():
