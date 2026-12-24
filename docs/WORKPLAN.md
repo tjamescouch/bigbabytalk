@@ -1,7 +1,7 @@
 # Cross-Repository Engineering & Formal Verification Work Plan
 
 Living roadmap across `bigbabytalk`, `sel2metal`, `sel`, `sel2rtl`, `babytalk`, `sellab`, and `owaveform`.
-Last updated: `2026-12-22`.
+Last updated: `2026-12-24`.
 
 Status legend:
 - `[x]` Completed and verified locally (or in CI)
@@ -76,7 +76,7 @@ Goal: close `sel2metal` `THESIS.md` Stage 3 performance items and `bigbabytalk` 
     - `A2_5M` (`6,856,192` params, `34,058` steps, `130.6 min`, SHA `5a11398884b8c2cf...`): `full=0.398 [0.392, 0.404]`, **`strided_tail=0.360 [0.354, 0.367] nats/char`** (`0.5193 bpc`, 1-sample LCS `43c`, `26.0%` novel 16-grams, `parrot=False`).
     - `A2_20M` (`23,012,864` params, `34,058` steps, `289.2 min`, SHA `81331fcfcfc8f2e9...`): `full=0.363 [0.357, 0.369]`, **`strided_tail=0.323 [0.317, 0.329] nats/char`** (`0.4663 bpc`, 1-sample LCS `41c`, `25.6%` novel 16-grams, `parrot=False`).
     - `A2_80M` (`84,288,768` params, `34,058` steps, `13.01 hr`, SHA `141f432aa8e3c770...`): `full=0.337 [0.331, 0.343]`, **`strided_tail=0.295 [0.289, 0.301] nats/char`** (`0.4252 bpc`, 1-sample LCS `40c`, `23.3%` novel 16-grams, `parrot=False`).
-    - Remaining in 1.3: multi-pass Rungs `A3`/`A4` (`4` passes at `N* = 40M` and `2 N* = 80M`) and multi-pass `70.04M` `simplewiki` continuation (`0.20 -> 1.5–2.0` passes).
+    - Remaining in 1.3: multi-pass Rungs `A3`/`A4` (`A3_40M` live at Chunk 22/32 = `68.8%`, `6.05B / 8.80B` chars, `0.330 nats/char`; `A4_80M` queued next), independent NVIDIA CUDA `A2_80M` (`84.29M`, `cuda-tc`) 1-pass cross-check (`docs/PREDICTIONS.md` §5, Check 1 passed at `5.55e-17 nats/char` on `cuda-f64`, Check 2 training underway), and multi-pass `70.04M` `simplewiki` continuation (`0.20 -> 1.5–2.0` passes).
 - [ ] **1.4 Top-Level Zero-Arg DAG Memoization & ZIP64 `.npz` Archives** (`sel2metal`):
   - Memoize parameter-free shared tensor definitions per `IRGraph` in `src/lower.cpp` (`THESIS.md` Stage 3 item 2, accelerating `examples/teapot/teapot.sel` compile time).
   - Upgrade `src/npz.cpp` (`load_data_file` & `write_npz_uncompressed`) to emit/read ZIP64 extra fields automatically whenever an entry or archive exceeds `2^32 - 1` bytes, lifting `SEL2METAL_NPZ_MAX_PARAMS` past `150M` parameters.
@@ -172,3 +172,6 @@ Goal: bring machine-checked universal ($\forall$) proofs to `sel2metal`, `sel`, 
 - **2026-12-23**:
   - Merged `bigbabytalk` PR #31 (`feat/dream-step0`): pre-registered Dream-phase context distillation (`docs/DREAM.md`, `models/dream.sel`, `bigbabytalk/dream.py`, `docs/PREDICTIONS.md` §3, `50/50` unit tests) and Step 0 bias-controlled benchmark (`4.20M` null `+0.002`; `0.20`-pass `70.04M` `+0.026 [+0.007, +0.047] nats/c`, `+8.5 pp` behavioral gain over mismatched, stopping cleanly at the `+0.010` CI floor until multi-pass `70.04M` completes).
   - Completed all 4 single-pass `2.20B`-character runs of Ladder A **Rung `A2`** (`A2_80M` `84.29M` params finished at `0.295 [0.289, 0.301] nats/char` / `0.425 bpc`; 4-point `df = 1` `judge_a2` fit `E_inf = 0.259 nats/char` / `0.374 bpc`, `alpha = 0.414`, `RMSE = 0.0014`, recommending `N* = 40M`).
+- **2026-12-24**:
+  - Merged `sel2metal` PR #46 (closed C++20 NVRTC + CUDA Driver API runtime, `52.7M` live Tesla T4 GPU assertions across `206` forward/VJP graphs), `sel2metal` PR #48 (`64x64`/`32x32` register-tiled GEMM, per-tile block-exponent-scaled inline-PTX Tensor Core `wmma` `--backend cuda-tc` `4.50x` faster with zero `GradScaler`, 2D coalesced column reductions, and zero-stall fused multi-tensor `AdamW`/`clip`), `bigbabytalk` PR #39 (`sel2metal-cuda-*` backend wiring), and `sel` PR #51 (`README.md` + `docs/` extraction).
+  - Verified 9-backend Check 1 numerical parity on the `84,288,768`-weight `A2_80M_bpe` checkpoint (`cuda-f64` vs. `float64` NumPy `5.551e-17 nats/char`; `metal-df64 == cuda-df64` and `metal-f32 == cuda-f32` to all 15 printed digits; `cuda-tc` `1.145e-5`), advanced M3 Ultra `A3_40M` through Chunk 22/32 (`6.05B / 8.80B` chars = `68.8%`, `0.330 nats/char`), and launched the pre-registered independent CUDA `A2_80M` training cross-check (`docs/PREDICTIONS.md` §5).

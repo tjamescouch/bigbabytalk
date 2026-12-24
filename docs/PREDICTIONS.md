@@ -108,3 +108,18 @@ prediction commit precedes the receipt commit).
   - **Rung `A4_80M` (`84.29M`, `4` passes):** moving `84.29M` from `1` pass (`0.2947 nats/char` at `6.6` tokens/weight) to `4` passes (`26.5` tokens/weight) is predicted to reach **`0.270–0.285 nats/char`** (point prediction: **`0.278 nats/char` = `0.401 bpc`**).
   - **`PLAN.md` Rung `A4` decision gate (`ceiling_tol = 0.010 nats/char`):**
     - `judge_a3_a4(a2_rec_loss=0.3065, a3_loss=ell_A3, a4_loss=ell_A4, ceiling_tol=0.010)` confirms the `L = 128` 4-pass TinyStories knee if $\ell_{A3} - \ell_{A4} < 0.010\ \mathrm{nats/char}$ (or overfits). If $\ell_{A3} - \ell_{A4} \ge 0.010\ \mathrm{nats/char}$, we report `"STILL DESCENDING — TAKE ONE MORE RUNG"` honestly per `PLAN.md` (and upgrade `sel2metal` `.npz` I/O to ZIP64 for the `162.88M` `A4` rung).
+
+---
+
+## 5. Hardware & Compiler Cross-Check — `A2_80M` (`84.29M` weights) on NVIDIA CUDA vs. Apple Silicon Metal
+
+- **Date pre-registered:** `2026-12-24` (committed at the start of the live NVIDIA CUDA `A2_80M` training run following `sel2metal` PRs #46 & #48 and `bigbabytalk` PR #39).
+- **Goal:** verify that unmodified [`models/bpe.sel`](../models/bpe.sel) compiled through `sel2metal`'s closed C++20 CUDA code generator and NVRTC/Driver runtime (`src/cuda_codegen.cpp`, `src/cuda_runtime.cpp`) agrees numerically on a fixed `84,288,768`-parameter checkpoint **and** trains from scratch to the same `2.20B`-character holdout loss as Apple Silicon Metal (`src/msl_codegen.cpp`, `src/metal_runtime.mm`).
+- **Two-part protocol & pass gates:**
+  1. **Check 1 — Same-checkpoint cross-backend parity (`< 1e-10` in `fp64`):**
+     - Load the completed Mac Studio M3 Ultra `A2_80M_bpe` checkpoint (`84,288,768` weights, `step = 34,058`, `sha256 = 141f432aa8e3c770a09aef186062033c0f8b0f124e3bd96830565485acb303e0`) in full `float64` precision and score `loss` and `tail_loss` on `16` deterministic strided holdout windows (`L = 128, L2 = 64`) across `float64` NumPy (`bigbabytalk/reference.py`), `cpu-accelerate-f64`, `cpu-openblas-f64`, `metal-df64`, `metal-f32`, `cuda-f64`, `cuda-df64`, `cuda-f32`, and block-exponent-scaled Tensor Core `cuda-tc` (`wmma`).
+     - **Gate C1:** `|loss(cuda-f64) - loss(numpy-f64)| < 1e-10 nats/char` and `|loss(cuda-f32) - loss(metal-f32)| < 5e-6 nats/char`.
+  2. **Check 2 — Independent 1-pass (`2.20B`-character) training run from scratch:**
+     - Train `A2_80M` (`84,288,768` parameters, `L = 128, V = 4,096`) from scratch (`seed = 0`) for `1.0` full pass (`2,199,994,934` characters = `558.0M` BPE tokens) on an NVIDIA Tesla T4 (`15 GB` VRAM, `--backend cuda-tc`, `batch = 64`, token-matched `warmup = 4,000`, `68,115` steps, `lr = 4e-4`, `wd = 0.1`, `clip = 1.0`, cosine decay) against the identical SHA-256-verified `ts_bpe_full` token shards (`train.u16.bin`, `hold.u16.bin`, `bpe.json`).
+     - Because `batch = 64` vs. `batch = 128` and block-scaled Tensor Core `FP16 -> FP32` `wmma` vs. Metal `FP32` `simdgroup_matrix` follow distinct floating-point trajectories over `> 34,000` AdamW updates, step-by-step weights are expected to diverge; no bitwise weight match during training is predicted.
+     - **Gate C2:** on the full `2,081`-window `float64` NumPy holdout referee at `2.20B` characters, final strided-tail loss satisfies **`|tail_loss(CUDA) - tail_loss(Metal M3 Ultra)| <= 0.006 nats/char`** (~`1.5x` the `±0.0038` 95% holdout bootstrap half-width around `0.2947 nats/char`), **and** `audit_samples` passes (`is_parrot == False`, `LCS < 48` characters across all `2.19B` training characters).
