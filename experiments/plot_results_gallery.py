@@ -543,10 +543,19 @@ def render_ladder_a2_prelim_figure(
     )
 
     # Verified 4-point `df = 1` power-law fit (`judge_a2` in `A2_bpe_summary.json`)
+    # plus `0.21..0.28` asymptote sensitivity band across N definitions (total vs core) & 0.003 jitter
     e_inf_4pt = 0.25920061561191393
     coeff_a_4pt = 68.93825264685982
     alpha_4pt = 0.4136643229600063
     y_4pt = e_inf_4pt + coeff_a_4pt * (xs ** (-alpha_4pt))
+    ax2.axhspan(
+        0.215,
+        0.282,
+        color="#fef3c7",
+        alpha=0.55,
+        zorder=0,
+        label="E_inf sensitivity band (~0.21–0.28: core vs total N & jitter)",
+    )
     ax2.plot(
         xs,
         y_4pt,
@@ -554,23 +563,23 @@ def render_ladder_a2_prelim_figure(
         color="#0f766e",
         lw=1.9,
         zorder=4,
-        label="4-pt fit (df = 1: 0.259 + 68.9 * N^-0.414, RMSE 0.0014)",
+        label="4-pt total-N curve (df = 1: 0.259 + 68.9 * N^-0.414)",
     )
     ax2.axhline(
         e_inf_4pt,
         color="#0f766e",
-        lw=1.0,
+        lw=0.95,
         ls="-.",
-        alpha=0.80,
+        alpha=0.75,
         zorder=2,
     )
     ax2.text(
         2.35e6,
-        e_inf_4pt - 0.008,
-        "1-pass L=128 4-pt asymptote: 0.259 nats/c (0.374 bpc, df = 1)",
-        fontsize=6.95,
+        0.213,
+        "1-pass L=128 E_inf ~ 0.21–0.28 nats/c (0.215 core N .. 0.259 total N, df = 1)",
+        fontsize=6.75,
         va="top",
-        color="#115e59",
+        color="#78350f",
     )
 
     # Fixed-N data scaling stack at N = 2.93M (`A0 -> A1 -> A2_1M4`)
@@ -622,18 +631,18 @@ def render_ladder_a2_prelim_figure(
 
     ax2.set_xscale("log")
     ax2.set_xlim(2.1e6, 1.18e8)
-    ax2.set_ylim(0.218, 0.89)
-    ax2.set_xlabel("Parameters N in models/bpe.sel (log scale, V = 4,096)", fontsize=8.9)
+    ax2.set_ylim(0.192, 0.89)
+    ax2.set_xlabel("Total parameters N in models/bpe.sel (log scale, V = 4,096)", fontsize=8.9)
     ax2.set_ylabel("Full-holdout strided tail (nats / char)", fontsize=8.9)
     ax2.set_title(
-        "2. All four 1-pass A2 sizes & df = 1 fit (A3/A4 multi-pass pending)",
+        "2. Four 1-pass A2 sizes & E_inf ~ 0.21–0.28 band (df = 1)",
         fontsize=9.35,
         fontweight="bold",
         loc="left",
         pad=8,
     )
     ax2.grid(True, which="both", alpha=0.22)
-    ax2.legend(loc="upper right", fontsize=6.7, framealpha=0.95)
+    ax2.legend(loc="upper right", fontsize=6.55, framealpha=0.95)
 
     ax2_bpc = ax2.twinx()
     y0, y1 = ax2.get_ylim()
