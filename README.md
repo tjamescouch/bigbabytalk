@@ -5,7 +5,7 @@ sixteen characters of context, and `255 KB` of stories; it scores `1.497` nats
 per character (single run). `bigbabytalk` asks how far that same idea goes: a
 transformer whose entire definition is an `@` (`argmin`) on one page of
 [Selection Calculus (`sel`)](https://github.com/tjamescouch/sel), compiled to
-Apple Silicon Metal compute shaders by
+Apple Silicon Metal and NVIDIA CUDA compute kernels by
 [`sel2metal`](https://github.com/tjamescouch/sel2metal) across the `2.23 GB`
 (`2.19 billion` characters, `2.72 million` stories)
 [TinyStories](https://arxiv.org/abs/2305.07759) corpus—and separately onto
@@ -96,7 +96,7 @@ TinyStories prose and dialogue corpora are kept on separate tracks:
 | | What it shows |
 | --- | --- |
 | [`results/tokenizer/`](results/tokenizer/README.md) | [`models/char.sel`](models/char.sel) vs. [`models/bpe.sel`](models/bpe.sel) at equal optimizer steps (`2.41–3.94` chars/token); equal-weight and equal-context controls pending |
-| [`results/ladder/`](results/ladder/README.md) | Ladder A on `2.23 GB` TinyStories: `4` single-pass `A2` sizes drop from `0.406` to `0.295 nats/char` (`0.294` on official `valid`; 1-pass `L = 128` asymptote `~0.21–0.28` across core vs. total $N$), with 4-pass `A3_40M` live at `31%` |
+| [`results/ladder/`](results/ladder/README.md) | Ladder A on `2.23 GB` TinyStories: `4` single-pass `A2` sizes drop from `0.406` to `0.295 nats/char` (`0.294` on official `valid`; 1-pass `L = 128` asymptote `~0.21–0.28`), with 4-pass `A3_40M` live at `69%` (`0.330`), `5.55e-17` `cuda-f64` parity on `84.3M` `A2_80M`, and an independent CUDA `A2_80M` training cross-check underway |
 | [`results/prototyping/`](results/prototyping/README.md) | 12 published transformer variants (`ALiBi`, `RMSNorm`, `ReLU^2`, `SwiGLU`, tied `codec`, `>>` WSD) across 55 M3 Ultra Metal runs (`3 seeds` on key variants) with zero C++ compiler edits |
 | [`results/epochs/`](results/epochs/README.md) | Single-run comparison of `2.41` passes on `400 MB` (`0.424 nats/char`) vs. `45.2` passes on `22.5 MB` (`0.479 nats/char`, `2,167,552` weights), plus unseen-split LZ77 evidence from two replies |
 | [`results/plays/`](results/plays/README.md) | `113` `CC0-1.0` Standard Ebooks prose plays (pre-1929 US public domain): `val` minimum `1.165 nats/char` at `2.71x` passes (single run) and greedy LZ77 splice analysis of three REPL turns |
@@ -113,7 +113,7 @@ and [`docs/`](docs/) for [`PLAN.md`](docs/PLAN.md),
 ## What is checked
 
 - **Held-out isolation:** all `297` stories from `babytalk/corpus.txt` are hashed and dropped before sharding TinyStories; plays and conversation trees split at whole-play and whole-tree boundaries.
-- **Independent `float64` forward pass:** pure NumPy (`bigbabytalk/reference.py`) re-evaluates saved checkpoints within `< 3e-7 nats/char` of Metal `f32` (`< 2e-14` against `metal-df64`).
+- **Independent `float64` forward pass:** pure NumPy (`bigbabytalk/reference.py`) re-evaluates saved checkpoints within `< 3e-7 nats/char` of Metal and CUDA `f32` (`< 2e-14` against `metal-df64` and `cuda-df64`; `5.55e-17` against `cuda-f64` on `84.29M` `A2_80M`).
 - **Verbatim overlap checks:** Ladder A verify reports longest shared character runs across all `2.19B` training characters (`bigbabytalk/memorization.py`), and dialogue studies report greedy LZ77 splice factorizations (`bigbabytalk/provenance.py`).
 - **Zero redistributed data:** third-party text, BPE vocabularies, binary shards, and `.npz` checkpoints are gitignored and built locally in `~/.cache/sel/` and `artifacts/`.
 

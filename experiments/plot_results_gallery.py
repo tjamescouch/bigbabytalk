@@ -1259,7 +1259,7 @@ def render_ladder_a3_prelim_figure(
         (2.199995, 0.290158),
     ]
 
-    # Verified M3 Ultra `A3_40M` in-loop (`128`-window) trajectory through Chunk 10 / 32 (`step 42,580`)
+    # Verified M3 Ultra `A3_40M` in-loop (`128`-window) trajectory through Chunk 22 / 32 (`step 93,676`)
     a3_40m_traj = [
         (0.275048, 0.436313, 4.998082e-4),
         (0.550096, 0.392005, 4.977568e-4),
@@ -1271,10 +1271,26 @@ def render_ladder_a3_prelim_figure(
         (2.200383, 0.352286, 4.409289e-4),
         (2.475430, 0.349454, 4.249243e-4),
         (2.750478, 0.349290, 4.074210e-4),
+        (3.025526, 0.348679, 3.885938e-4),
+        (3.300574, 0.347222, 3.686309e-4),
+        (3.575622, 0.344017, 3.477321e-4),
+        (3.850669, 0.342213, 3.261061e-4),
+        (4.125717, 0.337497, 3.039692e-4),
+        (4.400765, 0.336351, 2.815427e-4),
+        (4.675813, 0.338809, 2.590508e-4),
+        (4.950861, 0.335310, 2.367183e-4),
+        (5.225908, 0.337532, 2.147685e-4),
+        (5.500956, 0.331740, 1.934209e-4),
+        (5.776004, 0.329883, 1.728889e-4),
+        (6.051052, 0.329996, 1.533776e-4),
     ]
-    step_a3 = 42580
-    elapsed_h = 35706.42 / 3600.0
+    step_a3 = 93676
+    elapsed_h = 79005.37 / 3600.0
 
+    a2_80m_cuda_traj: list[tuple[float, float]] = [
+        (0.006460, 1.460224),
+    ]
+    step_cuda = 200
     if live_ckpt_root is not None:
         latest_p = live_ckpt_root / "A3_40M_bpe" / "latest.json"
         if latest_p.exists():
@@ -1293,6 +1309,22 @@ def render_ladder_a3_prelim_figure(
                         elapsed_h = float(hist[-1].get("elapsed_s", elapsed_h * 3600.0)) / 3600.0
             except Exception:
                 pass
+        cuda_p = live_ckpt_root / "A2_80M_bpe_cuda" / "latest.json"
+        if cuda_p.exists():
+            try:
+                c_meta = json.loads(cuda_p.read_text(encoding="utf-8"))
+                c_step_p = live_ckpt_root / "A2_80M_bpe_cuda" / str(c_meta.get("latest", ""))
+                if c_step_p.exists():
+                    c_data = json.loads(c_step_p.read_text(encoding="utf-8"))
+                    c_hist = c_data.get("history", [])
+                    if c_hist:
+                        a2_80m_cuda_traj = [
+                            (float(h["chars_seen"]) / 1e9, float(h["tail_loss"]))
+                            for h in c_hist
+                        ]
+                        step_cuda = int(c_data.get("step", 0))
+            except Exception:
+                pass
 
     n_chunks = len(a3_40m_traj)
     c_last, l_last, lr_last = a3_40m_traj[-1]
@@ -1304,9 +1336,12 @@ def render_ladder_a3_prelim_figure(
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 5.35), dpi=180)
     fig.patch.set_facecolor("white")
 
-    # Left panel: active zoom across Pass 1 -> Pass 2 (no general-English Shannon line)
-    ax1.axvline(2.20, color="#94a3b8", lw=1.0, ls=":")
-    ax1.text(2.24, 0.302, "Pass 1 -> Pass 2\n(2.20B c)", fontsize=6.9, ha="left", va="bottom", color="#475569")
+    # Left panel: active zoom across Passes 1–3 (no general-English Shannon line)
+    for p_idx in (1, 2, 3):
+        xp = 2.20 * p_idx
+        if xp < x_zoom_max - 0.05:
+            ax1.axvline(xp, color="#94a3b8", lw=1.0, ls=":")
+            ax1.text(xp - 0.05, 0.605 if p_idx == 1 else 0.435, f"Pass {p_idx} -> {p_idx + 1}\n({xp:.2f}B c)", fontsize=6.7, ha="right", va="top", color="#475569")
 
     ax1.plot([p[0] for p in a2_1m4_traj], [p[1] for p in a2_1m4_traj], "o-", color="#3b82f6", lw=1.7, ms=3.8, alpha=0.85, label="A2_1M4 (2.93M, 1-pass -> 0.406)")
     ax1.plot([p[0] for p in a2_5m_traj], [p[1] for p in a2_5m_traj], "s-", color="#0f766e", lw=1.8, ms=3.9, alpha=0.85, label="A2_5M (6.86M, 1-pass -> 0.360)")
@@ -1322,6 +1357,19 @@ def render_ladder_a3_prelim_figure(
         zorder=8,
         label=f"A3_40M in progress (44.63M, {cur_passes:.2f}x passes: {l_last:.3f})",
     )
+    if a2_80m_cuda_traj:
+        ax1.plot(
+            [p[0] for p in a2_80m_cuda_traj],
+            [min(0.618, p[1]) for p in a2_80m_cuda_traj],
+            "P-",
+            color="#059669",
+            lw=2.4,
+            ms=7.2,
+            markeredgecolor="#064e3b",
+            markeredgewidth=0.6,
+            zorder=9,
+            label=f"A2_80M CUDA cross-check (84.29M, step {step_cuda:,}: {a2_80m_cuda_traj[-1][1]:.3f})",
+        )
 
     ax1.annotate(
         f"In-progress A3_40M (Chunk {n_chunks}/32, step {step_a3:,}):\n"
@@ -1392,6 +1440,19 @@ def render_ladder_a3_prelim_figure(
         zorder=7,
         label=f"A3_40M live ({n_chunks}/32 chunks, {elapsed_h:.1f}h elapsed)",
     )
+    if a2_80m_cuda_traj:
+        ax2.plot(
+            [p[0] for p in a2_80m_cuda_traj],
+            [min(0.618, p[1]) for p in a2_80m_cuda_traj],
+            "P-",
+            color="#059669",
+            lw=2.3,
+            ms=7.0,
+            markeredgecolor="#064e3b",
+            markeredgewidth=0.6,
+            zorder=8,
+            label=f"A2_80M CUDA live (step {step_cuda:,})",
+        )
 
     ax2_lr = ax2.twinx()
     steps_1p = np.linspace(1, 34058, 250)

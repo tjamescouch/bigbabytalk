@@ -54,7 +54,8 @@ variance (`seed = 0` single run per neural row):
 | A2 · `A2_5M` (`bpe.sel`, 1 pass) | `6.86M` / `4.76M` | 505 c | `2.20B` (`81`) | `0.360 [0.354, 0.367]` | `0.398` | `0.359 [0.353, 0.365]` | 0.519 |
 | A2 · `A2_20M` (`bpe.sel`, 1 pass) | `23.01M` / `19.34M` | 505 c | `2.20B` (`24`) | `0.323 [0.317, 0.329]` | `0.363` | `0.322 [0.316, 0.328]` | 0.466 |
 | A2 · `A2_80M` (`bpe.sel`, 1 pass) | `84.29M` / `78.00M` | 505 c | `2.20B` (`6.6`) | `0.295 [0.289, 0.301]` | `0.337` | `0.294 [0.289, 0.300]` | 0.425 |
-| *A3 · `A3_40M` (live @ 31% of 4p, `128`w)* | *`44.63M` / `39.92M`* | *505 c* | *`2.75B / 8.8B` (`15.6`)* | *`0.349` (`lr 4.07e-4`)* | *`0.394`* | *running* | *`0.504`* |
+| *A2 · `A2_80M` (NVIDIA CUDA cross-check, live)* | *`84.29M` / `78.00M`* | *505 c* | *`6.5M / 2.20B` (`B=64`, `cuda-tc`)* | *`1.460` (`step 200`, Gate `±0.006`)* | *`1.471`* | *pending* | *`2.107`* |
+| *A3 · `A3_40M` (live @ 69% of 4p, `128`w)* | *`44.63M` / `39.92M`* | *505 c* | *`6.05B / 8.8B` (`34.4`)* | *`0.330` (`lr 1.53e-4`)* | *`0.376`* | *running* | *`0.476`* |
 
 - **Paired per-window differences across `A2`:** because all four models score
   the exact same `2,081` holdout windows, their per-story difficulty cancels in
@@ -177,25 +178,69 @@ size (`A4_80M`, `84.29M` total / `78.00M` core weights, matching `A2_80M`) for
 **four passes** (`8.80B` characters = `136,232` steps at $B = 128, L = 128$,
 lifting `44.63M` to `50.0` tokens/weight and `84.29M` to `26.5` tokens/weight):
 
-<img src="a3_prelim.png" width="880" alt="Ladder A Rung A3_40M preliminary 4-pass trajectory (Chunk 10 of 32, 2.75B of 8.80B chars) vs. completed 1-pass A2 curves and cosine LR schedule">
+<img src="a3_prelim.png" width="880" alt="Ladder A Rung A3_40M preliminary 4-pass trajectory (Chunk 22 of 32, 6.05B of 8.80B chars) vs. completed 1-pass A2 curves and cosine LR schedule">
 
 | Rung (`L = 128`, `4.0` passes = `8.80B` c) | Total / core $N$ | Progress (`steps`) | Chars read (`passes`) | Current LR (`% peak`) | In-loop `128`w tail ($\mathrm{nats/c}$) | Pre-registered `8.80B` c target (`PREDICTIONS.md` §4) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| *`A3_40M` (live, Chunk 10/32)* | `44.63M` / `39.92M` | `42,580 / 136,232` (`31.3%`) | `2.75B / 8.80B` (`1.25x`) | `4.07e-4` (`81.5%`) | `0.349` (`0.504 bpc`) | `0.278–0.292` (point `0.285`, `2,081`w `float64`) |
+| *`A3_40M` (live, Chunk 22/32)* | `44.63M` / `39.92M` | `93,676 / 136,232` (`68.8%`) | `6.05B / 8.80B` (`2.75x`) | `1.53e-4` (`30.7%`) | `0.330` (`0.476 bpc`, best `0.3299`) | `0.278–0.292` (point `0.285`, `2,081`w `float64`) |
 | *`A4_80M` (queued next)* | `84.29M` / `78.00M` | `0 / 136,232` (`0.0%`) | `0.00B / 8.80B` (`0.00x`) | `4.00e-4` *(peak)* | *queued after `A3_40M`* | `0.270–0.285` (point `0.278`; `< 0.010` gain gate) |
 
-At `2.75B` characters (`1.25` passes), `A3_40M`'s 4-pass cosine schedule is still
-at `81.5%` of peak learning rate (`4.07e-4`, over `10x` hotter than `A2_80M`'s
-fully cooled `4.0e-5` exit at `2.20B` chars); its cooldown sweep occurs across
-Passes 2–4, so no multi-pass conclusion is claimed while `A3_40M` and `A4_80M`
-are in flight.
+Entering the final quarter of Pass 3 (`6.05B / 8.80B` characters, `34.4`
+tokens/weight), `A3_40M` has cooled from `81.5%` to `30.7%` of peak learning
+rate (`1.53e-4`, still `3.8x` above its `5.0e-5` terminal floor) and dropped
+from `0.349` to `0.330` nats/char (`held - train` gap `+0.0018` nats/char). Its
+final Pass-4 cosine cooldown remains ahead, so no multi-pass conclusion is
+claimed while `A3_40M` and `A4_80M` are in flight.
+
+## 5. Hardware & compiler cross-check: Apple M3 Ultra Metal vs. NVIDIA CUDA (in progress)
+
+Following `sel2metal`'s closed C++20 NVRTC/Driver CUDA runtime and block-scaled
+inline-PTX Tensor Core `wmma` additions (`sel2metal` PRs #46 & #48; `bigbabytalk`
+PR #39), we pre-registered a two-part cross-check on `A2_80M` (`84,288,768`
+weights, unmodified [`models/bpe.sel`](../../models/bpe.sel);
+[`docs/PREDICTIONS.md` §5](../../docs/PREDICTIONS.md)):
+
+1. **Check 1 — Same-checkpoint 9-backend parity (verified, `< 1e-10` `fp64` gate passed at `5.55e-17`):**
+   Evaluating the completed Mac Studio `A2_80M_bpe` checkpoint
+   (`sha256 = 141f432aa8e3c770...`) across `16` deterministic strided holdout
+   windows (`L = 128, L2 = 64`) on both Apple M3 Ultra (macOS) and NVIDIA Tesla
+   T4 (Linux, CUDA 13.0):
+
+   | Host & `sel2metal` backend | Precision / kernel path | Full window ($\mathrm{nats/c}$) | Strided tail ($\mathrm{nats/c}$) | `|Δ tail|` vs. `float64` NumPy |
+   | --- | --- | ---: | ---: | ---: |
+   | Pure Python / NumPy referee | IEEE `float64` (`reference.py`) | `0.361147446739612` | `0.317923631182796` | `0.000e+00` *(ref)* |
+   | Apple M3 Ultra · `--backend cpu` | `cpu-accelerate-f64` | `0.361147446739612` | `0.317923631182796` | `< 1.0e-16` |
+   | Linux x86_64 · `--backend cpu` | `cpu-openblas-f64` | `0.361147446739613` | `0.317923631182796` | `5.551e-17` |
+   | **NVIDIA Tesla T4 · `--backend cuda-f64`** | **Native CUDA `double` (`32x32` tiled)** | **`0.361147446739612`** | **`0.317923631182796`** | **`5.551e-17`** |
+   | Apple M3 Ultra · `--backend metal-df64` | Metal `df64` (`two_sum` + `fma`) | `0.361147446739611` | `0.317923631182794` | `1.332e-15` |
+   | **NVIDIA Tesla T4 · `--backend cuda-df64`** | **CUDA `df64` (`two_sum` + `fmaf`)** | **`0.361147446739611`** | **`0.317923631182794`** | **`1.332e-15`** |
+   | Apple M3 Ultra · `--backend metal-f32` | Metal `float` (`simdgroup_float8x8`) | `0.361147344112396` | `0.317923516035080` | `1.151e-07` |
+   | **NVIDIA Tesla T4 · `--backend cuda-f32`** | **CUDA `float` (`64x64` reg-tiled)** | **`0.361147344112396`** | **`0.317923516035080`** | **`1.151e-07`** |
+   | **NVIDIA Tesla T4 · `--backend cuda-tc`** | **Block-scaled Tensor Core `wmma` (`FP16->FP32`)** | **`0.361148506402969`** | **`0.317935079336166`** | **`1.145e-05`** |
+
+   Across all `84,288,768` weights and `11` transformer blocks, `metal-f32` and
+   `cuda-f32` agree to all `15` printed decimal digits, `metal-df64` and
+   `cuda-df64` agree to all `15` printed decimal digits, and `cuda-f64` matches
+   the `float64` NumPy referee within `5.55e-17` nats/char.
+2. **Check 2 — Independent 1-pass (`2.20B`-character) CUDA training run from scratch (started, in progress):**
+   An independent `A2_80M` (`84.29M` weights) run from `seed = 0` on the same
+   SHA-256-verified `ts_bpe_full` shards is underway on an NVIDIA Tesla T4
+   (`15 GB` VRAM, `--backend cuda-tc`, `batch = 64` to fit within `15 GB`,
+   token-matched `warmup = 4,000`, `68,116` steps = `2.20B` chars at `~1.79 s/step`,
+   live past `step 200` / `6.46M` chars at `1.460` nats/char and plotted on the
+   same character axis in `a3_prelim.png` above). Because `T4` is a `70W` inference
+   card (`sm_75`), its `ms/step` does not represent `A100`/`H100` throughput, and
+   final training equivalence is withheld until the run completes and is scored
+   against the pre-registered `±0.006` nats/char `2,081`-window holdout gate.
 
 ## Checks & remaining open controls
 
 - **Verified today:** `297` `babytalk` leak hashes excluded (`86` removed); **zero**
   exact story-hash duplicates between the `650` holdout stories and `2,716,759`
-  training stories; `< 3e-7` nats/char parity between Metal `f32` and `float64`
-  NumPy across `2,081` internal and `2,075` official `valid` windows; `20`-story
+  training stories; `< 3e-7` nats/char parity between Metal/CUDA `f32` and `float64`
+  NumPy across `2,081` internal and `2,075` official `valid` windows (plus
+  `5.55e-17` `cuda-f64`, `1.33e-15` `metal-df64`/`cuda-df64`, and `1.15e-5`
+  block-scaled `cuda-tc` parity on the `84.29M` `A2_80M` checkpoint); `20`-story
   holdout baseline for `2.19B`-char `LCS` (`79.1 ± 22.6c`) and 16-gram novelty
   (`7.2 ± 8.5%`).
 - **Still open before claiming an unbounded TinyStories floor:** (1) completing
