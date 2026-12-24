@@ -107,7 +107,8 @@ TinyStories prose and dialogue corpora are kept on separate tracks:
 See [`models/README.md`](models/README.md) for all five `.sel` programs,
 [`experiments/README.md`](experiments/README.md) for sweep and REPL harnesses,
 and [`docs/`](docs/) for [`PLAN.md`](docs/PLAN.md),
-[`DREAM.md`](docs/DREAM.md), [`DATA_LOADERS.md`](docs/DATA_LOADERS.md), and [`WORKPLAN.md`](docs/WORKPLAN.md).
+[`DISTRIBUTED.md`](docs/DISTRIBUTED.md), [`DREAM.md`](docs/DREAM.md),
+[`DATA_LOADERS.md`](docs/DATA_LOADERS.md), and [`WORKPLAN.md`](docs/WORKPLAN.md).
 
 ## What is checked
 

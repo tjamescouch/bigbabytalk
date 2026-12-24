@@ -80,6 +80,10 @@ Goal: close `sel2metal` `THESIS.md` Stage 3 performance items and `bigbabytalk` 
 - [ ] **1.4 Top-Level Zero-Arg DAG Memoization & ZIP64 `.npz` Archives** (`sel2metal`):
   - Memoize parameter-free shared tensor definitions per `IRGraph` in `src/lower.cpp` (`THESIS.md` Stage 3 item 2, accelerating `examples/teapot/teapot.sel` compile time).
   - Upgrade `src/npz.cpp` (`load_data_file` & `write_npz_uncompressed`) to emit/read ZIP64 extra fields automatically whenever an entry or archive exceeds `2^32 - 1` bytes, lifting `SEL2METAL_NPZ_MAX_PARAMS` past `150M` parameters.
+- [ ] **1.5 Distributed Low-Communication Training ("Village Mode" / DiLoCo — [`docs/DISTRIBUTED.md`](DISTRIBUTED.md))** (`bigbabytalk`):
+  - **D0 (Single-node simulator & parity gate):** implement `bigbabytalk/diloco.py` (`OuterNesterovOptimizer`, persistent per-worker inner `AdamW` moments `m_k`/`v_k`, `fp16` delta compression with error feedback, and `K = 4` virtual-island convergence + planted-bug tests in `tests/test_diloco.py`) with zero `.sel` or `sel2metal` C++ networking changes.
+  - **D1 (2-node LAN / Tailscale fault-tolerant pilot):** `diloco-coordinator` / `diloco-worker` HTTP/Tailscale outer sync (`H = 200..500` inner steps, `~169 MB` `fp16` delta every `~7 min` at `84M`), verified under mid-chunk `kill -9` + `--resume` and coordinator `Dte` rollback guard.
+  - **D2 (`K = 4..16` Mac Studio swarm & Ladder B entry):** combine with trapezoidal WSD trunks, `~/sel-data` SHA-verified shard partitions (`docs/DATA_LOADERS.md`), and ZIP64 `.npz` (`1.4`) to scale permissive `L = 384` `r2_08` pretraining and Ladder B (`300M–900M`).
 
 ## Phase 2 — Formal Verification Roadmap (`sel2rtl`-Grade Universal Proofs)
 

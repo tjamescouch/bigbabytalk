@@ -86,7 +86,7 @@ without the first three.
 | **A GPU run, tested** | all published timings are CPU | A2 in hours, not weeks |
 | Half precision (bfloat16) | float64 or float32 only | the 40%-of-peak assumption |
 | AdamW, gradient clipping | Adam and SGD with warm-up and cosine decay. A step rule can be written in sel | stable runs above about 20M |
-| More than one device | none | anything past one GPU: all of B |
+| **More than one device** | single-GPU `sel2metal` chunks today; multi-node DiLoCo design specified in [`docs/DISTRIBUTED.md`](DISTRIBUTED.md) | anything past one GPU: fast `A4` / `70M+` sweeps ("Village Mode") and all of B |
 | Streaming data | the whole corpus sits in memory | B |
 
 Two rules while closing them:
@@ -98,7 +98,7 @@ Two rules while closing them:
 
 ## Ladder B: only if A earns it
 
-Entry condition: A4 is done, two or more devices work, and a run has survived
+Entry condition: A4 is done, two or more devices work ([`docs/DISTRIBUTED.md`](DISTRIBUTED.md)), and a run has survived
 being killed and resumed.
 
 | step | budget | size it buys | question it answers |
