@@ -246,7 +246,7 @@ class _Sel2MetalGrpoRunner:
 
         X_v = np.asarray(X_val, dtype=np.int32)
         Y_v = np.asarray(Y_val, dtype=np.int32)
-        if self.s2m_backend.startswith("metal"):
+        if self.s2m_backend.startswith(("metal", "cuda")):
             ev_cap = sel2metal_gpu_eval_windows(self.n_params, spec.batch, len(X_v))
             if len(X_v) > ev_cap:
                 idx = np.linspace(0, len(X_v) - 1, ev_cap, dtype=np.int64)
@@ -255,7 +255,7 @@ class _Sel2MetalGrpoRunner:
         self.X_val = X_v
         self.Y_val = Y_v
 
-        st_dt = np.float32 if self.s2m_backend == "metal-f32" else np.float64
+        st_dt = np.float32 if self.s2m_backend in ("metal-f32", "cuda-f32") else np.float64
         self.state_dtype = st_dt
         opt_m = opt_m or {}
         opt_v = opt_v or {}
