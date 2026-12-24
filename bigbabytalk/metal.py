@@ -102,7 +102,12 @@ def _resolve_candidate_binary(candidate: str | Path) -> Path | None:
     if p.is_file() and os.access(p, os.X_OK):
         return p.resolve()
     if p.is_dir():
-        for rel in (Path("build") / "sel2metal", Path("sel2metal")):
+        for rel in (
+            Path("build") / "sel2metal",
+            Path("build-cuda") / "sel2metal",
+            Path("build-portable") / "sel2metal",
+            Path("sel2metal"),
+        ):
             sub = p / rel
             if sub.is_file() and os.access(sub, os.X_OK):
                 return sub.resolve()
@@ -162,10 +167,26 @@ def sel2metal_info(binary: str | Path | None = None) -> dict[str, str]:
         check=True,
     )
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    metal_gpu = ""
+    cuda_gpu = ""
+    for ln in lines[1:]:
+        low = ln.lower()
+        if low.startswith("metal gpu"):
+            metal_gpu = ln
+        elif low.startswith("cuda gpu"):
+            cuda_gpu = ln
+    if "yes" in metal_gpu.lower():
+        active_gpu = metal_gpu
+    elif "yes" in cuda_gpu.lower():
+        active_gpu = cuda_gpu
+    else:
+        active_gpu = " ; ".join(lines[1:]) if len(lines) > 1 else ""
     return {
         "binary": str(exe),
         "version": lines[0] if lines else "sel2metal",
-        "gpu": lines[1] if len(lines) > 1 else "",
+        "gpu": active_gpu,
+        "metal_gpu": metal_gpu,
+        "cuda_gpu": cuda_gpu,
     }
 
 
@@ -182,13 +203,24 @@ def parse_sel2metal_backend_flag(backend: str) -> str:
         "sel2metal-df64": "metal-df64",
         "metal-df64": "metal-df64",
         "df64": "metal-df64",
+        "sel2metal-cuda-f32": "cuda-f32",
+        "cuda-f32": "cuda-f32",
+        "cuda": "cuda-f32",
+        "sel2metal-cuda-tc": "cuda-tc",
+        "cuda-tc": "cuda-tc",
+        "cuda-tensorcore": "cuda-tc",
+        "sel2metal-cuda-df64": "cuda-df64",
+        "cuda-df64": "cuda-df64",
+        "sel2metal-cuda-f64": "cuda-f64",
+        "cuda-f64": "cuda-f64",
         "sel2metal-cpu": "cpu",
         "cpu": "cpu",
     }
     if key in mapping:
         return mapping[key]
     raise ValueError(
-        f"Unknown sel2metal backend {backend!r}; expected auto, metal-f32, metal-df64, or cpu"
+        f"Unknown sel2metal backend {backend!r}; expected auto, metal-f32, metal-df64, "
+        "cuda-tc, cuda-f32, cuda-df64, cuda-f64, or cpu"
     )
 
 

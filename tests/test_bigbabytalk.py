@@ -2065,6 +2065,84 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         for k in p0:
             np.testing.assert_allclose(exported[k], p0[k], atol=1e-7)
 
+    def test_sel2metal_cuda_backend_parsing_and_multi_line_gpu_detection(self) -> None:
+        """Verify `sel2metal` CUDA backend aliases (`cuda-f32`, `cuda-df64`, `cuda-f64`)
+        and multi-line `sel2metal info` (`Metal GPU: no` + `CUDA GPU: yes`) detection."""
+        from unittest import mock
+        from bigbabytalk.chat import _Sel2MetalChunkRunner, detect_best_backend, init_r2_08_params
+        from bigbabytalk.metal import parse_sel2metal_backend_flag, sel2metal_info
+
+        self.assertEqual(parse_sel2metal_backend_flag("sel2metal-cuda-tc"), "cuda-tc")
+        self.assertEqual(parse_sel2metal_backend_flag("cuda-tc"), "cuda-tc")
+        self.assertEqual(parse_sel2metal_backend_flag("cuda-tensorcore"), "cuda-tc")
+        self.assertEqual(parse_sel2metal_backend_flag("sel2metal-cuda-f32"), "cuda-f32")
+        self.assertEqual(parse_sel2metal_backend_flag("cuda-f32"), "cuda-f32")
+        self.assertEqual(parse_sel2metal_backend_flag("cuda"), "cuda-f32")
+        self.assertEqual(parse_sel2metal_backend_flag("sel2metal-cuda-df64"), "cuda-df64")
+        self.assertEqual(parse_sel2metal_backend_flag("cuda-df64"), "cuda-df64")
+        self.assertEqual(parse_sel2metal_backend_flag("sel2metal-cuda-f64"), "cuda-f64")
+        self.assertEqual(parse_sel2metal_backend_flag("cuda-f64"), "cuda-f64")
+
+        fake_stdout = (
+            "sel2metal 0.2.0 (C++20, portable CUDA Driver/NVRTC + OpenBLAS build)\n"
+            "Codegen targets: metal (df64, f32), cuda (f64, f32, df64)\n"
+            "Metal GPU available: no (none: built in portable mode)\n"
+            "CUDA GPU available:  yes (Tesla T4)\n"
+        )
+        fake_proc = mock.Mock(stdout=fake_stdout)
+        with (
+            mock.patch("bigbabytalk.metal.find_sel2metal", return_value=Path("/usr/bin/true")),
+            mock.patch("bigbabytalk.metal.subprocess.run", return_value=fake_proc),
+            mock.patch("bigbabytalk.chat.has_sel2metal", return_value=True),
+        ):
+            info = sel2metal_info()
+            self.assertIn("yes", info["cuda_gpu"].lower())
+            self.assertIn("no", info["metal_gpu"].lower())
+            self.assertEqual(info["gpu"], "CUDA GPU available:  yes (Tesla T4)")
+            self.assertEqual(detect_best_backend("auto"), ("sel2metal", "cuda-f32"))
+            self.assertEqual(detect_best_backend("cuda-tc"), ("sel2metal", "cuda-tc"))
+            self.assertEqual(detect_best_backend("cuda-f32"), ("sel2metal", "cuda-f32"))
+            self.assertEqual(detect_best_backend("sel2metal-cuda-f64"), ("sel2metal", "cuda-f64"))
+            with self.assertRaises(RuntimeError):
+                detect_best_backend("metal-f32")
+
+        small_spec = replace(get_rung("tiny"), L=8, DM=16, DK=8, NH=2, DH=32, NL=1, batch=2)
+        p0 = init_r2_08_params(small_spec, 32, seed=3)
+        X_v = np.zeros((4, 8), dtype=np.int32)
+        clen = np.ones((32,), dtype=np.float64)
+        r_cu32 = _Sel2MetalChunkRunner(
+            exe=Path("/usr/bin/true"),
+            s2m_backend="cuda-f32",
+            sel_path=Path("/tmp/dummy.sel"),
+            spec=small_spec,
+            vocab_size=32,
+            clen=clen,
+            X_val=X_v,
+            Y_val=X_v,
+            params=p0,
+            opt_m={},
+            opt_v={},
+            cur_step=0,
+            seed=0,
+        )
+        r_cu64 = _Sel2MetalChunkRunner(
+            exe=Path("/usr/bin/true"),
+            s2m_backend="cuda-f64",
+            sel_path=Path("/tmp/dummy.sel"),
+            spec=small_spec,
+            vocab_size=32,
+            clen=clen,
+            X_val=X_v,
+            Y_val=X_v,
+            params=p0,
+            opt_m={},
+            opt_v={},
+            cur_step=0,
+            seed=0,
+        )
+        self.assertEqual(r_cu32.state_dtype, np.float32)
+        self.assertEqual(r_cu64.state_dtype, np.float64)
+
 
 def parse_via_sel2metal_roundtrip(sel_path: Path, asc: str, uni: str) -> bool:
     from bigbabytalk.metal import parse_via_sel2metal

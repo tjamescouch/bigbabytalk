@@ -839,7 +839,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--ckpt", "--out", dest="ckpt", default=None)
     p_tr.add_argument("--context", type=int, default=None, help="Explicit context window L override (default: rung's L)")
     p_tr.add_argument("--max-steps", type=int, default=None)
-    backend_choices = ["auto", "jax", "sel2metal", "sel2metal-f32", "sel2metal-df64", "sel2metal-cpu", "sel", "numpy"]
+    backend_choices = [
+        "auto",
+        "jax",
+        "sel2metal",
+        "sel2metal-f32",
+        "sel2metal-df64",
+        "sel2metal-cuda-tc",
+        "sel2metal-cuda-f32",
+        "sel2metal-cuda-df64",
+        "sel2metal-cuda-f64",
+        "sel2metal-cpu",
+        "sel",
+        "numpy",
+    ]
     p_tr.add_argument("--eval-every", type=int, default=100)
     p_tr.add_argument("--ckpt-every", type=int, default=250)
     p_tr.add_argument("--seed", type=int, default=0)
@@ -876,7 +889,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--eval-windows", type=int, default=128)
     p_ver.add_argument("--sample-chars", type=int, default=240)
     p_ver.add_argument("--sel2metal", action="store_true", help="Cross-verify checkpoint loss via native sel2metal")
-    p_ver.add_argument("--sel2metal-backend", default="auto", choices=["auto", "metal-f32", "metal-df64", "cpu"])
+    p_ver.add_argument(
+        "--sel2metal-backend",
+        default="auto",
+        choices=["auto", "metal-f32", "metal-df64", "cuda-tc", "cuda-f32", "cuda-df64", "cuda-f64", "cpu"],
+    )
     p_ver.add_argument("--sel2metal-bin", default=None)
     p_ver.set_defaults(func=cmd_verify)
 
@@ -898,7 +915,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_bn.add_argument("--steps", type=int, default=10)
     p_bn.set_defaults(func=cmd_bench)
 
-    sim_backends = ["auto", "jax", "sel2metal", "sel2metal-f32", "sel2metal-df64", "sel2metal-cpu", "numpy"]
+    sim_backends = [
+        "auto",
+        "jax",
+        "sel2metal",
+        "sel2metal-f32",
+        "sel2metal-df64",
+        "sel2metal-cuda-tc",
+        "sel2metal-cuda-f32",
+        "sel2metal-cuda-df64",
+        "sel2metal-cuda-f64",
+        "sel2metal-cpu",
+        "numpy",
+    ]
     p_sim = sub.add_parser("simulate-ladder", help="Run fast end-to-end simulation across char and/or bpe babies")
     p_sim.add_argument("--model", default="both", choices=["char", "bpe", "both"])
     p_sim.add_argument("--out", default=str(PACKAGE_ROOT / "artifacts" / "sim"))

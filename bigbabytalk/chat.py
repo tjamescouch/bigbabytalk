@@ -1887,14 +1887,37 @@ def detect_best_backend(requested: str = "auto", sel2metal_bin: str | None = Non
     req = requested.strip().lower()
     if req in ("metal-f32", "sel2metal-f32", "f32", "metal"):
         info = sel2metal_info(sel2metal_bin)
-        if "no" in info["gpu"].lower():
+        metal_line = info.get("metal_gpu") or info.get("gpu", "")
+        if "no" in metal_line.lower():
             raise RuntimeError(
-                f"Metal GPU is not visible in this process ({info['gpu']}). "
+                f"Metal GPU is not visible in this process ({metal_line}). "
                 "Run directly in your macOS terminal or pass --backend auto / cpu."
             )
         return "sel2metal", "metal-f32"
     if req in ("metal-df64", "sel2metal-df64", "df64"):
         return "sel2metal", "metal-df64"
+    if req in ("cuda-tc", "sel2metal-cuda-tc", "cuda-tensorcore"):
+        info = sel2metal_info(sel2metal_bin)
+        cuda_line = info.get("cuda_gpu") or info.get("gpu", "")
+        if "yes" not in cuda_line.lower():
+            raise RuntimeError(
+                f"CUDA GPU is not visible in this sel2metal build ({cuda_line or info.get('gpu', '')}). "
+                "Build sel2metal with `make CUDA=1` on a CUDA GPU host or pass --backend auto / cpu."
+            )
+        return "sel2metal", "cuda-tc"
+    if req in ("cuda-f32", "sel2metal-cuda-f32", "cuda"):
+        info = sel2metal_info(sel2metal_bin)
+        cuda_line = info.get("cuda_gpu") or info.get("gpu", "")
+        if "yes" not in cuda_line.lower():
+            raise RuntimeError(
+                f"CUDA GPU is not visible in this sel2metal build ({cuda_line or info.get('gpu', '')}). "
+                "Build sel2metal with `make CUDA=1` on a CUDA GPU host or pass --backend auto / cpu."
+            )
+        return "sel2metal", "cuda-f32"
+    if req in ("cuda-df64", "sel2metal-cuda-df64"):
+        return "sel2metal", "cuda-df64"
+    if req in ("cuda-f64", "sel2metal-cuda-f64"):
+        return "sel2metal", "cuda-f64"
     if req == "sel2metal-cpu":
         find_sel2metal(sel2metal_bin)
         return "sel2metal", "cpu"
@@ -1923,14 +1946,18 @@ def detect_best_backend(requested: str = "auto", sel2metal_bin: str | None = Non
         return "numpy", "numpy-cpu"
     if req != "auto":
         raise ValueError(
-            f"Unknown --backend {requested!r}; expected auto, metal-f32, torch, jax, cpu, or numpy"
+            f"Unknown --backend {requested!r}; expected auto, metal-f32, cuda-f32, torch, jax, cpu, or numpy"
         )
 
     if has_sel2metal(sel2metal_bin):
         try:
             info = sel2metal_info(sel2metal_bin)
-            if "yes" in info["gpu"].lower():
+            if "yes" in info.get("metal_gpu", "").lower():
                 return "sel2metal", "metal-f32"
+            if "yes" in info.get("cuda_gpu", "").lower():
+                return "sel2metal", "cuda-f32"
+            if "yes" in info.get("gpu", "").lower():
+                return "sel2metal", ("cuda-f32" if "cuda" in info["gpu"].lower() else "metal-f32")
         except Exception:
             pass
 
@@ -2209,7 +2236,7 @@ class _Sel2MetalChunkRunner:
 
         X_v = np.asarray(X_val, dtype=np.int32)
         Y_v = np.asarray(Y_val, dtype=np.int32)
-        if self.s2m_backend.startswith("metal"):
+        if self.s2m_backend.startswith(("metal", "cuda")):
             ev_cap = sel2metal_gpu_eval_windows(self.n_params, spec.batch, len(X_v))
             if len(X_v) > ev_cap:
                 idx = np.linspace(0, len(X_v) - 1, ev_cap, dtype=np.int64)
@@ -2218,10 +2245,10 @@ class _Sel2MetalChunkRunner:
         self.X_val = X_v
         self.Y_val = Y_v
 
-        # Keep Python/checkpoint tensors in float32 under metal-f32 (sel2metal's npz reader
+        # Keep Python/checkpoint tensors in float32 under metal-f32 / cuda-f32 (sel2metal's npz reader
         # natively parses `<f4`), halving host RAM, /tmp chunk_in.npz, and checkpoint sizes
-        # while preserving exact float64 state for cpu and metal-df64 parity tests.
-        st_dt = np.float32 if self.s2m_backend == "metal-f32" else np.float64
+        # while preserving exact float64 state for cpu, metal-df64, cuda-df64, and cuda-f64 parity tests.
+        st_dt = np.float32 if self.s2m_backend in ("metal-f32", "cuda-f32", "cuda-tc") else np.float64
         self.state_dtype = st_dt
         self.params = {k: np.array(v, dtype=st_dt, copy=True) for k, v in params.items()}
         self.opt_m = {
