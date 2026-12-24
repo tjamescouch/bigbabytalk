@@ -56,6 +56,7 @@ holdout windows in `float64` with 95% moving-block bootstrap intervals by
 | A2 · `bpe.sel` (`A2_5M`, 1 pass, `2,081`w) | 6,856,192 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | `0.398 [0.392, 0.404]` | `0.360 [0.354, 0.367]` | 0.519 | `43c` (`26.0%` novel 16-g, 1 sample) |
 | A2 · `bpe.sel` (`A2_20M`, 1 pass, `2,081`w) | 23,012,864 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | `0.363 [0.357, 0.369]` | `0.323 [0.317, 0.329]` | 0.466 | `41c` (`25.6%` novel 16-g, 1 sample) |
 | A2 · `bpe.sel` (`A2_80M`, 1 pass, `2,081`w) | 84,288,768 | 4,096 | 3.94 | 505 | `2,200.0M` | single run | `0.337 [0.331, 0.343]` | `0.295 [0.289, 0.301]` | 0.425 | `40c` (`23.3%` novel 16-g, 1 sample) |
+| *A3 · `bpe.sel` (`A3_40M`, live @ 31% of 4 passes, `128`w)* | *44,634,240* | *4,096* | *3.94* | *505* | *`2,750.5M / 8,800M`* | *single run* | *0.394* | *`0.349` (`lr 4.07e-4`; pred `0.278–0.292`)* | *`0.504`* | *running* |
 
 ## 1. Rung `A0`: `17.2M` characters against `1..4`-gram tables
 
@@ -161,6 +162,35 @@ Single-sample continuations (`seed = 0`, $T = 0.8$) on `"Once upon a time, "`:
   > *"Once upon a time, Yesterday, George decided to be naughty. He wanted to have a special gorilla. He asked George if he could serve him some lunch. George thought it was a funny idea, but he was firm. He asked the gorilla to make some nois..."*
 - **`A2_80M` (`0.295 nats/c`, `LCS = 40c`, `23.3%` novel 16-grams, `sha256 = 141f432aa8e3c770...`):**
   > *"Once upon a time, Yelle the monkey lived in a big jungle. One day, Yelle was very excited and asked her mom why she had to take a walk. Her mom said that if she could see the monkeys up close, it would take a few moments to appear. So, Ye..."*
+
+## 4. Rungs `A3` & `A4`: multi-pass (`4.0` passes = `8.80B` chars at `L = 128`, preliminary in progress)
+
+Per [`docs/PLAN.md`](../../docs/PLAN.md) and pre-registered
+[`docs/PREDICTIONS.md` §4](../../docs/PREDICTIONS.md), `judge_a2`'s recommended
+knee size (`A3_40M`, `44,634,240` weights at `V = 4,096, L = 128, DM = 576,
+DK = 64, NH = 9, DH = 2304, NL = 10`) and doubled ceiling check (`A4_80M`,
+`84,288,768` weights, matching `A2_80M` geometry at `L = 128`) each read the
+`2.20B`-character corpus **four times** (`8.80B` characters = `136,232` steps at
+$B = 128, L = 128$; runner in [`experiments/run_ladder_a3_a4.py`](../../experiments/run_ladder_a3_a4.py)):
+
+<img src="a3_prelim.png" width="880" alt="Ladder A Rung A3_40M preliminary 4-pass trajectory (Chunk 10 of 32, 2.75B of 8.80B chars) vs. completed 1-pass A2 curves and cosine LR schedule">
+
+| Rung (`models/bpe.sel`, `L = 128`, `4.0` passes = `8.80B` c) | Params $N$ | Progress (`steps`) | Chars read (`passes`) | Current LR (`% peak`) | In-loop `128`w tail ($\mathrm{nats/c}$) | Pre-registered `8.80B` c target (`PREDICTIONS.md` §4) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| *`A3_40M` (live, Chunk 10/32)* | `44,634,240` | `42,580 / 136,232` (`31.3%`) | `2.75B / 8.80B` (`1.25x`) | `4.07e-4` (`81.5%`) | `0.349` (`0.504 bpc`) | `0.278–0.292` (point `0.285`, `2,081`w `float64`) |
+| *`A4_80M` (queued next)* | `84,288,768` | `0 / 136,232` (`0.0%`) | `0.00B / 8.80B` (`0.00x`) | `4.00e-4` *(peak)* | *queued after `A3_40M`* | `0.270–0.285` (point `0.278`; `< 0.010` gain gate) |
+
+- **Why `A3_40M` sits at `0.349 nats/char` at `2.75B` chars while 1-pass `A2_20M`/`A2_80M` finished lower at `2.20B` chars:**
+  the four single-pass `A2` runs annealed their cosine learning rate all the way
+  down to `10%` of peak (`4.0e-5`–`6.0e-5`) by `step 34,058` (`2.20B` chars).
+  Because `A3_40M`'s cosine horizon spans `136,232` steps (`8.80B` chars), at
+  `step 42,580` (`1.25` passes, `15.6` tokens/weight) its learning rate is still
+  **`4.07e-4` (`81.5%` of peak `5.0e-4`)**—over `10x` hotter than `A2_80M` at
+  `2.20B` chars. At matched high learning rate early in Pass 1 (`0.55B` chars),
+  `A3_40M` (`0.392`) tracked cleanly between `A2_20M` (`0.395`) and `A2_80M`
+  (`0.371`). Its cosine cooldown occurs across Passes 2–4, so **no multi-pass
+  improvement or corpus-ceiling conclusion is claimed while `A3_40M` and
+  `A4_80M` are still in flight**.
 
 ## The checks
 

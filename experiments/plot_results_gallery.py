@@ -1169,9 +1169,275 @@ def render_dream_step0_figure(out_png: Path) -> Path:
     return out_png
 
 
+def render_ladder_a3_prelim_figure(
+    out_png: Path,
+    *,
+    live_ckpt_root: Path | None = None,
+) -> Path:
+    """Render `results/ladder/a3_prelim.png` (`docs/PREDICTIONS.md` §4):
+      Left : Active zoom (`0` to `2.85B` chars, crossing the `2.20B` Pass-1
+             boundary into Pass 2) comparing in-progress 4-pass `A3_40M`
+             (`44.63M` weights, `L = 128`) against the four completed 1-pass
+             `A2` trajectories (`A2_1M4`..`A2_80M`).
+      Right: Full 4-pass (`8.80B`-character) horizon, 1-pass vs. 4-pass cosine
+             learning-rate cooldown schedule (explaining why 4-pass `A3_40M`
+             stays at `81.5%` peak LR at `2.75B` chars before annealing across
+             Passes 2–4), and the pre-registered `A3_40M` / `A4_80M` band.
+    """
+    import json
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    a2_1m4_traj = [
+        (0.275048, 0.504301),
+        (0.550096, 0.467983),
+        (0.825143, 0.448547),
+        (1.100191, 0.435361),
+        (1.375239, 0.427445),
+        (1.650287, 0.415818),
+        (1.925335, 0.409481),
+        (2.199995, 0.405670),
+    ]
+    a2_5m_traj = [
+        (0.275048, 0.472458),
+        (0.550096, 0.430680),
+        (0.825143, 0.404833),
+        (1.100191, 0.391782),
+        (1.375239, 0.380679),
+        (1.650287, 0.371181),
+        (1.925335, 0.364222),
+        (2.199995, 0.357597),
+    ]
+    a2_20m_traj = [
+        (0.183387, 0.480121),
+        (0.366773, 0.419289),
+        (0.550160, 0.394670),
+        (0.733547, 0.380441),
+        (0.916934, 0.368950),
+        (1.100320, 0.362304),
+        (1.283707, 0.349283),
+        (1.467094, 0.342531),
+        (1.650481, 0.333129),
+        (1.833867, 0.327239),
+        (2.017254, 0.322459),
+        (2.199995, 0.319067),
+    ]
+    a2_80m_traj = [
+        (0.091726, 0.604883),
+        (0.183451, 0.466738),
+        (0.275177, 0.424580),
+        (0.366903, 0.398626),
+        (0.458628, 0.381440),
+        (0.550354, 0.371482),
+        (0.642080, 0.360756),
+        (0.733805, 0.354393),
+        (0.825531, 0.345070),
+        (0.917257, 0.341882),
+        (1.008982, 0.337663),
+        (1.100708, 0.329109),
+        (1.192434, 0.328745),
+        (1.284159, 0.322494),
+        (1.375885, 0.317373),
+        (1.467611, 0.312782),
+        (1.559336, 0.309317),
+        (1.651062, 0.306505),
+        (1.742788, 0.301878),
+        (1.834513, 0.298847),
+        (1.926239, 0.295615),
+        (2.017965, 0.292658),
+        (2.109690, 0.291151),
+        (2.199995, 0.290158),
+    ]
+
+    # Verified M3 Ultra `A3_40M` in-loop (`128`-window) trajectory through Chunk 10 / 32 (`step 42,580`)
+    a3_40m_traj = [
+        (0.275048, 0.436313, 4.998082e-4),
+        (0.550096, 0.392005, 4.977568e-4),
+        (0.825143, 0.371503, 4.934784e-4),
+        (1.100191, 0.365014, 4.870159e-4),
+        (1.375239, 0.361545, 4.784339e-4),
+        (1.650287, 0.356309, 4.678180e-4),
+        (1.925335, 0.356792, 4.552746e-4),
+        (2.200383, 0.352286, 4.409289e-4),
+        (2.475430, 0.349454, 4.249243e-4),
+        (2.750478, 0.349290, 4.074210e-4),
+    ]
+    step_a3 = 42580
+    elapsed_h = 35706.42 / 3600.0
+
+    if live_ckpt_root is not None:
+        latest_p = live_ckpt_root / "A3_40M_bpe" / "latest.json"
+        if latest_p.exists():
+            try:
+                latest_meta = json.loads(latest_p.read_text(encoding="utf-8"))
+                step_p = live_ckpt_root / "A3_40M_bpe" / str(latest_meta.get("latest", ""))
+                if step_p.exists():
+                    step_data = json.loads(step_p.read_text(encoding="utf-8"))
+                    hist = step_data.get("history", [])
+                    if hist:
+                        a3_40m_traj = [
+                            (float(h["chars_seen"]) / 1e9, float(h["tail_loss"]), float(h["lr"]))
+                            for h in hist
+                        ]
+                        step_a3 = int(step_data.get("step", step_a3))
+                        elapsed_h = float(hist[-1].get("elapsed_s", elapsed_h * 3600.0)) / 3600.0
+            except Exception:
+                pass
+
+    n_chunks = len(a3_40m_traj)
+    c_last, l_last, lr_last = a3_40m_traj[-1]
+    cur_passes = c_last / 2.20
+    pct_total = 100.0 * float(step_a3) / 136232.0
+    pct_peak_lr = 100.0 * lr_last / 5e-4
+    x_zoom_max = max(2.85, min(9.0, c_last + 0.30))
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 5.35), dpi=180)
+    fig.patch.set_facecolor("white")
+
+    # Left panel: active zoom across Pass 1 -> Pass 2 (no general-English Shannon line)
+    ax1.axvline(2.20, color="#94a3b8", lw=1.0, ls=":")
+    ax1.text(2.24, 0.302, "Pass 1 -> Pass 2\n(2.20B c)", fontsize=6.9, ha="left", va="bottom", color="#475569")
+
+    ax1.plot([p[0] for p in a2_1m4_traj], [p[1] for p in a2_1m4_traj], "o-", color="#3b82f6", lw=1.7, ms=3.8, alpha=0.85, label="A2_1M4 (2.93M, 1-pass -> 0.406)")
+    ax1.plot([p[0] for p in a2_5m_traj], [p[1] for p in a2_5m_traj], "s-", color="#0f766e", lw=1.8, ms=3.9, alpha=0.85, label="A2_5M (6.86M, 1-pass -> 0.360)")
+    ax1.plot([p[0] for p in a2_20m_traj], [p[1] for p in a2_20m_traj], "D-", color="#7c3aed", lw=1.9, ms=4.0, alpha=0.90, label="A2_20M (23.01M, 1-pass -> 0.323)")
+    ax1.plot([p[0] for p in a2_80m_traj], [p[1] for p in a2_80m_traj], "^-", color="#dc2626", lw=2.0, ms=4.1, alpha=0.90, label="A2_80M (84.29M, 1-pass -> 0.295)")
+    ax1.plot(
+        [p[0] for p in a3_40m_traj],
+        [p[1] for p in a3_40m_traj],
+        "*-",
+        color="#d97706",
+        lw=2.5,
+        ms=7.0,
+        zorder=8,
+        label=f"A3_40M in progress (44.63M, {cur_passes:.2f}x passes: {l_last:.3f})",
+    )
+
+    ax1.annotate(
+        f"In-progress A3_40M (Chunk {n_chunks}/32, step {step_a3:,}):\n"
+        f"{c_last:.2f}B / 8.80B c ({cur_passes:.2f}x passes, {pct_total:.1f}% total)\n"
+        f"128w tail = {l_last:.3f} nats/c ({l_last / np.log(2.0):.3f} bpc)\n"
+        f"lr = {lr_last * 1e4:.2f}e-4 ({pct_peak_lr:.1f}% peak LR; cooldown in Passes 2–4)",
+        xy=(c_last, l_last),
+        xytext=(0.56, 0.476),
+        fontsize=7.15,
+        color="#78350f",
+        bbox={"boxstyle": "round,pad=0.30", "fc": "#fffbeb", "ec": "#f59e0b", "lw": 0.95},
+        arrowprops={"arrowstyle": "->", "color": "#d97706", "lw": 1.15},
+    )
+
+    ax1.set_xlim(0.0, x_zoom_max)
+    ax1.set_ylim(0.275, 0.625)
+    ax1.set_xlabel("Streamed training characters (billions)", fontsize=8.9)
+    ax1.set_ylabel("In-loop held-out strided tail (nats / char, 128w)", fontsize=8.9)
+    ax1.set_title(
+        f"1. Active zoom (0 to {x_zoom_max:.2f}B c): 4-pass A3_40M vs. 1-pass A2",
+        fontsize=9.35,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax1.grid(True, alpha=0.25)
+    ax1.legend(loc="upper right", fontsize=6.85, framealpha=0.95)
+
+    # Right panel: full 4-pass (8.80B-char) horizon + cosine LR cooldown + pre-registered band
+    for p_idx in (1, 2, 3, 4):
+        x_pass = 2.20 * p_idx
+        ax2.axvline(x_pass, color="#cbd5e1", lw=0.95, ls=":")
+        y_lbl = 0.605 if p_idx == 1 else 0.525
+        ax2.text(x_pass - 0.08, y_lbl, f"Pass {p_idx}\n({x_pass:.1f}B)", fontsize=6.9, ha="right", va="top", color="#64748b")
+
+    ax2.scatter(
+        [2.20, 2.20, 2.20, 2.20],
+        [0.405505, 0.359948, 0.323233, 0.294700],
+        s=38,
+        color=["#3b82f6", "#0f766e", "#7c3aed", "#dc2626"],
+        edgecolors="#0f172a",
+        linewidths=0.8,
+        zorder=5,
+        label="Completed 1-pass A2 endpoints @ 2.20B c (2,081w)",
+    )
+    ax2.text(2.30, 0.2947, "A2_80M 1-pass: 0.295", fontsize=7.0, va="center", color="#991b1b", fontweight="bold")
+
+    ax2.fill_between(
+        [8.15, 8.95],
+        [0.278, 0.278],
+        [0.292, 0.292],
+        color="#fef3c7",
+        edgecolor="#f59e0b",
+        alpha=0.75,
+        zorder=2,
+        label="Pre-registered A3_40M band (0.278–0.292 @ 8.80B c)",
+    )
+    ax2.scatter([8.80], [0.285], marker="D", s=46, facecolors="white", edgecolors="#d97706", linewidths=1.6, zorder=6)
+    ax2.text(8.68, 0.268, "A3_40M pred: 0.285\n(A4_80M pred: 0.278)", fontsize=7.05, ha="right", va="top", color="#92400e", fontweight="bold")
+
+    ax2.plot(
+        [p[0] for p in a3_40m_traj],
+        [p[1] for p in a3_40m_traj],
+        "*-",
+        color="#d97706",
+        lw=2.4,
+        ms=7.0,
+        zorder=7,
+        label=f"A3_40M live ({n_chunks}/32 chunks, {elapsed_h:.1f}h elapsed)",
+    )
+
+    ax2_lr = ax2.twinx()
+    steps_1p = np.linspace(1, 34058, 250)
+    chars_1p = steps_1p * 128 * 128 * 3.9426 / 1e9
+    lr_1p = np.where(
+        steps_1p <= 1500,
+        6e-4 * steps_1p / 1500.0,
+        6e-4 * (0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * (steps_1p - 1500) / (34058 - 1500)))),
+    )
+
+    steps_4p = np.linspace(1, 136232, 400)
+    chars_4p = steps_4p * 128 * 128 * 3.9426 / 1e9
+    lr_4p = np.where(
+        steps_4p <= 2500,
+        5e-4 * steps_4p / 2500.0,
+        5e-4 * (0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * (steps_4p - 2500) / (136232 - 2500)))),
+    )
+
+    ax2_lr.plot(chars_1p, lr_1p * 1e4, "--", color="#7c3aed", lw=1.05, alpha=0.45)
+    ax2_lr.plot(chars_4p, lr_4p * 1e4, "--", color="#d97706", lw=1.25, alpha=0.55)
+    ax2_lr.set_ylim(0.0, 7.2)
+    ax2_lr.set_ylabel("Cosine LR schedule (x 1e-4, dashed)", fontsize=8.3, color="#92400e")
+    ax2_lr.tick_params(axis="y", labelsize=7.6, colors="#92400e")
+
+    ax2.set_xlim(0.0, 9.15)
+    ax2.set_ylim(0.245, 0.625)
+    ax2.set_xlabel("Total streamed training characters across 4 passes (billions)", fontsize=8.9)
+    ax2.set_ylabel("Held-out strided tail (nats / char)", fontsize=8.9)
+    ax2.set_title(
+        "2. 4-pass (8.80B-char) horizon, LR cooldown & pre-registered band",
+        fontsize=9.25,
+        fontweight="bold",
+        loc="left",
+        pad=8,
+    )
+    ax2.grid(True, alpha=0.22)
+    ax2.legend(loc="upper right", fontsize=6.7, framealpha=0.95)
+
+    fig.suptitle(
+        f"Ladder A · Rung A3_40M Preliminary Progress (44.63M weights, L = 128, single run): {pct_total:.1f}% of 4 passes ({c_last:.2f}B / 8.80B c)",
+        fontsize=9.85,
+        fontweight="bold",
+        y=0.985,
+    )
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.945])
+    fig.savefig(out_png)
+    plt.close(fig)
+    return out_png
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Render results/ gallery figures")
     ap.add_argument("--a2-out", default=str(REPO_ROOT / "results" / "ladder" / "a2_prelim.png"))
+    ap.add_argument("--a3-out", default=str(REPO_ROOT / "results" / "ladder" / "a3_prelim.png"))
     ap.add_argument("--grpo-out", default=str(REPO_ROOT / "results" / "grpo" / "grpo.png"))
     ap.add_argument("--silicon-out", default=str(REPO_ROOT / "results" / "silicon" / "silicon.png"))
     ap.add_argument("--epochs-control-out", default=str(REPO_ROOT / "results" / "epochs" / "blind50_control.png"))
@@ -1180,19 +1446,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--live-checkpoints",
         action="store_true",
-        help="Overlay latest local checkpoints/A2_80M_bpe history when available",
+        help="Overlay latest local checkpoints/{A2_80M_bpe,A3_40M_bpe} history when available",
     )
     ap.add_argument("--all", action="store_true", help="Also regenerate prototyping and provenance figures")
     args = ap.parse_args(argv)
 
     ckpt_root = (REPO_ROOT / "checkpoints") if args.live_checkpoints else None
     a2_png = render_ladder_a2_prelim_figure(Path(args.a2_out), live_ckpt_root=ckpt_root)
+    a3_png = render_ladder_a3_prelim_figure(Path(args.a3_out), live_ckpt_root=ckpt_root)
     g_png = render_grpo_figure(Path(args.grpo_out))
     s_png = render_silicon_figure(Path(args.silicon_out))
     e_png = render_epochs_control_figure(Path(args.epochs_control_out))
     gc_png = render_grpo_control_figure(Path(args.grpo_control_out))
     ds_png = render_dream_step0_figure(Path(args.dream_step0_out))
     print(f"Wrote Ladder A2 fig  -> {a2_png}")
+    print(f"Wrote Ladder A3 fig  -> {a3_png}")
     print(f"Wrote GRPO figure    -> {g_png}")
     print(f"Wrote GRPO control   -> {gc_png}")
     print(f"Wrote Dream Step 0   -> {ds_png}")
