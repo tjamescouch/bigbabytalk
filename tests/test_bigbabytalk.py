@@ -249,6 +249,61 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
                     eval_every=2, ckpt_every=2, eval_windows=4, backend="numpy", resume=True, verbose=False,
                 )
 
+    def test_sel2metal_chunk_staging_npz_unlinked_per_chunk(self):
+        """Regression guard: `_train_via_sel2metal` must unlink `step_*_{in,out}.npz`
+        at the end of every chunk so multi-chunk 40M/80M runs use O(1) `$TMPDIR` disk."""
+        from unittest import mock
+        import bigbabytalk.engine as eng
+
+        seen_counts: list[int] = []
+
+        def fake_run_s2m(cmd, **_kwargs):
+            in_idx = cmd.index("--data") + 1
+            out_idx = cmd.index("--out") + 1
+            in_p = Path(cmd[in_idx])
+            out_p = Path(cmd[out_idx])
+            # Before chunk exit, earlier chunks' `.npz` files must already be gone (`<= 1` file: current `in.npz`).
+            seen_counts.append(len(list(in_p.parent.glob("step_*_*.npz"))))
+            with np.load(in_p, allow_pickle=False) as zin:
+                out_payload = {
+                    f"fit.{k}": np.zeros_like(zin[f"init.{k}"])
+                    if f"init.{k}" in zin.files
+                    else np.zeros((1,), dtype=np.float64)
+                    for k in ()
+                }
+                # Populate required outputs from param_shapes
+                for fname in zin.files:
+                    if fname.startswith("init."):
+                        pname = fname[len("init."):]
+                        out_payload[f"fit.{pname}"] = np.asarray(zin[fname], dtype=np.float64)
+                        out_payload[f"fit.opt_m.{pname}"] = np.zeros_like(zin[fname], dtype=np.float64)
+                        out_payload[f"fit.opt_v.{pname}"] = np.zeros_like(zin[fname], dtype=np.float64)
+            if not any(k.startswith("fit.") for k in out_payload):
+                for pname, psh in eng.param_shapes(V=shards.vocab_size, L=8, DM=8, DK=4, NH=2, DH=16, NL=1).items():
+                    out_payload[f"fit.{pname}"] = np.zeros(psh, dtype=np.float64)
+                    out_payload[f"fit.opt_m.{pname}"] = np.zeros(psh, dtype=np.float64)
+                    out_payload[f"fit.opt_v.{pname}"] = np.zeros(psh, dtype=np.float64)
+            out_payload["loss"] = np.array([2.0], dtype=np.float64)
+            out_payload["tail_loss"] = np.array([1.9], dtype=np.float64)
+            np.savez(out_p, **out_payload)
+            res_m = mock.Mock()
+            res_m.stdout = "objective 2.0\n"
+            return res_m
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            txt_path = td_path / "mini.txt"
+            txt_path.write_text(("Once upon a time, a little fox ran home.\n\n" * 60), encoding="utf-8")
+            shards = prepare_sharded_corpus(txt_path, td_path / "shards", hold_chars=128, tokenizer="char")
+            spec_s = replace(get_rung("tiny"), L=8, DM=8, DK=4, NH=2, DH=16, NL=1, batch=2, warmup_steps=1)
+            with mock.patch.object(eng, "_run_sel2metal", side_effect=fake_run_s2m):
+                train_rung(
+                    spec_s, shards, model="char", ckpt_dir=td_path / "ckpt",
+                    max_steps=6, eval_every=2, ckpt_every=2, eval_windows=4,
+                    backend="sel2metal-cpu", resume=False, verbose=False,
+                )
+        self.assertEqual(seen_counts, [1, 1, 1])
+
     def test_babytalk_297_leak_exclusion(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)

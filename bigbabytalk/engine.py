@@ -767,40 +767,46 @@ def _train_via_sel2metal(
                 )
                 in_npz = _save_npz(td_p / f"step_{m_step}_in.npz", payload)
                 out_npz = td_p / f"step_{m_step}_out.npz"
-                proc = _run_sel2metal(
-                    [
-                        "run",
-                        str(variant.sel_path),
-                        "fit",
-                        *chunk_eval_tgts,
-                        "--data",
-                        str(in_npz),
-                        "--via",
-                        f"fit via {via_clause}",
-                        "--seed",
-                        str(chunk_seed),
-                        "--backend",
-                        s2m_backend,
-                        "--out",
-                        str(out_npz),
-                    ]
-                )
-                m_obj = _S2M_OBJ_RE.search(proc.stdout)
-                with np.load(out_npz, allow_pickle=False) as z:
-                    params = {
-                        pname: np.asarray(z[f"fit.{pname}"], dtype=np.float64).reshape(pshape)
-                        for pname, pshape in expected_shapes.items()
-                    }
-                    if f"fit.opt_m.{first_pname}" in z.files:
-                        cur_opt_m = {
-                            pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=np.float64).reshape(pshape)
+                try:
+                    proc = _run_sel2metal(
+                        [
+                            "run",
+                            str(variant.sel_path),
+                            "fit",
+                            *chunk_eval_tgts,
+                            "--data",
+                            str(in_npz),
+                            "--via",
+                            f"fit via {via_clause}",
+                            "--seed",
+                            str(chunk_seed),
+                            "--backend",
+                            s2m_backend,
+                            "--out",
+                            str(out_npz),
+                        ]
+                    )
+                    m_obj = _S2M_OBJ_RE.search(proc.stdout)
+                    with np.load(out_npz, allow_pickle=False) as z:
+                        params = {
+                            pname: np.asarray(z[f"fit.{pname}"], dtype=np.float64).reshape(pshape)
                             for pname, pshape in expected_shapes.items()
                         }
-                        cur_opt_v = {
-                            pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=np.float64).reshape(pshape)
-                            for pname, pshape in expected_shapes.items()
-                        }
-                    metrics = {t: float(np.asarray(z[t]).reshape(-1)[0]) for t in chunk_eval_tgts}
+                        if f"fit.opt_m.{first_pname}" in z.files:
+                            cur_opt_m = {
+                                pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=np.float64).reshape(pshape)
+                                for pname, pshape in expected_shapes.items()
+                            }
+                            cur_opt_v = {
+                                pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=np.float64).reshape(pshape)
+                                for pname, pshape in expected_shapes.items()
+                            }
+                        metrics = {t: float(np.asarray(z[t]).reshape(-1)[0]) for t in chunk_eval_tgts}
+                finally:
+                    # Unlink per-chunk ~1-2 GB staging `.npz` archives immediately so multi-day
+                    # 32..48-chunk sweeps hold O(1) `$TMPDIR` disk instead of O(chunks * params).
+                    in_npz.unlink(missing_ok=True)
+                    out_npz.unlink(missing_ok=True)
                 if len(Xte_s2m) < len(Xte):
                     held_tok, tail_tok = reference.both_losses(params, Xte, Yte, L2=spec.L2)
                     held_l = held_tok / max(1e-12, full_c_per_tok)
