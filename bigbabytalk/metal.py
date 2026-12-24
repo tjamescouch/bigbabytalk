@@ -171,9 +171,9 @@ def sel2metal_info(binary: str | Path | None = None) -> dict[str, str]:
     cuda_gpu = ""
     for ln in lines[1:]:
         low = ln.lower()
-        if low.startswith("metal gpu:"):
+        if low.startswith("metal gpu"):
             metal_gpu = ln
-        elif low.startswith("cuda gpu:"):
+        elif low.startswith("cuda gpu"):
             cuda_gpu = ln
     if "yes" in metal_gpu.lower():
         active_gpu = metal_gpu
@@ -206,6 +206,9 @@ def parse_sel2metal_backend_flag(backend: str) -> str:
         "sel2metal-cuda-f32": "cuda-f32",
         "cuda-f32": "cuda-f32",
         "cuda": "cuda-f32",
+        "sel2metal-cuda-tc": "cuda-tc",
+        "cuda-tc": "cuda-tc",
+        "cuda-tensorcore": "cuda-tc",
         "sel2metal-cuda-df64": "cuda-df64",
         "cuda-df64": "cuda-df64",
         "sel2metal-cuda-f64": "cuda-f64",
@@ -217,7 +220,7 @@ def parse_sel2metal_backend_flag(backend: str) -> str:
         return mapping[key]
     raise ValueError(
         f"Unknown sel2metal backend {backend!r}; expected auto, metal-f32, metal-df64, "
-        "cuda-f32, cuda-df64, cuda-f64, or cpu"
+        "cuda-tc, cuda-f32, cuda-df64, cuda-f64, or cpu"
     )
 
 

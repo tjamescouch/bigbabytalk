@@ -255,7 +255,7 @@ class _Sel2MetalGrpoRunner:
         self.X_val = X_v
         self.Y_val = Y_v
 
-        st_dt = np.float32 if self.s2m_backend in ("metal-f32", "cuda-f32") else np.float64
+        st_dt = np.float32 if self.s2m_backend in ("metal-f32", "cuda-f32", "cuda-tc") else np.float64
         self.state_dtype = st_dt
         opt_m = opt_m or {}
         opt_v = opt_v or {}

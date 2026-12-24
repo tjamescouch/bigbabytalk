@@ -845,6 +845,7 @@ def build_parser() -> argparse.ArgumentParser:
         "sel2metal",
         "sel2metal-f32",
         "sel2metal-df64",
+        "sel2metal-cuda-tc",
         "sel2metal-cuda-f32",
         "sel2metal-cuda-df64",
         "sel2metal-cuda-f64",
@@ -891,7 +892,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument(
         "--sel2metal-backend",
         default="auto",
-        choices=["auto", "metal-f32", "metal-df64", "cuda-f32", "cuda-df64", "cuda-f64", "cpu"],
+        choices=["auto", "metal-f32", "metal-df64", "cuda-tc", "cuda-f32", "cuda-df64", "cuda-f64", "cpu"],
     )
     p_ver.add_argument("--sel2metal-bin", default=None)
     p_ver.set_defaults(func=cmd_verify)
@@ -920,6 +921,7 @@ def build_parser() -> argparse.ArgumentParser:
         "sel2metal",
         "sel2metal-f32",
         "sel2metal-df64",
+        "sel2metal-cuda-tc",
         "sel2metal-cuda-f32",
         "sel2metal-cuda-df64",
         "sel2metal-cuda-f64",

@@ -2072,6 +2072,9 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         from bigbabytalk.chat import _Sel2MetalChunkRunner, detect_best_backend, init_r2_08_params
         from bigbabytalk.metal import parse_sel2metal_backend_flag, sel2metal_info
 
+        self.assertEqual(parse_sel2metal_backend_flag("sel2metal-cuda-tc"), "cuda-tc")
+        self.assertEqual(parse_sel2metal_backend_flag("cuda-tc"), "cuda-tc")
+        self.assertEqual(parse_sel2metal_backend_flag("cuda-tensorcore"), "cuda-tc")
         self.assertEqual(parse_sel2metal_backend_flag("sel2metal-cuda-f32"), "cuda-f32")
         self.assertEqual(parse_sel2metal_backend_flag("cuda-f32"), "cuda-f32")
         self.assertEqual(parse_sel2metal_backend_flag("cuda"), "cuda-f32")
@@ -2081,9 +2084,10 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
         self.assertEqual(parse_sel2metal_backend_flag("cuda-f64"), "cuda-f64")
 
         fake_stdout = (
-            "sel2metal 0.1.0 (closed native SEL -> Apple Silicon Metal & NVIDIA CUDA compiler)\n"
-            "Metal GPU: no (built in portable mode without Apple Metal runtime)\n"
-            "CUDA GPU: yes (Tesla T4)\n"
+            "sel2metal 0.2.0 (C++20, portable CUDA Driver/NVRTC + OpenBLAS build)\n"
+            "Codegen targets: metal (df64, f32), cuda (f64, f32, df64)\n"
+            "Metal GPU available: no (none: built in portable mode)\n"
+            "CUDA GPU available:  yes (Tesla T4)\n"
         )
         fake_proc = mock.Mock(stdout=fake_stdout)
         with (
@@ -2094,8 +2098,9 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
             info = sel2metal_info()
             self.assertIn("yes", info["cuda_gpu"].lower())
             self.assertIn("no", info["metal_gpu"].lower())
-            self.assertEqual(info["gpu"], "CUDA GPU: yes (Tesla T4)")
+            self.assertEqual(info["gpu"], "CUDA GPU available:  yes (Tesla T4)")
             self.assertEqual(detect_best_backend("auto"), ("sel2metal", "cuda-f32"))
+            self.assertEqual(detect_best_backend("cuda-tc"), ("sel2metal", "cuda-tc"))
             self.assertEqual(detect_best_backend("cuda-f32"), ("sel2metal", "cuda-f32"))
             self.assertEqual(detect_best_backend("sel2metal-cuda-f64"), ("sel2metal", "cuda-f64"))
             with self.assertRaises(RuntimeError):
