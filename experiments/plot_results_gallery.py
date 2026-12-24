@@ -1288,9 +1288,10 @@ def render_ladder_a3_prelim_figure(
         (6.876195, 0.322511, 1.028569e-4),
         (7.151243, 0.318140, 8.924897e-5),
         (7.426291, 0.315290, 7.749805e-5),
+        (7.701339, 0.308986, 6.772160e-5),
     ]
-    step_a3 = 114966
-    elapsed_h = 97468.83 / 3600.0
+    step_a3 = 119224
+    elapsed_h = 101140.02 / 3600.0
 
     a2_80m_cuda_traj: list[tuple[float, float]] = [
         (0.006460, 1.460232),
@@ -1305,8 +1306,12 @@ def render_ladder_a3_prelim_figure(
         (0.206383, 0.435666),
         (0.229314, 0.420301),
         (0.252246, 0.413258),
+        (0.275177, 0.406405),
+        (0.298108, 0.396071),
+        (0.321040, 0.397449),
+        (0.343971, 0.389794),
     ]
-    step_cuda = 7810
+    step_cuda = 10650
     if live_ckpt_root is not None:
         latest_p = live_ckpt_root / "A3_40M_bpe" / "latest.json"
         if latest_p.exists():
