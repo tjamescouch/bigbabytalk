@@ -212,12 +212,19 @@ class ShardedCorpus:
         p = self.hold_char_bin or self.hold_bin
         return np.memmap(p, dtype=np.uint8, mode="r", shape=(self.hold_chars,))
 
-    def encode(self, text: str, *, fallback: str | None = None) -> np.ndarray:
+    def encode(
+        self,
+        text: str,
+        *,
+        fallback: str | None = None,
+        bpe_dropout: float = 0.0,
+        rng=None,
+    ) -> np.ndarray:
         norm = normalize_text(text)
         if self.tokenizer == "bpe":
             if self.bpe is None:
                 raise ValueError("BPE ShardedCorpus is missing loaded BPETokenizer")
-            return self.bpe.encode(norm)
+            return self.bpe.encode(norm, dropout_p=float(bpe_dropout), rng=rng)
         idx = self.index
         if fallback is not None:
             fb_id = idx.get(fallback, 0)

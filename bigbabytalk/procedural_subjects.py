@@ -139,6 +139,7 @@ ALL_SUBJECTS: tuple[str, ...] = (
     "clue",
     "mental_stack",
     "courtroom",
+    "charades_nav",
 )
 
 
@@ -809,8 +810,28 @@ def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
             "counterfactual_perspective",
             "metacognitive_underdetermined",
             "metacognitive_determined",
+            "dyadic_name_under_correction",
+            "belief_revision_retraction",
         )
     )
+
+    if rung == "dyadic_name_under_correction":
+        real_user = "James" if rng.random() < 0.5 else speaker
+        wrong_guess = female if female != real_user else male
+        return (
+            f'"{opener}Hi! My name is {real_user}." said {real_user}.\n'
+            f'"Hi {real_user}! My name is Lily." said Lily.\n'
+            f'"Wait—don\'t mix me up with {wrong_guess}; remember, my name is {real_user}, not {wrong_guess}! Who am I, and who are you?" asked {real_user}.\n'
+            f'"Your name is {real_user}, and my name is Lily!" said Lily.\n\n'
+        )
+    if rung == "belief_revision_retraction":
+        return (
+            f'"First I put the {obj_a} inside the {c1}." said {speaker}.\n'
+            f'"Got it, the {obj_a} is in the {c1}." said Lily.\n'
+            f'"Oh, wait—I misspoke! I never left the {obj_a} in the {c1}; I actually tucked it inside the {c2}." said {speaker}.\n'
+            f'"{opener}Where is the {obj_a} right now?" asked {speaker}.\n'
+            f'"It is inside the {c2}, because you corrected yourself!" said Lily.\n\n'
+        )
 
     if rung in ("what_am_i_thinking_false_belief", "what_am_i_thinking_witnessed"):
         saw = rung == "what_am_i_thinking_witnessed"
@@ -1120,6 +1141,7 @@ def _render_morphosyntax_episode(rng: random.Random, *, exclude_heldout: bool = 
             "pos_homograph_disambiguation",
             "pos_derivational_slot",
             "pos_contrastive_role_pair",
+            "syntactic_grammatical_subject",
         )
     )
     f_ent = fake_person(rng, gender="female", exclude_heldout=exclude_heldout)
@@ -1198,10 +1220,18 @@ def _render_morphosyntax_episode(rng: random.Random, *, exclude_heldout: bool = 
         scene_text = frames[pos].replace("Maya", fem).replace("Clara", fem).replace("Noah", mal).replace("Owen", mal)
         question_text = "Which derived word form fits the blank?"
         axis_name, feature_note = "part-of-speech", f"the blank requires a {pos} ('{gold_ans}')"
-    else:
+    elif rung == "pos_contrastive_role_pair":
         word, scene_text, gold_ans = rng.choice(MORPH_TRAIN_CONTRASTIVE_PAIRS)
         question_text = f"What are the two parts of speech of '{word}' in order?"
         axis_name, feature_note = "part-of-speech", f"occurrence [1] and [2] fill {gold_ans} roles"
+    else:
+        if rng.random() < 0.5:
+            scene_text = f"Beside the stone bridge, {fem} was thanked warmly by {mal} after the concert."
+            gold_ans, feature_note = fem, f"in passive voice '{fem} was thanked by {mal}', {fem} is the grammatical subject even though {mal} is the agent"
+        else:
+            scene_text = f"Across the sunny courtyard, {mal} greeted {fem} near the wooden bench."
+            gold_ans, feature_note = mal, f"in active voice '{mal} greeted {fem}', {mal} occupies the grammatical subject slot before the verb"
+        axis_name, question_text = "grammatical subject", "Who is the grammatical subject of that sentence?"
 
     slots = {
         "scene_text": scene_text,
@@ -1538,6 +1568,85 @@ def _render_courtroom_episode(rng: random.Random, *, exclude_heldout: bool = Tru
 
 
 # ---------------------------------------------------------------------------
+# 12. 2-Player Taboo Charades & Signed-Point World Navigation (`charades_nav`, Animal 21)
+# ---------------------------------------------------------------------------
+
+CHARADES_TRAIN_DESTINATIONS: tuple[tuple[str, str, str], ...] = (
+    ("the greenhouse", "the glass-roofed room where warm mist waters potted ferns", "the smoky forge"),
+    ("the windmill", "the tall tower whose canvas sails spin to grind grain", "the flooded quarry"),
+    ("the bakery", "the warm brick room smelling of rising dough and loaves", "the icy cistern"),
+    ("the library", "the quiet hall lined with leather books and reading lamps", "the noisy sawmill"),
+)
+CHARADES_TRAIN_HAZARDS: tuple[tuple[str, str], ...] = (
+    ("cross the oak plank and pull the brass handle", "step on the wet moss or touch the red wire"),
+    ("take the lantern pass and knock twice on the cedar door", "open the iron trapdoor or ring the cracked bell"),
+)
+# Strictly withheld OOD landmarks & hazards: observatory / roaring foundry & granite steps / crimson cord
+
+
+def _render_charades_nav_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Synthesize a fresh 2-player Taboo Charades & Signed-Point (`+10/-10`) navigation episode."""
+    director = fake_person(rng, exclude_heldout=exclude_heldout)
+    partner = fake_person(rng, exclude_heldout=exclude_heldout, exclude=(director.name,))
+    speaker = _sample_asker(rng, exclude=(director.name, partner.name))
+    city = fake_city(rng)
+    rung = rng.choice(("taboo_landmark", "negation_hazard", "conditional_rule", "point_ledger"))
+
+    if rung == "taboo_landmark":
+        target, clue_desc, hazard_room = rng.choice(CHARADES_TRAIN_DESTINATIONS)
+        nav_clue = (
+            f"without saying the secret room's name, walk to {clue_desc}, and stay out of {hazard_room}."
+        )
+        nav_question = "Which move earns +10 points instead of losing 10 points?"
+        nav_move = f"Enter {target}"
+        nav_reason = f"{clue_desc} identifies {target}, whereas {hazard_room} deducts 10 points"
+    elif rung == "negation_hazard":
+        safe_act, banned_act = rng.choice(CHARADES_TRAIN_HAZARDS)
+        nav_clue = f"please {safe_act}, and do NOT {banned_act}."
+        nav_question = f"What must {partner.name} do to gain +10 points?"
+        nav_move = safe_act[0].upper() + safe_act[1:]
+        nav_reason = f"following the positive route gains +10 points while avoiding '{banned_act}' prevents a 10-point loss"
+    elif rung == "conditional_rule":
+        if rng.random() < 0.5:
+            nav_clue = (
+                "if the courtyard flag is green, walk through the east archway; if the flag is gold, wait beside the stone well. "
+                "Right now the courtyard flag is gold."
+            )
+            nav_move = "Wait beside the stone well"
+            nav_reason = "the gold flag activates the second branch (+10 points), whereas the east archway loses 10 points"
+        else:
+            nav_clue = (
+                "if the lantern burns blue, row across the calm canal; if the lantern is unlit, shelter inside the boathouse. "
+                "Right now the lantern burns blue."
+            )
+            nav_move = "Row across the calm canal"
+            nav_reason = "the blue lantern triggers the first branch for +10 points"
+        nav_question = f"Which action earns {partner.name} +10 points?"
+    else:
+        pattern = rng.choice(((True, True, True, "+30 points"), (True, False, True, "+10 points"), (False, True, False, "-10 points")))
+        s1 = "followed Turn 1 (+10)" if pattern[0] else "broke Turn 1 (-10)"
+        s2 = "followed Turn 2 (+10)" if pattern[1] else "broke Turn 2 (-10)"
+        s3 = "followed Turn 3 (+10)" if pattern[2] else "broke Turn 3 (-10)"
+        nav_clue = f"{partner.name} started at 0 points, {s1}, {s2}, and {s3}."
+        nav_question = "What is the team's net navigation score after Turn 3?"
+        nav_move = f"The final score is {pattern[3]}"
+        nav_reason = f"summing {s1}, {s2}, and {s3} from 0 yields {pattern[3]}"
+
+    slots = {
+        "city": city,
+        "director": director.name,
+        "nav_clue": nav_clue,
+        "nav_question": nav_question,
+        "nav_move": nav_move,
+        "nav_move_lower": nav_move[0].lower() + nav_move[1:],
+        "nav_reason": nav_reason,
+    }
+    q = DEFAULT_GRAMMAR.expand("charades.nav_q", rng, slots)
+    a = DEFAULT_GRAMMAR.expand("charades.nav_a", rng, slots)
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
+
+
+# ---------------------------------------------------------------------------
 # Unified Stream & Mixed TinyStories + Multi-Subject Blender
 # ---------------------------------------------------------------------------
 
@@ -1576,6 +1685,8 @@ def render_schoolhouse_episode(
         ep = _render_mental_stack_episode(rng, exclude_heldout=exclude_heldout)
     elif subj == "courtroom":
         ep = _render_courtroom_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "charades_nav":
+        ep = _render_charades_nav_episode(rng, exclude_heldout=exclude_heldout)
     else:
         raise ValueError(f"Unhandled subject {subj!r}")
     return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
@@ -1764,6 +1875,10 @@ def load_cc0_train_play_blocks(
                     seg.append((spk, t.text))
             if len(seg) >= 3:
                 _emit_play_segment_windows(seg, rendered, det_rng)
+                # Also emit unchunked long-horizon 40-turn scene windows (`~1,100-1,700` tokens)
+                # so causal dialogue dependencies span the full L=2048 context window.
+                if len(seg) >= 16:
+                    _emit_play_segment_windows(seg, rendered, det_rng, win_turns=40, stride=32)
 
     out_tuple = tuple(rendered)
     _CACHED_CC0_PLAY_BLOCKS[cache_key] = out_tuple
@@ -2101,6 +2216,21 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                     "Concede Hazel's timeline and beg the Judge for sympathy",
                     "Agree that the courtyard bench faces east",
                 ),
+            ),
+            # 2-Player Taboo Charades & Signed-Point World Navigation (unseen observatory / roaring foundry & +10/-10 ledger)
+            HeldoutSubjectProbe(
+                "charades_nav",
+                "charades_taboo_observatory_ood",
+                '"In our two-player charades navigation game (+10 points if right, -10 points if wrong), Director Caleb cannot say the destination\'s name, so he clues: \'Walk to the domed hilltop chamber where brass lenses track the constellations, and stay out of the roaring foundry!\' Which move gains +10 points?" asked James.\nLily said, "',
+                "enter the observatory",
+                ("enter the roaring foundry", "enter the sunken crypt", "enter the tarred boathouse"),
+            ),
+            HeldoutSubjectProbe(
+                "charades_nav",
+                "charades_signed_ledger_ood",
+                '"Track the score in Hazel and Caleb\'s navigation game (start at 0 points; +10 points when an instruction is followed, -10 points when broken). Turn 1: Hazel followed the slate terrace rule. Turn 2: Hazel touched the forbidden glass prism! Turn 3: Hazel hung the compass on the brass peg as instructed. What is their final score?" asked James.\nLily said, "',
+                "+10 points",
+                ("+30 points", "-10 points", "-30 points"),
             ),
         )
     )

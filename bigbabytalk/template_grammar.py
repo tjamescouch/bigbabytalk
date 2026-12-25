@@ -43,6 +43,7 @@ PROVENANCE_CATALOG: Mapping[str, str] = {
     "SYM_CLUE_SET": "Exact set-difference solver over 4x4x4 Clue card deck",
     "SYM_LIFO_STACK": "Exact LIFO push/pop stack automaton & nested subgoal call-stack",
     "SYM_COURTROOM": "Symbolic evidentiary proof, witness impeachment, & Bayesian persuasion matrix",
+    "SYM_CHARADES_NAV": "2-player taboo charades constraint solver & signed (+10/-10) world-navigation point ledger",
     "LEX_FAKER": "Faker (MIT) algorithmic proper-noun generator (names, places, countries)",
     "LEX_WORDNET": "Princeton WordNet 3.1 (1985-2012 human lexical database, pre-LLM BSD)",
 }
@@ -359,6 +360,21 @@ GRAMMAR_RULES: Dict[str, Tuple[str, ...]] = {
         "May it please Magistrate {judge}: {ruling_core} ({proof_reason}).",
         "Because {proof_reason}, {ruling_lower}.",
         "Sound courtroom argument—{ruling_lower}, {_because} {proof_reason}.",
+    ),
+    # ------------------------------------------------------------------
+    # 12. 2-Player Taboo Charades & Signed-Point World Navigation (`SYM_CHARADES_NAV` + `LEX_FAKER`)
+    # ------------------------------------------------------------------
+    "charades.nav_q": (
+        "{_q_opener}In {city} (+10 points if followed, -10 points if missed), Director {director} clues: {nav_clue} {nav_question}",
+        "{_q_opener}Two-player navigation in {city} (Director {director}, +10/-10 points): {nav_clue} {nav_question}",
+        "{_q_opener}Charades expedition in {city} with {director} (+10 points vs. -10 penalty): {nav_clue} {nav_question}",
+        "{_q_opener}Listen to Director {director} in {city} (+10 points right, -10 wrong): {nav_clue} {nav_question}",
+    ),
+    "charades.nav_a": (
+        "{nav_move}, {_because} {nav_reason}.",
+        "To earn +10 points, {nav_move_lower} ({nav_reason}).",
+        "Because {nav_reason}, {nav_move_lower}.",
+        "{nav_move}—{_because} {nav_reason}.",
     ),
 }
 

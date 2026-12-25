@@ -567,6 +567,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Fraction of Mac GPU Worker 0's token stream interleaved with CC0 Standard Ebooks prose play dialogues",
     )
     ap.add_argument(
+        "--bpe-dropout",
+        type=float,
+        default=0.0,
+        help="Lossless Provilkov et al. BPE-Dropout merge-skip rate (e.g. 0.06) during procedural/play encoding (0.0 disables)",
+    )
+    ap.add_argument(
         "--cuda-round-timeout",
         type=float,
         default=480.0,
@@ -813,8 +819,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         t_round0 = time.perf_counter()
 
-        # Synthesize fresh on-the-fly procedural 6-subject tokens in RAM for this round (zero corpora!)
-        enc_fn = lambda s: corp.encode(s, fallback=" ")
+        # Synthesize fresh on-the-fly procedural multi-subject tokens in RAM for this round (zero corpora!)
+        import random as _py_random
+        drop_rng = _py_random.Random(args.seed + 5_000_000 + r_num * 31_337)
+        bpe_drop_p = max(0.0, min(0.25, float(args.bpe_dropout)))
+        enc_fn = lambda s: corp.encode(s, fallback=" ", bpe_dropout=bpe_drop_p, rng=drop_rng)
         fresh_math_stream = (
             synthesize_schoolhouse_token_stream(
                 enc_fn,

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 import heapq
 import json
 from pathlib import Path
+import random
 import re
 
 import numpy as np
@@ -209,11 +210,54 @@ class BPETokenizer:
             self._word_cache[piece] = res
         return res
 
-    def encode(self, text: str) -> np.ndarray:
-        """Encode `text` into int32 BPE token ids."""
+    def _encode_piece_dropout(
+        self,
+        piece: str,
+        dropout_p: float,
+        rng: random.Random,
+    ) -> list[int]:
+        """Provilkov et al. (ACL 2020) BPE-Dropout: skip available merges with probability `dropout_p`.
+
+        Guarantees `decode(encode_with_dropout(text, p, rng)) == text` identically (zero target typos),
+        while regularizing subword segmentation across rounds.
+        """
+        ids = list(piece.encode("utf-8"))
+        ranks = self._merge_ranks
+        while len(ids) >= 2:
+            best_rank = 1_000_000_000
+            best_pair: tuple[int, int] | None = None
+            best_nid = -1
+            for k in range(len(ids) - 1):
+                p = (ids[k], ids[k + 1])
+                info = ranks.get(p)
+                if info is not None and info[0] < best_rank:
+                    if rng.random() < dropout_p:
+                        continue
+                    best_rank, best_nid = info
+                    best_pair = p
+            if best_pair is None:
+                break
+            ids = _merge_pair_in_seq(ids, best_pair[0], best_pair[1], best_nid)
+        return ids
+
+    def encode(
+        self,
+        text: str,
+        *,
+        dropout_p: float = 0.0,
+        rng: random.Random | None = None,
+    ) -> np.ndarray:
+        """Encode `text` into int32 BPE token ids (with optional lossless BPE-Dropout when `dropout_p > 0`)."""
         if not text:
             return np.empty((0,), dtype=np.int32)
         out: list[int] = []
+        if dropout_p > 0.0:
+            active_rng = rng if rng is not None else random.Random()
+            enc_drop = self._encode_piece_dropout
+            p = min(0.5, max(0.0, float(dropout_p)))
+            for piece in pretokenize(text):
+                out.extend(enc_drop(piece, p, active_rng))
+            return np.asarray(out, dtype=np.int32)
         enc_piece = self._encode_piece
         for piece in pretokenize(text):
             out.extend(enc_piece(piece))
