@@ -36,7 +36,7 @@ fit = @ E[(x, y) ~ Dtr] +[i] xent(net(x)[i], y[i]) / L
 fit via adam(0.008, 578) >> adam(0.0024, 153) >> adam(0.0008, 119) batch 24 warmup 51 measure 128
 ```
 
-*(Note: [`models/char.sel`](models/char.sel) and [`models/bpe.sel`](models/bpe.sel)
+*(Note: [`src/models/char.sel`](src/models/char.sel) and [`src/models/bpe.sel`](src/models/bpe.sel)
 carry a default `adam(0.001, 1000) ... decay cosine` line for Ladder A; the
 `tiny` sweeps in [`results/prototyping/`](results/prototyping/README.md) found
 single-stage cosine at low learning rate undertuned relative to piecewise `>>`
@@ -46,8 +46,8 @@ Soft selection `%[j; t] s[j]` weights index $j$ by $\exp(-s_j / t)$, so
 `M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)` masks future positions without a
 dedicated causal-mask primitive.
 
-To compare raw character models ([`models/char.sel`](models/char.sel)),
-byte-level BPE subword models ([`models/bpe.sel`](models/bpe.sel)), and
+To compare raw character models ([`src/models/char.sel`](src/models/char.sel)),
+byte-level BPE subword models ([`src/models/bpe.sel`](src/models/bpe.sel)), and
 character $n$-gram count tables in the same unit, every model is evaluated in
 **nats per character** ($\mathrm{bpc} = \ell / \ln 2$; implemented in
 `bigbabytalk.reference.char_tail_loss`). Because canonical BPE maps each string
@@ -78,6 +78,7 @@ TinyStories prose and dialogue corpora are kept on separate tracks:
 | Ladder A · `A2_5M` (1 pass) | `bpe.sel` | `6,856,192` | `2,200.0M` TinyStories | single run | `0.360` | `0.519` | [`results/ladder/`](results/ladder/README.md) |
 | Ladder A · `A2_20M` (1 pass) | `bpe.sel` | `23,012,864` | `2,200.0M` TinyStories | single run | `0.323` | `0.466` | [`results/ladder/`](results/ladder/README.md) |
 | Ladder A · `A2_80M` (1 pass) | `bpe.sel` | `84,288,768` | `2,200.0M` TinyStories | single run | `0.295` | `0.425` | [`results/ladder/`](results/ladder/README.md) |
+| Ladder A · `A3_40M` (4 passes) | `bpe.sel` | `44,631,168` | `8,800.0M` TinyStories (`4.0x`) | single run | `0.305` | `0.440` | [`results/ladder/`](results/ladder/README.md) |
 | CC0 drama (`113` plays, best `val`) | `r2_08` `large` | `4,201,816` | `43.0M` (`2.71x`, `CC0-1.0`) | single run | `1.165` (`val` @ `03:48`) | `1.680` | [`results/plays/`](results/plays/README.md) |
 | OASST2 trees (best `val`) | `r2_08` `large` | `4,201,816` | `124.5M` (`8.10x`, `Apache-2.0`) | single run | `1.005` (`val` @ `10:45`) | `1.450` | [`results/oasst2/`](results/oasst2/README.md) |
 | SimpleWiki + chat (`0.20`-pass run) | `r2_08` `max` | `70,036,224` | `87.4M` (`SimpleWiki` mix) | single run | `0.989` (`val`) / `1.028` (`test`) | `1.484` | [`results/oasst2/`](results/oasst2/README.md) |
@@ -95,17 +96,17 @@ TinyStories prose and dialogue corpora are kept on separate tracks:
 
 | | What it shows |
 | --- | --- |
-| [`results/tokenizer/`](results/tokenizer/README.md) | [`models/char.sel`](models/char.sel) vs. [`models/bpe.sel`](models/bpe.sel) at equal optimizer steps (`2.41–3.94` chars/token); equal-weight and equal-context controls pending |
-| [`results/ladder/`](results/ladder/README.md) | Ladder A on `2.23 GB` TinyStories: `4` single-pass `A2` sizes drop from `0.406` to `0.295 nats/char` (`0.294` on official `valid`; 1-pass `L = 128` asymptote `~0.21–0.28`), with 4-pass `A3_40M` live past `90%` (`0.307`), `5.55e-17` `cuda-f64` parity on `84.3M` `A2_80M`, and an independent CUDA `A2_80M` training cross-check live (`0.380` @ `390M` c) |
+| [`results/tokenizer/`](results/tokenizer/README.md) | [`src/models/char.sel`](src/models/char.sel) vs. [`src/models/bpe.sel`](src/models/bpe.sel) at equal optimizer steps (`2.41–3.94` chars/token); equal-weight and equal-context controls pending |
+| [`results/ladder/`](results/ladder/README.md) | Ladder A on `2.23 GB` TinyStories: `4` single-pass `A2` sizes drop from `0.406` to `0.295 nats/char` (`0.294` on official `valid`; 1-pass `L = 128` asymptote `~0.21–0.28`), 4-pass `A3_40M` (`44.63M`) finishes at `0.305 nats/char` (`[0.299, 0.312]`, `0.304` on official `valid`), `5.55e-17` `cuda-f64` parity holds on `84.3M` `A2_80M`, and an independent CUDA `A2_80M` training cross-check is live (`0.335` @ `823M` c) |
 | [`results/prototyping/`](results/prototyping/README.md) | 12 published transformer variants (`ALiBi`, `RMSNorm`, `ReLU^2`, `SwiGLU`, tied `codec`, `>>` WSD) across 55 M3 Ultra Metal runs (`3 seeds` on key variants) with zero C++ compiler edits |
 | [`results/epochs/`](results/epochs/README.md) | Single-run comparison of `2.41` passes on `400 MB` (`0.424 nats/char`) vs. `45.2` passes on `22.5 MB` (`0.479 nats/char`, `2,167,552` weights), plus unseen-split LZ77 evidence from two replies |
 | [`results/plays/`](results/plays/README.md) | `113` `CC0-1.0` Standard Ebooks prose plays (pre-1929 US public domain): `val` minimum `1.165 nats/char` at `2.71x` passes (single run) and greedy LZ77 splice analysis of three REPL turns |
 | [`results/oasst2/`](results/oasst2/README.md) | `OpenAssistant/oasst2` conversation trees (`val` minimum `1.005 nats/char` at `8.1x` passes, single run) and a separate `0.20`-pass `70.04M`-weight throughput run on `SimpleWiki + Dolly-15k + oasst2` |
-| [`results/grpo/`](results/grpo/README.md) | Continual GRPO ([`models/grpo.sel`](models/grpo.sel)) & Dream context distillation ([`models/dream.sel`](models/dream.sel), [`docs/DREAM.md`](docs/DREAM.md)): **mechanisms + negative/diagnostic controls** (`4.20M` Step 0 gap `+0.002` null; `0.20`-pass `70.04M` `+0.026 [+0.007, +0.047]`, `+8.5 pp` behav, stops at Step 0 `+0.010` CI gate) |
-| [`results/silicon/`](results/silicon/README.md) | [`models/taught.sel`](models/taught.sel) soft distillation into `babytalk`'s 34,112-weight `Q5.11` `talk_lm.v` chip (`1.483 -> 1.430 nats/char`, single run, verified byte-for-byte in `qref.py`, Icarus Verilog, and `owaveform`) |
+| [`results/grpo/`](results/grpo/README.md) | Continual GRPO ([`src/models/grpo.sel`](src/models/grpo.sel)) & Dream context distillation ([`src/models/dream.sel`](src/models/dream.sel), [`docs/DREAM.md`](docs/DREAM.md)): **mechanisms + negative/diagnostic controls** (`4.20M` Step 0 gap `+0.002` null; `0.20`-pass `70.04M` `+0.026 [+0.007, +0.047]`, `+8.5 pp` behav, stops at Step 0 `+0.010` CI gate) |
+| [`results/silicon/`](results/silicon/README.md) | [`src/models/taught.sel`](src/models/taught.sel) soft distillation into `babytalk`'s 34,112-weight `Q5.11` `talk_lm.v` chip (`1.483 -> 1.430 nats/char`, single run, verified byte-for-byte in `qref.py`, Icarus Verilog, and `owaveform`) |
 
-See [`models/README.md`](models/README.md) for all five `.sel` programs,
-[`experiments/README.md`](experiments/README.md) for sweep and REPL harnesses,
+See [`docs/MODELS.md`](docs/MODELS.md) for all five pure-SEL programs under [`src/models/`](src/models/),
+[`experiments/README.md`](experiments/README.md) for AST-level `.sel` ablations (`sel_mutator.py`), sweep, and REPL harnesses,
 and [`docs/`](docs/) for [`PLAN.md`](docs/PLAN.md),
 [`DISTRIBUTED.md`](docs/DISTRIBUTED.md), [`DREAM.md`](docs/DREAM.md),
 [`DATA_LOADERS.md`](docs/DATA_LOADERS.md), and [`WORKPLAN.md`](docs/WORKPLAN.md).
@@ -131,4 +132,5 @@ python3 experiments/train_and_chat.py --corpus oasst2 --preset large --minutes 1
 python3 experiments/train_and_chat.py --corpus simplewiki --preset max --minutes 120
 
 python3 -m bigbabytalk compile-metal --model bpe --rung A0 --out artifacts/metal/bpe_a0.metal
+python3 experiments/ablate_sel.py --model bpe --mode singles
 ```

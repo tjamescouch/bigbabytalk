@@ -7,7 +7,7 @@ LUT softmax and a 32-step restoring divider, ReLU FFN, exact variance + one-step
 Newton `rsqrt` LayerNorm, output projection, and a 16-bit LFSR Gumbel-max
 autoregressive sampler.
 
-[`models/taught.sel`](../../models/taught.sel) distills a 2-layer `char.sel`
+[`src/models/taught.sel`](../../src/models/taught.sel) distills a 2-layer `char.sel`
 teacher back into that 34,112-weight datapath with zero RTL changes
 (`babytalk/synth/distill_taught.py`).
 
@@ -41,9 +41,9 @@ taught via adam(0.01, 4000) batch 64
 | 1-gram `mumble` | `65` | `1` char | `3.044` / `4.392` | — |
 | 2-gram `parrot` (`parrot_post.v` / `parrot_pre.v`) | `4,225` | `1` char | `2.298` / `3.315` | Bit-exact in Icarus & `owaveform` |
 | 1-layer `talk` (hard labels `xent` only) | `34,112` | `16` chars | `1.483` / `2.140` | Baseline `talk_lm_w.hex` |
-| `models/taught.sel` (`float64` student) | `34,112` | `16` chars | `1.430` / `2.063` (`-0.053`) | — |
-| `models/taught.sel` (`Q5.11` `taught_lm_w.hex`) | `34,112` | `16` chars | `1.430` / `2.063` (`-0.053`) | `97.0%` top-1 match, `0` saturation rails |
-| 2-layer `models/char.sel` teacher | `111,360` | `64` chars | `1.313` / `1.894` *(strided tail)* | — |
+| `src/models/taught.sel` (`float64` student) | `34,112` | `16` chars | `1.430` / `2.063` (`-0.053`) | — |
+| `src/models/taught.sel` (`Q5.11` `taught_lm_w.hex`) | `34,112` | `16` chars | `1.430` / `2.063` (`-0.053`) | `97.0%` top-1 match, `0` saturation rails |
+| 2-layer `src/models/char.sel` teacher | `111,360` | `64` chars | `1.313` / `1.894` *(strided tail)* | — |
 
 Exporting the solved `taught.sel` weights to `Q5.11` fixed-point
 (`taught_lm_w.hex`) retains the `1.430 nats/char` held-out score in integer
@@ -67,7 +67,7 @@ maps `parrot_post.v` to `3,884` `LUT4` + `1` DSP, `parrot_pre.v` to `8,606`
 ## The checks
 
 - **`df64` Metal shader emission (`bigbabytalk.metal`):** `tests/test_bigbabytalk.py`
-  compiles `models/taught.sel` through `sel2metal` in both `f32` and Knuth
+  compiles `src/models/taught.sel` through `sel2metal` in both `f32` and Knuth
   double-float `df64` and checks forward/loss parity.
 - **Fixed-point saturation audit (`babytalk/synth/qref.py`):** `97.0%` top-1
   logit agreement against `float64` across held-out contexts with `0` saturation
