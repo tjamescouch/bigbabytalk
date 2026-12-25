@@ -54,7 +54,7 @@ variance (`seed = 0` single run per neural row):
 | A2 · `A2_5M` (`bpe.sel`, 1 pass) | `6.86M` / `4.76M` | 505 c | `2.20B` (`81`) | `0.360 [0.354, 0.367]` | `0.398` | `0.359 [0.353, 0.365]` | 0.519 |
 | A2 · `A2_20M` (`bpe.sel`, 1 pass) | `23.01M` / `19.34M` | 505 c | `2.20B` (`24`) | `0.323 [0.317, 0.329]` | `0.363` | `0.322 [0.316, 0.328]` | 0.466 |
 | A2 · `A2_80M` (`bpe.sel`, 1 pass) | `84.29M` / `78.00M` | 505 c | `2.20B` (`6.6`) | `0.295 [0.289, 0.301]` | `0.337` | `0.294 [0.289, 0.300]` | 0.425 |
-| *A2 · `A2_80M` (NVIDIA CUDA cross-check, live @ 35.4%)* | *`84.29M` / `78.00M`* | *505 c* | *`779.7M / 2.20B` (`B=64`, `cuda-tc`)* | *`0.335` (`step 24,140`, Gate `±0.006`)* | *`0.383`* | *pending* | *`0.483`* |
+| *A2 · `A2_80M` (NVIDIA CUDA cross-check, live @ 41.7%)* | *`84.29M` / `78.00M`* | *505 c* | *`917.3M / 2.20B` (`B=64`, `cuda-tc`)* | *`0.327` (`step 28,400`, Gate `±0.006`)* | *`0.375`* | *pending* | *`0.472`* |
 | **A3 · `A3_40M` (`bpe.sel`, 4 passes)** | `44.63M` / `39.92M` | 505 c | `8.80B` (`50.0`) | **`0.305 [0.299, 0.312]`** | `0.346` | — | **0.441** |
 
 - **Paired per-window differences across `A2`:** because all four models score
@@ -234,8 +234,8 @@ weights, unmodified [`src/models/bpe.sel`](../../src/models/bpe.sel);
    SHA-256-verified `ts_bpe_full` shards is underway on Google Colab CUDA
    (`--backend cuda-tc`, `batch = 64`, token-matched `warmup = 4,000`, `68,116`
    steps = `2.20B` chars across `T4` / `L4` with lossless `float32` weights +
-   AdamW `m`/`v` checkpoint mirroring across VM hops, live through `step 24,140`
-   / `779.7M` chars = `35.4%` at **`0.335` nats/char** and plotted on the shared
+   AdamW `m`/`v` checkpoint mirroring across VM hops, live through `step 28,400`
+   / `917.3M` chars = `41.7%` at **`0.327` nats/char** and plotted on the shared
    character axis in `a3_prelim.png` above). Final training equivalence
    is withheld until the run completes and is scored against the pre-registered
    `±0.006` nats/char `2,081`-window holdout gate.
