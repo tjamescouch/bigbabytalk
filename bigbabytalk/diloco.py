@@ -15,6 +15,7 @@ Implements the locked Phase 0-2 DiLoCo architecture (`docs/DILOCO.md`, `configs/
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import gc
 import hashlib
 import json
 import math
@@ -960,13 +961,13 @@ class DiLoCoWorker:
         worker_seed = int(assign["seed"])
         step_start = self.local_step
 
-        # Slice a 16M-token window from this worker's shard (or use an on-the-fly procedural stream!)
+        # Slice a stream window from this worker's shard (cap to 2M tokens at L>=512 to bound host RAM)
         t_tr0 = time.perf_counter()
         active_stream = self.shard_stream if shard_stream_override is None else shard_stream_override
-        window_cap = 16_000_000
+        window_cap = 2_000_000 if self.spec.L >= 512 else 16_000_000
         n_shard = int(active_stream.shape[0])
         if n_shard > window_cap:
-            stride = 12_000_000
+            stride = max(500_000, (window_cap * 3) // 4)
             max_start = n_shard - window_cap
             n_windows = max(1, (max_start // stride) + 1)
             win_start = min(max_start, ((round_num % n_windows) * stride))
@@ -1015,10 +1016,18 @@ class DiLoCoWorker:
         )
 
         first_pname = next(iter(self.shapes))
-        with tempfile.TemporaryDirectory() as td:
+        tmp_parent = self.worker_dir / "staging"
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(tmp_parent)) as td:
             td_p = Path(td)
             in_npz = _save_npz(td_p / "worker_in.npz", payload)
             out_npz = td_p / "worker_out.npz"
+            # Free multi-GB Python staging dictionaries before spawning sel2metal subprocess
+            del payload, start_staged
+            if self.param_count > 80_000_000:
+                self.opt_m.clear()
+                self.opt_v.clear()
+                gc.collect()
             proc = _run_sel2metal(
                 [
                     "run",

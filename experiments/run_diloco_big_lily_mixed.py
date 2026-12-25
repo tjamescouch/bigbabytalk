@@ -465,6 +465,27 @@ def hot_mirror_big_lily_checkpoint(theta_f64: dict[str, np.ndarray]) -> None:
             _atomic_save_npz(target, arrays, compressed=False)
 
 
+def _existing_valid_manifest(round_dir: Path, worker_id: str) -> WorkerManifest | None:
+    spec_p = round_dir / "round_spec.json"
+    mp = round_dir / "inbox" / f"manifest_{worker_id}.json"
+    if not spec_p.is_file() or not mp.is_file():
+        return None
+    try:
+        spec_obj = json.loads(spec_p.read_text(encoding="utf-8"))
+        wm = WorkerManifest.from_dict(json.loads(mp.read_text(encoding="utf-8")))
+        dp = round_dir / "inbox" / wm.delta_file
+        if (
+            wm.round == int(spec_obj["round"])
+            and wm.base_weights_sha256 == str(spec_obj["base_weights_sha256"])
+            and dp.is_file()
+            and compute_file_sha256(dp) == wm.delta_file_sha256
+        ):
+            return wm
+    except Exception:
+        return None
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Main Simultaneous Dual-Hardware DiLoCo Orchestrator
 # ---------------------------------------------------------------------------
@@ -695,19 +716,28 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
 
-        # Run Mac Metal GPU, Colab CUDA GPU, and Mac Accelerate CPU Math Specialist SIMULTANEOUSLY!
+        # Run Mac Metal GPU, Colab CUDA GPU, and Mac Accelerate CPU Math Specialist SIMULTANEOUSLY
+        # (reusing any already-completed valid worker manifest in `inbox/` on resume!)
+        cached_mac = _existing_valid_manifest(rdir, "worker_00")
+        cached_cuda = _existing_valid_manifest(rdir, "worker_01")
+        cached_cpu = _existing_valid_manifest(rdir, "worker_02") if cpu_math_worker is not None else None
+
         with ThreadPoolExecutor(max_workers=num_workers) as pool:
-            fut_mac = pool.submit(mac_worker.execute_round, rdir)
-            fut_cuda = pool.submit(
-                execute_remote_colab_worker_round,
-                args.session,
-                local_round_dir=rdir,
-                rung_name=args.rung,
-                wire_dtype=args.wire_dtype,
-                cuda_backend=args.cuda_backend,
-                worker_seed=args.seed + 10_007,
-                shards_dir=shards_dir,
-                shard1_slice=story_shards[1],
+            fut_mac = pool.submit(mac_worker.execute_round, rdir) if cached_mac is None else None
+            fut_cuda = (
+                pool.submit(
+                    execute_remote_colab_worker_round,
+                    args.session,
+                    local_round_dir=rdir,
+                    rung_name=args.rung,
+                    wire_dtype=args.wire_dtype,
+                    cuda_backend=args.cuda_backend,
+                    worker_seed=args.seed + 10_007,
+                    shards_dir=shards_dir,
+                    shard1_slice=story_shards[1],
+                )
+                if cached_cuda is None
+                else None
             )
             fut_cpu = (
                 pool.submit(
@@ -715,12 +745,18 @@ def main(argv: list[str] | None = None) -> int:
                     rdir,
                     shard_stream_override=fresh_math_stream,
                 )
-                if cpu_math_worker is not None
+                if (cpu_math_worker is not None and cached_cpu is None)
                 else None
             )
-            wm_mac: WorkerManifest = fut_mac.result()
-            wm_cuda: dict[str, Any] = fut_cuda.result()
-            wm_cpu: WorkerManifest | None = fut_cpu.result() if fut_cpu is not None else None
+            wm_mac: WorkerManifest = cached_mac if cached_mac is not None else fut_mac.result()  # type: ignore[union-attr]
+            wm_cuda: dict[str, Any] = (
+                cached_cuda.to_dict() if cached_cuda is not None else fut_cuda.result()  # type: ignore[union-attr]
+            )
+            wm_cpu: WorkerManifest | None = (
+                cached_cpu
+                if cached_cpu is not None
+                else (fut_cpu.result() if fut_cpu is not None else None)
+            )
 
         # Outer Nesterov step on Hub (`src/models/diloco.sel` on `--backend cpu` in IEEE-754 float64)
         entry = hub.close_round(preserve_deltas_for_replay=True)
