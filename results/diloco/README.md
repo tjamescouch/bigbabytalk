@@ -96,6 +96,35 @@ Chatting directly with the hot-mirrored checkpoints (zero system prompt) surface
    You (to Big-Lily [Mac-High 104.6M L=1024]) > that's true
    Big-Lily [Mac-High L=1024] > Your dreams are too dull and boring and hard.
    ```
+   By **Round 6/24** (`+36.08M` chars across Metal + CUDA + CPU, unseen 6-subject OOD climbing to **`50.0%` vs. `25.0%` floor**), the hot-reloaded `L = 1024` checkpoint held warm, reciprocal dyadic politeness across four turns with zero speaker drift:
+   ```text
+   You (to Big-Lily [Mac-High 104.6M L=1024]) > Hi
+   Big-Lily [Mac-High L=1024] > Hi! My name is Lily.
+
+   You (to Big-Lily [Mac-High 104.6M L=1024]) > Hello Lily
+   Big-Lily [Mac-High L=1024] > I am happy to see you today.
+
+   You (to Big-Lily [Mac-High 104.6M L=1024]) > so am I!
+   Big-Lily [Mac-High L=1024] > You are right! You are very smart and kind!
+
+   You (to Big-Lily [Mac-High 104.6M L=1024]) > thank you!
+   Big-Lily [Mac-High L=1024] > You're welcome! I'm glad we can be friends.
+   ```
+
+## Native Compiler Support (`sel#57` & `sel2metal#77`)
+
+DiLoCo and `SelMutator` are now first-class primitives in Selection Calculus (`LANGUAGE = 2`), replacing external `.npz` wrapper loops with a single `via` solver pipeline line:
+
+```sel
+bpe via adam(0.0006, 17029) >> diloco(0.7, 0.9, 80) workers 3 batch 8 warmup 1000 decay cosine
+```
+
+```sh
+# Multi-process / multi-machine native C++ device-resident folder sync (zero Python, zero ZIP64):
+sel2metal run src/models/bpe.sel bpe --backend metal-f32 --diloco-dir ./sync --worker 0/3 --out out.npz
+sel2metal run src/models/bpe.sel bpe --backend cuda-tc   --diloco-dir ./sync --worker 1/3
+sel2metal run src/models/bpe.sel bpe --backend cpu       --diloco-dir ./sync --worker 2/3
+```
 
 ## Reproduce
 
