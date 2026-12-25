@@ -557,9 +557,14 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
                 1e-12,
             )
 
-            p64_2x = promote_to_bigger_lily(p32, target_L=64, double_depth=True, clone_symmetry_eps=0.0)
+            p64_2x = promote_to_bigger_lily(p32, target_L=64, double_depth=True, clone_symmetry_eps=0.05)
             self.assertIn("attn3.Wq", p64_2x)
             self.assertIn("ffn3.W2", p64_2x)
+            p64_2x_prefix = {**p64_2x, "posenc0.P": p64_2x["posenc0.P"][:32]}
+            self.assertLess(
+                float(np.max(np.abs(reference.forward_batch(p32, x_probe) - reference.forward_batch(p64_2x_prefix, x_probe)))),
+                1e-12,
+            )
 
             # Verify whole-play Shakespeare & pre-modern exclusion in CC0 plays filter:
             from types import SimpleNamespace

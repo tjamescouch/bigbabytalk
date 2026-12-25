@@ -32,9 +32,13 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-_SIBLING_S2M = REPO_ROOT.parent / "sel2metal-cuda" / "build" / "sel2metal"
-if "SEL2METAL" not in os.environ and _SIBLING_S2M.is_file():
-    os.environ["SEL2METAL"] = str(_SIBLING_S2M)
+for _cand_s2m in (
+    REPO_ROOT.parent / "sel2metal-native" / "build" / "sel2metal",
+    REPO_ROOT.parent / "sel2metal-cuda" / "build" / "sel2metal",
+):
+    if "SEL2METAL" not in os.environ and _cand_s2m.is_file():
+        os.environ["SEL2METAL"] = str(_cand_s2m)
+        break
 
 from bigbabytalk.corpus import load_sharded_corpus, make_eval_windows
 from bigbabytalk.diloco import (
@@ -568,6 +572,12 @@ def main(argv: list[str] | None = None) -> int:
         default=480.0,
         help="Max wall seconds to wait for Colab CUDA worker per round before closing on Mac GPU+CPU quorum",
     )
+    ap.add_argument(
+        "--mac-studio-only",
+        action="store_true",
+        help="Run Bigger-Lily / Big-Lily strictly on Mac Studio (Metal GPU + 32-core Accelerate CPU) with zero Colab calls",
+    )
+    ap.add_argument("--no-hot-mirror", action="store_true", help="Skip mirroring to emergent-inference REPL bundle")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--try-upgrade-gpu", action="store_true")
     args = ap.parse_args(argv)
@@ -589,10 +599,16 @@ def main(argv: list[str] | None = None) -> int:
     init_params = load_params_from_npz(init_npz, shapes)
 
     train_mm = corp.open_train()
-    story_shards = build_contiguous_shards(int(train_mm.shape[0]), 2, min_context_L=spec.L)
-    num_workers = 3 if args.enable_cpu_math_worker else 2
+    n_story_shards = 1 if args.mac_studio_only else 2
+    story_shards = build_contiguous_shards(int(train_mm.shape[0]), n_story_shards, min_context_L=spec.L)
+    cpu_worker_id = "worker_01" if args.mac_studio_only else "worker_02"
+    cpu_shard_id = 1 if args.mac_studio_only else 2
+    if args.mac_studio_only:
+        num_workers = 2 if args.enable_cpu_math_worker else 1
+    else:
+        num_workers = 3 if args.enable_cpu_math_worker else 2
     shards = (
-        (*story_shards, ShardSlice(shard_id=2, start_token=0, end_token=131_072))
+        (*story_shards, ShardSlice(shard_id=cpu_shard_id, start_token=0, end_token=131_072))
         if args.enable_cpu_math_worker
         else story_shards
     )
@@ -606,9 +622,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.enable_cpu_math_worker:
         agg_mode = "norm_bounded_mix"
         m_share = min(0.25, max(0.02, float(args.cpu_math_mix)))
-        story_share = 0.5 * (1.0 - m_share)
-        worker_mix = {"worker_00": story_share, "worker_01": story_share, "worker_02": m_share}
-        worker_overrides["worker_02"] = {
+        if args.mac_studio_only:
+            worker_mix = {"worker_00": 1.0 - m_share, cpu_worker_id: m_share}
+        else:
+            story_share = 0.5 * (1.0 - m_share)
+            worker_mix = {"worker_00": story_share, "worker_01": story_share, cpu_worker_id: m_share}
+        worker_overrides[cpu_worker_id] = {
             "steps": int(args.cpu_math_H),
             "batch_size": int(args.cpu_math_batch),
             "horizon_steps": int(args.rounds) * int(args.cpu_math_H),
@@ -661,12 +680,12 @@ def main(argv: list[str] | None = None) -> int:
             min_tokens=max(131_072, spec.L * max(args.cpu_math_batch, 4) * max(args.cpu_math_H, 8) + 4096),
         )
         cpu_math_worker = DiLoCoWorker(
-            "worker_02",
-            worker_dir=work_dir / "workers" / "worker_02_cpu_math",
+            cpu_worker_id,
+            worker_dir=work_dir / "workers" / f"{cpu_worker_id}_cpu_math",
             spec=spec,
             corpus=corp,
             shard_stream=init_math_stream,
-            shard_id=2,
+            shard_id=cpu_shard_id,
             backend="cpu",
             model_name="bpe",
             wire_dtype=args.wire_dtype,
@@ -676,16 +695,19 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     colab_ready = False
-    try:
-        gpu_desc = ensure_and_stage_colab_worker(
-            args.session,
-            shards_dir=shards_dir,
-            shard1_slice=story_shards[1],
-            try_upgrade_gpu=args.try_upgrade_gpu,
-        )
-        colab_ready = True
-    except Exception as stage_exc:
-        gpu_desc = f"offline ({str(stage_exc)[:120]}) — running Mac Metal + Mac CPU quorum"
+    if args.mac_studio_only:
+        gpu_desc = "disabled (--mac-studio-only: Mac Metal GPU + Mac 32-core CPU)"
+    else:
+        try:
+            gpu_desc = ensure_and_stage_colab_worker(
+                args.session,
+                shards_dir=shards_dir,
+                shard1_slice=story_shards[1],
+                try_upgrade_gpu=args.try_upgrade_gpu,
+            )
+            colab_ready = True
+        except Exception as stage_exc:
+            gpu_desc = f"offline ({str(stage_exc)[:120]}) — running Mac Metal + Mac CPU quorum"
     print(
         f"[diloco-L{spec.L}] Colab CUDA Worker 1: {gpu_desc} | Mac GPU subject_blend={args.gpu_subject_blend:.0%} across {','.join(active_subjects)}",
         flush=True,
@@ -762,11 +784,16 @@ def main(argv: list[str] | None = None) -> int:
             hub.publish_round()
 
         w_banner = (
-            f"Mac GPU ({args.mac_backend}, H={args.H}, +{args.gpu_subject_blend:.0%} 7-subj, +{args.plays_blend:.0%} CC0-plays) || "
-            f"Colab GPU ({args.cuda_backend}, H={args.H}) || "
+            f"Mac GPU ({args.mac_backend}, H={args.H}, +{args.gpu_subject_blend:.0%} 7-subj, +{args.plays_blend:.0%} modern-plays) || "
             f"Mac CPU (float64 7-subject schoolhouse, H={args.cpu_math_H})"
-            if cpu_math_worker is not None
-            else f"Mac ({args.mac_backend}, Shard 0) || Colab ({args.cuda_backend}, Shard 1), H={args.H}"
+            if (args.mac_studio_only and cpu_math_worker is not None)
+            else (
+                f"Mac GPU ({args.mac_backend}, H={args.H}, +{args.gpu_subject_blend:.0%} 7-subj, +{args.plays_blend:.0%} modern-plays) || "
+                f"Colab GPU ({args.cuda_backend}, H={args.H}) || "
+                f"Mac CPU (float64 7-subject schoolhouse, H={args.cpu_math_H})"
+                if cpu_math_worker is not None
+                else f"Mac ({args.mac_backend}, Shard 0) || Colab ({args.cuda_backend}, Shard 1), H={args.H}"
+            )
         )
         print(
             f"\n=== [DiLoCo Tri-Backend L={spec.L} | Round {r_num + 1}/{args.rounds}] {w_banner} ===",
@@ -805,8 +832,8 @@ def main(argv: list[str] | None = None) -> int:
         # Run Mac Metal GPU, Colab CUDA GPU, and Mac Accelerate CPU Schoolhouse Specialist SIMULTANEOUSLY
         # (reusing any already-completed valid worker manifest in `inbox/` on resume!)
         cached_mac = _existing_valid_manifest(rdir, "worker_00")
-        cached_cuda = _existing_valid_manifest(rdir, "worker_01")
-        cached_cpu = _existing_valid_manifest(rdir, "worker_02") if cpu_math_worker is not None else None
+        cached_cuda = None if args.mac_studio_only else _existing_valid_manifest(rdir, "worker_01")
+        cached_cpu = _existing_valid_manifest(rdir, cpu_worker_id) if cpu_math_worker is not None else None
 
         with ThreadPoolExecutor(max_workers=num_workers) as pool:
             fut_mac = (
@@ -856,7 +883,8 @@ def main(argv: list[str] | None = None) -> int:
         # Outer Nesterov step on Hub (`src/models/diloco.sel` on `--backend cpu` in IEEE-754 float64)
         min_quorum = 2 if cpu_math_worker is not None else 1
         entry = hub.close_round(quorum=min_quorum, preserve_deltas_for_replay=True)
-        hot_mirror_big_lily_checkpoint(hub.theta)
+        if not args.no_hot_mirror:
+            hot_mirror_big_lily_checkpoint(hub.theta)
 
         ev = eval_on_sel2metal(
             model="bpe",
@@ -875,8 +903,8 @@ def main(argv: list[str] | None = None) -> int:
             hub.theta, lambda s: corp.encode(s, fallback=" "), L=spec.L
         )
         round_wall_s = time.perf_counter() - t_round0
-        cos_mc = entry["pairwise_delta_cosines"].get("worker_00_vs_worker_01", 0.0)
-        cos_mm = entry["pairwise_delta_cosines"].get("worker_00_vs_worker_02", 0.0)
+        cos_mc = 0.0 if args.mac_studio_only else entry["pairwise_delta_cosines"].get("worker_00_vs_worker_01", 0.0)
+        cos_mm = entry["pairwise_delta_cosines"].get(f"worker_00_vs_{cpu_worker_id}", 0.0)
         chars_seen = int(round(hub.total_tokens_seen * corp.chars_per_token))
 
         rec = {
@@ -893,8 +921,8 @@ def main(argv: list[str] | None = None) -> int:
             "cos_metal_vs_cpu_math": cos_mm,
             "pairwise_cosines": entry["pairwise_delta_cosines"],
             "delta_norm_metal": entry["worker_delta_l2_norms"].get("worker_00", 0.0),
-            "delta_norm_cuda": entry["worker_delta_l2_norms"].get("worker_01", 0.0),
-            "delta_norm_cpu_math": entry["worker_delta_l2_norms"].get("worker_02", 0.0),
+            "delta_norm_cuda": 0.0 if args.mac_studio_only else entry["worker_delta_l2_norms"].get("worker_01", 0.0),
+            "delta_norm_cpu_math": entry["worker_delta_l2_norms"].get(cpu_worker_id, 0.0),
             "averaged_delta_norm": entry["averaged_delta_l2_norm"],
             "outer_vel_norm": entry["outer_vel_l2_norm"],
             "mac_train_s": round(wm_mac.train_s, 2),

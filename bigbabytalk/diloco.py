@@ -161,13 +161,46 @@ def load_params_from_npz(
     shapes: dict[str, tuple[int, ...]],
     *,
     allow_posenc_upscale: bool = True,
+    allow_depth_upscale: bool = True,
     upscale_seed: int = 20261024,
 ) -> dict[str, np.ndarray]:
-    """Load `p::<name>`, `fit.<name>`, or `<name>` weights from `.npz` into `float64` (with lossless `posenc0.P` extension)."""
+    """Load `p::<name>`, `fit.<name>`, or `<name>` weights from `.npz` into `float64` (with `posenc0.P` & `2x` depth promotion)."""
     p = Path(npz_path)
     out: dict[str, np.ndarray] = {}
+    target_nl = sum(1 for k in shapes if k.startswith("attn") and k.endswith(".Wq"))
     with np.load(p, allow_pickle=False) as z:
         files = set(z.files)
+        ckpt_nl = sum(
+            1
+            for b in range(max(1, target_nl))
+            if any(cand in files for cand in (f"p::attn{b}.Wq", f"fit.attn{b}.Wq", f"attn{b}.Wq"))
+        )
+        if allow_depth_upscale and ckpt_nl > 0 and target_nl == 2 * ckpt_nl:
+            src_shapes = {
+                k: sh
+                for k, sh in shapes.items()
+                if not (
+                    (k.startswith("attn") or k.startswith("ffn"))
+                    and int(k.split(".", 1)[0].lstrip("atnf")) >= ckpt_nl
+                )
+            }
+            src_params: dict[str, np.ndarray] = {}
+            for k, sh in src_shapes.items():
+                for cand in (f"p::{k}", f"fit.{k}", k):
+                    if cand in files:
+                        src_params[k] = np.array(z[cand], dtype=np.float64, copy=True)
+                        break
+                else:
+                    raise KeyError(f"Checkpoint {p} missing source parameter {k!r}")
+            target_L = int(shapes["posenc0.P"][0])
+            return promote_to_bigger_lily(
+                src_params,
+                target_L=target_L,
+                double_depth=True,
+                pos_jitter_std=1e-3,
+                clone_symmetry_eps=1e-4,
+                seed=upscale_seed,
+            )
         for k, sh in shapes.items():
             for cand in (f"p::{k}", f"fit.{k}", k):
                 if cand in files:
@@ -1445,15 +1478,18 @@ def promote_to_bigger_lily(
     target_L: int = 2048,
     double_depth: bool = True,
     pos_jitter_std: float = 1e-3,
-    clone_symmetry_eps: float = 1e-4,
+    clone_symmetry_eps: float = 0.05,
     seed: int = 2048,
 ) -> dict[str, np.ndarray]:
     """Promote `Big-Lily` (`NL` blocks, `L_old`) to `Bigger-Lily` (`target_L`, `NL` or `2*NL` blocks).
 
-    When `double_depth=True`, each transformer block `b` is split into an adjacent twin pair
-    `(2*b, 2*b + 1)` with `Wo` and `W2` (and `b2`) scaled by `0.5` plus tiny antisymmetric
-    input-weight perturbations `(+eps, -eps)` on `(Wq/Wk/Wv, W1)` that cancel to `O(eps^2)` on
-    Step 0 while immediately breaking gradient symmetry across the `2*NL` blocks.
+    When `double_depth=True`, uses exact **Identity-Residual Depth Interleaving**:
+      - Even block `2*b` copies trained block `b` bit-for-bit (`x -> x + f_b(x)`),
+      - Odd block `2*b + 1` initializes `Wo = 0, W2 = 0, b2 = 0` (`x' -> x' + 0 = x'`) with
+        distinct symmetry-broken `Wq, Wk, Wv, W1, b1` seeded from block `b` + Gaussian perturbation.
+    This guarantees **bit-for-bit exact Step-0 parity** (`max|d_logit|_f64 == 0.0` on all prefixes
+    `<= L_old`, preserving 100% of trained skills with zero logit shock) while giving every
+    interleaved block non-zero `dL/dWo` and `dL/dW2` gradients from Step 1.
     """
     nl_old = sum(1 for k in params if k.startswith("attn") and k.endswith(".Wq"))
     rng = np.random.default_rng(seed)
@@ -1473,30 +1509,27 @@ def promote_to_bigger_lily(
                 out[f"ffn{b}.{suf}"] = np.asarray(params[f"ffn{b}.{suf}"], dtype=np.float64).copy()
         return out
 
+    eps = float(clone_symmetry_eps) if clone_symmetry_eps > 0.0 else 0.05
     for b in range(nl_old):
         b0, b1 = 2 * b, 2 * b + 1
+        # Even block `2*b`: exact trained block `b`
+        for suf in ("Wq", "Wk", "Wv", "Wo"):
+            out[f"attn{b0}.{suf}"] = np.asarray(params[f"attn{b}.{suf}"], dtype=np.float64).copy()
+        for suf in ("W1", "b1", "W2", "b2"):
+            out[f"ffn{b0}.{suf}"] = np.asarray(params[f"ffn{b}.{suf}"], dtype=np.float64).copy()
+
+        # Odd block `2*b + 1`: identity-residual block (`Wo = 0, W2 = 0, b2 = 0`) with live symmetry-broken inputs
         for suf in ("Wq", "Wk", "Wv"):
             w = np.asarray(params[f"attn{b}.{suf}"], dtype=np.float64)
-            noise = rng.normal(0.0, clone_symmetry_eps * (float(np.std(w)) or 1.0), size=w.shape) if clone_symmetry_eps > 0.0 else 0.0
-            out[f"attn{b0}.{suf}"] = w + noise
-            out[f"attn{b1}.{suf}"] = w - noise
-        wo = 0.5 * np.asarray(params[f"attn{b}.Wo"], dtype=np.float64)
-        out[f"attn{b0}.Wo"] = wo.copy()
-        out[f"attn{b1}.Wo"] = wo.copy()
+            std_w = float(np.std(w)) or 0.02
+            out[f"attn{b1}.{suf}"] = w + rng.normal(0.0, eps * std_w, size=w.shape)
+        out[f"attn{b1}.Wo"] = np.zeros_like(params[f"attn{b}.Wo"], dtype=np.float64)
 
         w1 = np.asarray(params[f"ffn{b}.W1"], dtype=np.float64)
-        n1 = rng.normal(0.0, clone_symmetry_eps * (float(np.std(w1)) or 1.0), size=w1.shape) if clone_symmetry_eps > 0.0 else 0.0
-        out[f"ffn{b0}.W1"] = w1 + n1
-        out[f"ffn{b1}.W1"] = w1 - n1
-        b1_vec = np.asarray(params[f"ffn{b}.b1"], dtype=np.float64)
-        out[f"ffn{b0}.b1"] = b1_vec.copy()
-        out[f"ffn{b1}.b1"] = b1_vec.copy()
-
-        w2 = 0.5 * np.asarray(params[f"ffn{b}.W2"], dtype=np.float64)
-        b2_vec = 0.5 * np.asarray(params[f"ffn{b}.b2"], dtype=np.float64)
-        out[f"ffn{b0}.W2"] = w2.copy()
-        out[f"ffn{b1}.W2"] = w2.copy()
-        out[f"ffn{b0}.b2"] = b2_vec.copy()
-        out[f"ffn{b1}.b2"] = b2_vec.copy()
+        std_w1 = float(np.std(w1)) or 0.02
+        out[f"ffn{b1}.W1"] = w1 + rng.normal(0.0, eps * std_w1, size=w1.shape)
+        out[f"ffn{b1}.b1"] = np.asarray(params[f"ffn{b}.b1"], dtype=np.float64).copy()
+        out[f"ffn{b1}.W2"] = np.zeros_like(params[f"ffn{b}.W2"], dtype=np.float64)
+        out[f"ffn{b1}.b2"] = np.zeros_like(params[f"ffn{b}.b2"], dtype=np.float64)
 
     return out
