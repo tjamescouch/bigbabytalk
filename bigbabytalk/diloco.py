@@ -270,23 +270,44 @@ def run_diloco_outer_step_sel(
     mu: float = 0.9,
     sel_source: str | None = None,
     binary: str | Path | None = None,
+    in_place: bool = False,
+    free_delta_in_place: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], OuterStepTelemetry]:
-    """Execute one outer DiLoCo Nesterov step via `src/models/diloco.sel` on `--backend cpu` in `float64`."""
+    """Execute one outer DiLoCo Nesterov step via `src/models/diloco.sel` on `--backend cpu` in `float64`.
+
+    Streams in fixed `<=64M`-element (`1.536 GB`) buffers directly from/to shaped parameter tensors
+    without allocating full-model 1D flatten copies (saving ~49 GiB of peak RAM on 943M+ models).
+    """
     exe = find_sel2metal(binary)
-    theta_vec = flatten_params_f64(theta_f64, shapes)
-    delta_vec = flatten_params_f64(delta_bar_f64, shapes)
-    vel_vec = flatten_params_f64(vel_f64, shapes)
+    ordered = sorted(shapes)
+    sizes = [int(math.prod(shapes[k])) for k in ordered]
+    total_n = int(sum(sizes))
+
+    if in_place:
+        theta_out = theta_f64
+        vel_out = vel_f64
+        for k, sh in shapes.items():
+            if theta_out[k].dtype != np.float64 or not theta_out[k].flags.c_contiguous or not theta_out[k].flags.writeable:
+                theta_out[k] = np.array(theta_out[k], dtype=np.float64, copy=True).reshape(sh)
+            if vel_out[k].dtype != np.float64 or not vel_out[k].flags.c_contiguous or not vel_out[k].flags.writeable:
+                vel_out[k] = np.array(vel_out[k], dtype=np.float64, copy=True).reshape(sh)
+    else:
+        theta_out = {k: np.empty(shapes[k], dtype=np.float64) for k in ordered}
+        vel_out = {k: np.empty(shapes[k], dtype=np.float64) for k in ordered}
+
+    chunk_n = min(64_000_000, max(1, total_n))
+    buf_t = np.empty(chunk_n, dtype=np.float64)
+    buf_d = np.empty(chunk_n, dtype=np.float64)
+    buf_v = np.empty(chunk_n, dtype=np.float64)
 
     t0 = time.perf_counter()
-    total_n = int(theta_vec.size)
-    # Chunk into <=64M float64 elements (3 * 64M * 8B = 1.536 GB < Python's 2.0 GiB ZIP64 threshold)
-    # so `src/models/diloco.sel` executes in exact IEEE-754 float64 up to 1B+ parameters.
-    chunk_n = 64_000_000
-    theta_next_vec = np.empty(total_n, dtype=np.float64)
-    vel_next_vec = np.empty(total_n, dtype=np.float64)
     d_sq_tot = 0.0
     v_sq_tot = 0.0
     s_sq_tot = 0.0
+
+    # Build `(key_index, tensor_start, tensor_end, chunk_start, chunk_end)` spans for exact 64M chunks
+    k_idx = 0
+    k_off = 0
 
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
@@ -296,15 +317,36 @@ def run_diloco_outer_step_sel(
             sel_file.write_text(sel_source + "\n", encoding="utf-8")
 
         for off in range(0, total_n, chunk_n):
-            end = min(total_n, off + chunk_n)
+            n_cur = min(chunk_n, total_n - off)
+            spans: list[tuple[str, int, int, int, int, bool]] = []
+            filled = 0
+            while filled < n_cur:
+                k = ordered[k_idx]
+                sz = sizes[k_idx]
+                take = min(n_cur - filled, sz - k_off)
+                t_flat = np.asarray(theta_f64[k], dtype=np.float64).reshape(-1)
+                d_flat = np.asarray(delta_bar_f64[k], dtype=np.float64).reshape(-1)
+                v_flat = np.asarray(vel_f64[k], dtype=np.float64).reshape(-1)
+                buf_t[filled : filled + take] = t_flat[k_off : k_off + take]
+                buf_d[filled : filled + take] = d_flat[k_off : k_off + take]
+                buf_v[filled : filled + take] = v_flat[k_off : k_off + take]
+                finishes_key = (k_off + take == sz)
+                spans.append((k, k_off, k_off + take, filled, filled + take, finishes_key))
+                filled += take
+                if finishes_key:
+                    k_idx += 1
+                    k_off = 0
+                else:
+                    k_off += take
+
             in_npz = td_p / "outer_in.npz"
             out_npz = td_p / "outer_out.npz"
             _save_npz(
                 in_npz,
                 {
-                    "Theta": theta_vec[off:end],
-                    "Delta": delta_vec[off:end],
-                    "Vel": vel_vec[off:end],
+                    "Theta": buf_t[:n_cur],
+                    "Delta": buf_d[:n_cur],
+                    "Vel": buf_v[:n_cur],
                     "ETA": np.asarray(float(eta), dtype=np.float64),
                     "MU": np.asarray(float(mu), dtype=np.float64),
                 },
@@ -328,20 +370,24 @@ def run_diloco_outer_step_sel(
                 binary=exe,
             )
             with np.load(out_npz, allow_pickle=False) as z:
-                theta_next_vec[off:end] = np.asarray(z["theta_next"], dtype=np.float64).reshape(-1)
-                vel_next_vec[off:end] = np.asarray(z["vel_next"], dtype=np.float64).reshape(-1)
+                tn_chunk = np.asarray(z["theta_next"], dtype=np.float64).reshape(-1)
+                vn_chunk = np.asarray(z["vel_next"], dtype=np.float64).reshape(-1)
                 d_sq_tot += float(np.asarray(z["delta_sq_norm"]).reshape(-1)[0])
                 v_sq_tot += float(np.asarray(z["vel_sq_norm"]).reshape(-1)[0])
                 s_sq_tot += float(np.asarray(z["step_sq_norm"]).reshape(-1)[0])
+                for k, ts0, ts1, cs0, cs1, fin in spans:
+                    theta_out[k].reshape(-1)[ts0:ts1] = tn_chunk[cs0:cs1]
+                    vel_out[k].reshape(-1)[ts0:ts1] = vn_chunk[cs0:cs1]
+                    if fin and free_delta_in_place:
+                        delta_bar_f64.pop(k, None)
             in_npz.unlink(missing_ok=True)
             out_npz.unlink(missing_ok=True)
 
+    del buf_t, buf_d, buf_v
     dt = time.perf_counter() - t0
-    theta_next = unflatten_params_f64(theta_next_vec, shapes)
-    vel_next = unflatten_params_f64(vel_next_vec, shapes)
     return (
-        theta_next,
-        vel_next,
+        theta_out,
+        vel_out,
         OuterStepTelemetry(
             delta_l2_norm=math.sqrt(max(0.0, d_sq_tot)),
             vel_l2_norm=math.sqrt(max(0.0, v_sq_tot)),
@@ -533,8 +579,24 @@ class DiLoCoHub:
         rr = self.round if r is None else int(r)
         return self.hub_dir / "rounds" / f"round_{rr:06d}"
 
+    def offload_ram(self) -> None:
+        """Release canonical float64 `theta` & `vel` from Python RAM while GPU worker subprocesses execute."""
+        if not self.theta and not self.vel:
+            return
+        if not self.checkpoint_path.is_file():
+            self.save_hub_checkpoint()
+        self.theta.clear()
+        self.vel.clear()
+        gc.collect()
+
+    def ensure_loaded_ram(self) -> None:
+        """Reload canonical float64 `theta` & `vel` from `hub_checkpoint.npz` if previously offloaded."""
+        if not self.theta or not self.vel:
+            self._load_hub_checkpoint(self.checkpoint_path)
+
     def save_hub_checkpoint(self) -> Path:
         """Write ALL hub state (`theta`, `vel` in `float64`, `round`, and `ledger`) into one atomic `.npz`."""
+        self.ensure_loaded_ram()
         meta = {
             "rung": self.spec.name,
             "model_name": self.model_name,
@@ -601,6 +663,7 @@ class DiLoCoHub:
 
     def publish_round(self) -> Path:
         """Publish `rounds/round_XXXXXX/shared_weights.npz` and `round_spec.json`."""
+        self.ensure_loaded_ram()
         rdir = self.round_dir(self.round)
         rdir.mkdir(parents=True, exist_ok=True)
         (rdir / "inbox").mkdir(parents=True, exist_ok=True)
@@ -668,6 +731,7 @@ class DiLoCoHub:
         heldout_screen_fn: Any | None = None,
     ) -> dict[str, Any]:
         """Screen inbox manifests for current round, average deltas weighted by tokens, and step `diloco.sel`."""
+        self.ensure_loaded_ram()
         rdir = self.round_dir(self.round)
         spec_obj = json.loads((rdir / "round_spec.json").read_text(encoding="utf-8"))
         expected_base_sha = str(spec_obj["base_weights_sha256"])
@@ -679,11 +743,12 @@ class DiLoCoHub:
         accepted: list[ tuple[WorkerManifest, dict[str, np.ndarray]] ] = []
         rejected: list[dict[str, Any]] = []
 
-        # Reference shared wire weights so hub screening can optionally evaluate candidate single-worker weights
+        # Only allocate 7 GiB `base_wire_theta` when `heldout_screen_fn` actually uses it!
         base_wire_theta: dict[str, np.ndarray] = {}
-        with np.load(rdir / spec_obj["shared_weights_file"], allow_pickle=False) as zw:
-            for k, sh in self.shapes.items():
-                base_wire_theta[k] = np.asarray(zw[f"p::{k}"], dtype=np.float64).reshape(sh)
+        if heldout_screen_fn is not None:
+            with np.load(rdir / spec_obj["shared_weights_file"], allow_pickle=False) as zw:
+                for k, sh in self.shapes.items():
+                    base_wire_theta[k] = np.asarray(zw[f"p::{k}"], dtype=np.float64).reshape(sh)
 
         for mp in manifest_paths:
             raw = json.loads(mp.read_text(encoding="utf-8"))
@@ -785,12 +850,16 @@ class DiLoCoHub:
         else:
             weights = [float(wm.tokens) / float(total_round_tokens) for wm, _ in accepted]
 
-        # Compute per-worker delta norms and pairwise cosines in float64
-        flat_deltas = [flatten_params_f64(df64, self.shapes) for _, df64 in accepted]
-        worker_norms = {
-            accepted[i][0].worker_id: float(np.linalg.norm(flat_deltas[i]))
-            for i in range(len(accepted))
-        }
+        # Compute per-worker delta norms and pairwise cosines tensor-by-tensor (zero 7 GiB flat_deltas copy!)
+        ordered_keys = sorted(self.shapes)
+        worker_norms: dict[str, float] = {}
+        for i, (wm_i, df_i) in enumerate(accepted):
+            sq_sum = 0.0
+            for k in ordered_keys:
+                v_flat = df_i[k].reshape(-1)
+                sq_sum += float(np.dot(v_flat, v_flat))
+            worker_norms[wm_i.worker_id] = math.sqrt(max(0.0, sq_sum))
+
         pairwise_cosines: dict[str, float] = {}
         for i in range(len(accepted)):
             for j in range(i + 1, len(accepted)):
@@ -798,21 +867,30 @@ class DiLoCoHub:
                 nj = worker_norms[accepted[j][0].worker_id]
                 pair_key = f"{accepted[i][0].worker_id}_vs_{accepted[j][0].worker_id}"
                 if ni > 1e-15 and nj > 1e-15:
-                    pairwise_cosines[pair_key] = float(np.dot(flat_deltas[i], flat_deltas[j]) / (ni * nj))
+                    dot_ij = 0.0
+                    df_i = accepted[i][1]
+                    df_j = accepted[j][1]
+                    for k in ordered_keys:
+                        dot_ij += float(np.dot(df_i[k].reshape(-1), df_j[k].reshape(-1)))
+                    pairwise_cosines[pair_key] = float(dot_ij / (ni * nj))
                 else:
                     pairwise_cosines[pair_key] = 0.0
 
-        # Token-weighted average delta in float64
-        delta_bar: dict[str, np.ndarray] = {
-            k: np.zeros(sh, dtype=np.float64) for k, sh in self.shapes.items()
-        }
-        for w_i, (_, df64) in zip(weights, accepted):
-            for k in self.shapes:
-                delta_bar[k] += w_i * df64[k]
+        # Token-weighted average delta in float64 (reusing single-worker dict in-place when K=1!)
+        accepted_wms = [wm for wm, _ in accepted]
+        if len(accepted) == 1 and abs(weights[0] - 1.0) < 1e-12:
+            delta_bar = accepted[0][1]
+            accepted.clear()
+        else:
+            delta_bar = {}
+            for k, sh in self.shapes.items():
+                acc_k = np.zeros(sh, dtype=np.float64)
+                for w_i, (_, df64) in zip(weights, accepted):
+                    acc_k += w_i * df64.pop(k)
+                delta_bar[k] = acc_k
+            accepted.clear()
+        gc.collect()
 
-        # When wire_dtype != float64 and K=1, eta=1, mu=0 (`B1` on float32 wire),note that workers
-        # started from `base_wire_theta` (the published wire copy of `self.theta`). Stepping from
-        # `self.theta` in float64 implements exact DiLoCo canonical float64 hub state (`theta^{(t)}`).
         theta_prev_sha = compute_tensors_sha256(self.theta, "float64")
         theta_next, vel_next, outer_tel = run_diloco_outer_step_sel(
             self.theta,
@@ -823,7 +901,10 @@ class DiLoCoHub:
             mu=self.mu,
             sel_source=self.sel_outer_source,
             binary=self.binary,
+            in_place=True,
+            free_delta_in_place=True,
         )
+        gc.collect()
         hub_step_s = time.perf_counter() - t_hub0
 
         self.theta = theta_next
@@ -832,20 +913,20 @@ class DiLoCoHub:
         closed_round = self.round
         self.round += 1
 
-        max_train_s = max(wm.train_s for wm, _ in accepted)
-        max_dl_s = max(wm.download_s for wm, _ in accepted)
-        max_ul_s = max(wm.upload_s for wm, _ in accepted)
+        max_train_s = max(wm.train_s for wm in accepted_wms)
+        max_dl_s = max(wm.download_s for wm in accepted_wms)
+        max_ul_s = max(wm.upload_s for wm in accepted_wms)
         non_train_s = max_dl_s + max_ul_s + hub_step_s
         round_total_s = max_train_s + non_train_s
         overhead_frac = (non_train_s / round_total_s) if round_total_s > 1e-12 else 0.0
-        bytes_transferred = sum(wm.bytes_downloaded + wm.bytes_uploaded for wm, _ in accepted)
+        bytes_transferred = sum(wm.bytes_downloaded + wm.bytes_uploaded for wm in accepted_wms)
 
         ledger_entry = {
             "round": closed_round,
             "next_round": self.round,
-            "accepted_workers": [wm.to_dict() for wm, _ in accepted],
+            "accepted_workers": [wm.to_dict() for wm in accepted_wms],
             "rejected_workers": rejected,
-            "token_weights": {accepted[i][0].worker_id: weights[i] for i in range(len(accepted))},
+            "token_weights": {accepted_wms[i].worker_id: weights[i] for i in range(len(accepted_wms))},
             "round_tokens": int(total_round_tokens),
             "cumulative_tokens_seen": int(self.total_tokens_seen),
             "theta_prev_f64_sha256": theta_prev_sha,
@@ -871,7 +952,7 @@ class DiLoCoHub:
         self.save_hub_checkpoint()
 
         if not preserve_deltas_for_replay:
-            for wm, _ in accepted:
+            for wm in accepted_wms:
                 (inbox / wm.delta_file).unlink(missing_ok=True)
 
         done_steps = self.round * self.inner_steps_H
@@ -988,7 +1069,17 @@ class DiLoCoWorker:
             self.Yte_small = Y_h
 
         if self.local_state_path.is_file():
-            self._load_local_state()
+            if self.param_count > 250_000_000:
+                # Lazy-load 7 GiB AdamW state only during `execute_round` staging to keep idle worker RAM ~0 B
+                with np.load(self.local_state_path, allow_pickle=False) as z:
+                    self.local_step = int(np.asarray(z["local_step"]).reshape(-1)[0])
+                self.opt_m.clear()
+                self.opt_v.clear()
+            else:
+                self._load_local_state()
+        elif self.param_count > 250_000_000:
+            self.opt_m.clear()
+            self.opt_v.clear()
 
     @property
     def local_state_path(self) -> Path:
@@ -1102,6 +1193,12 @@ class DiLoCoWorker:
             chunk_seed = worker_seed
 
         start_staged = {k: np.asarray(v, dtype=self._staging_dtype) for k, v in start_wire_params.items()}
+        if not self.opt_m or not self.opt_v:
+            if self.local_state_path.is_file():
+                self._load_local_state()
+            else:
+                self.opt_m = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
+                self.opt_v = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
         worker_spec = replace(self.spec, batch=batch_size, warmup_steps=warmup_steps)
         meas_cap = batch_size if self.spec.L >= 1024 else max(batch_size, 16)
         via_clause = build_via_clause(
@@ -1183,14 +1280,20 @@ class DiLoCoWorker:
 
         self.local_step = step_start + steps
         self.save_local_state()
+        if self.param_count > 250_000_000:
+            self.opt_m.clear()
+            self.opt_v.clear()
+            gc.collect()
         train_s = time.perf_counter() - t_tr0
 
         # Compute displacement delta: shared_start - worker_trained, quantized to wire_dtype
         t_ul0 = time.perf_counter()
         delta_wire: dict[str, np.ndarray] = {}
         for k in sorted(self.shapes):
-            diff_f64 = np.asarray(start_wire_params[k], dtype=np.float64) - trained_f64[k]
+            diff_f64 = np.asarray(start_wire_params.pop(k), dtype=np.float64) - trained_f64.pop(k)
             delta_wire[k] = np.ascontiguousarray(diff_f64.astype(self._wire_np_dtype))
+        del start_wire_params, trained_f64
+        gc.collect()
 
         inbox = round_dir / "inbox"
         inbox.mkdir(parents=True, exist_ok=True)

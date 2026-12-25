@@ -54,6 +54,7 @@ from bigbabytalk.diloco import (
     load_params_from_npz,
 )
 from bigbabytalk.metal import eval_on_sel2metal
+from bigbabytalk.preschool_benchmarks import load_preschool_benchmark
 from bigbabytalk.procedural_math import (
     evaluate_heldout_arithmetic_accuracy,
 )
@@ -568,6 +569,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Fraction of Mac GPU Worker 0's token stream interleaved with CC0 Standard Ebooks prose play dialogues",
     )
     ap.add_argument(
+        "--preschool-blend",
+        type=float,
+        default=0.15,
+        help="Fraction of Mac GPU Worker 0's token stream interleaved with cached ~/.cache/sel/benchmarks train-only preschool Q&A (bAbI + ARC-Easy train splits; 0.0 disables)",
+    )
+    ap.add_argument(
         "--bpe-dropout",
         type=float,
         default=0.0,
@@ -628,11 +635,16 @@ def main(argv: list[str] | None = None) -> int:
     dims = spec.sel_data_dims(corp.vocab_size)
     shapes = param_shapes(**{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
 
-    init_npz = Path(args.init_npz)
-    if not init_npz.is_file() and FALLBACK_INIT_NPZ.is_file():
-        init_npz = FALLBACK_INIT_NPZ
-    print(f"[diloco-L{spec.L}] Loading warm L={spec.L} Big-Lily checkpoint from {init_npz}...", flush=True)
-    init_params = load_params_from_npz(init_npz, shapes)
+    work_dir_early = Path(args.work_dir)
+    if (work_dir_early / "hub" / "hub_checkpoint.npz").is_file():
+        print(f"[diloco-L{spec.L}] Resuming directly from {work_dir_early / 'hub' / 'hub_checkpoint.npz'} (skipping duplicate init_npz load)...", flush=True)
+        init_params = None
+    else:
+        init_npz = Path(args.init_npz)
+        if not init_npz.is_file() and FALLBACK_INIT_NPZ.is_file():
+            init_npz = FALLBACK_INIT_NPZ
+        print(f"[diloco-L{spec.L}] Loading warm L={spec.L} Big-Lily checkpoint from {init_npz}...", flush=True)
+        init_params = load_params_from_npz(init_npz, shapes)
 
     train_mm = corp.open_train()
     n_story_shards = 1 if args.mac_studio_only else 2
@@ -763,61 +775,184 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
-    # Measure Round-0 initial holdout nats/char on spec.L strided windows + OOD multi-subject & arithmetic accuracy
-    ev0 = eval_on_sel2metal(
-        model="bpe",
-        spec=spec,
-        params=hub.theta,
-        Xte=Xte,
-        Yte=Yte,
-        vocab_size=corp.vocab_size,
-        clen=clen,
-        sel2metal_backend=args.mac_backend,
-    )
-    math0 = evaluate_heldout_arithmetic_accuracy(
-        hub.theta, lambda s: corp.encode(s, fallback=" "), L=spec.L
-    )
-    subj0 = evaluate_heldout_subjects_accuracy(
-        hub.theta, lambda s: corp.encode(s, fallback=" "), L=spec.L
-    )
-    print(
-        f"[diloco-L{spec.L} | start round={hub.round}] L={spec.L} holdout full={ev0['loss']:.5f} | "
-        f"strided_tail={ev0['tail_loss']:.5f} nats/char | OOD_subjects={float(subj0['accuracy'])*100:.1f}% "
-        f"(math={math0['accuracy']*100:.1f}%, floor=25.0%)",
-        flush=True,
-    )
+    def _build_preschool_train_tokens(enc_callable: Any, *, rng_seed: int, target_tokens: int) -> np.ndarray:
+        """Encode train-only preschool Q&A (`babi/train` + `arc_easy/train` from `~/.cache/sel/benchmarks/`) into native-BPE dialogue tokens."""
+        import random as _ps_rng
+
+        rng = _ps_rng.Random(rng_seed)
+        pool = []
+        for s_name in ("babi", "arc_easy"):
+            try:
+                pool.extend(
+                    load_preschool_benchmark(
+                        s_name,  # type: ignore[arg-type]
+                        split="train",
+                        limit=512,
+                        shuffle=True,
+                        seed=rng_seed + (17 if s_name == "babi" else 31),
+                    )
+                )
+            except Exception:
+                continue
+        if not pool:
+            return np.zeros((0,), dtype=np.uint16)
+        rng.shuffle(pool)
+        out_ids: list[int] = []
+        idx = 0
+        while len(out_ids) < target_tokens:
+            it = pool[idx % len(pool)]
+            idx += 1
+            q_body = f"{it.context} {it.question}".strip().replace('"', "'")
+            a_body = it.answer_text.strip().replace('"', "'")
+            if not q_body or not a_body:
+                continue
+            q_verb = "asked" if q_body.endswith("?") else "said"
+            a_end = "" if a_body[-1] in ".!?" else "."
+            episode = f'"{q_body}" {q_verb} Sam.\n"{a_body}{a_end}" said Lily.\n\n'
+            out_ids.extend(int(t) for t in enc_callable(episode))
+        return np.asarray(out_ids[:target_tokens], dtype=np.uint16)
+
+    def _eval_fast_ood_and_preschool(theta_dict: dict[str, np.ndarray]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Evaluate held-out math, 12-subject OOD, and held-out preschool test benchmarks using compact float32 views & L<=256."""
+        from bigbabytalk import reference as _ref
+
+        eval_L = min(int(spec.L), 256)
+        theta_f32: dict[str, np.ndarray] = {}
+        for k, v in theta_dict.items():
+            if k == "posenc0.P" and v.shape[0] > eval_L:
+                theta_f32[k] = np.asarray(v[:eval_L], dtype=np.float32)
+            else:
+                theta_f32[k] = np.asarray(v, dtype=np.float32)
+        enc_plain = lambda s: corp.encode(s, fallback=" ")
+        m_res = evaluate_heldout_arithmetic_accuracy(theta_f32, enc_plain, L=eval_L)
+        s_res = evaluate_heldout_subjects_accuracy(theta_f32, enc_plain, L=eval_L)
+
+        # Held-out preschool test evaluation (`babi/test` + `arc_easy/test` + `blimp/test`, strictly disjoint from `train`!)
+        ps_by_suite: dict[str, float] = {}
+        ps_hits = 0
+        ps_tot = 0
+        for s_name in ("babi", "arc_easy", "blimp"):
+            try:
+                items = load_preschool_benchmark(s_name, split="test", limit=12, shuffle=True, seed=4242)  # type: ignore[arg-type]
+            except Exception:
+                continue
+            if not items:
+                continue
+            s_hit = 0
+            s_cnt = 0
+            for it in items:
+                if not it.choices or it.correct_index < 0:
+                    continue
+                p_ids = [int(x) for x in enc_plain(it.format_prompt() + " ")] if it.format_prompt() else []
+                rows: list[list[int]] = []
+                spans: list[tuple[int, list[int]]] = []
+                max_row = 8
+                for ch in it.choices:
+                    c_ids = [int(x) for x in enc_plain(ch)] or [0]
+                    seq = (p_ids + c_ids)[-(eval_L + 1) :]
+                    if len(seq) < 2:
+                        seq = [0, c_ids[0]]
+                    c_eff = c_ids[-min(len(c_ids), len(seq) - 1) :]
+                    st_pos = len(seq) - 1 - len(c_eff)
+                    rows.append(seq[:-1])
+                    spans.append((st_pos, c_eff))
+                    max_row = max(max_row, len(seq) - 1)
+                X_b = np.zeros((len(rows), max_row), dtype=np.int32)
+                for ri, r_seq in enumerate(rows):
+                    X_b[ri, : len(r_seq)] = np.asarray(r_seq, dtype=np.int32)
+                logits_b = _ref.forward_batch(
+                    {k: (v[:max_row] if k == "posenc0.P" else v) for k, v in theta_f32.items()},
+                    X_b,
+                )
+                best_ci = 0
+                best_lp = -1e30
+                for ci, (st_pos, c_eff) in enumerate(spans):
+                    lp = 0.0
+                    for ti, tok_id in enumerate(c_eff):
+                        row_lg = np.asarray(logits_b[ci, st_pos + ti], dtype=np.float64)
+                        mx = float(np.max(row_lg))
+                        lp += float(row_lg[tok_id] - (mx + math.log(float(np.sum(np.exp(row_lg - mx))))))
+                    lp /= float(max(1, len(c_eff)))
+                    if lp > best_lp:
+                        best_lp = lp
+                        best_ci = ci
+                hit = int(best_ci == it.correct_index)
+                s_hit += hit
+                s_cnt += 1
+            if s_cnt > 0:
+                ps_by_suite[s_name] = round(s_hit / float(s_cnt), 4)
+                ps_hits += s_hit
+                ps_tot += s_cnt
+        del theta_f32
+        gc.collect()
+        ps_res = {
+            "accuracy": round(ps_hits / float(max(1, ps_tot)), 4) if ps_tot > 0 else 0.0,
+            "evaluated": ps_tot,
+            "by_suite": ps_by_suite,
+        }
+        return m_res, s_res, ps_res
 
     progress_path = work_dir / "diloco_big_lily_progress.json"
-    progress: dict[str, Any] = (
-        json.loads(progress_path.read_text(encoding="utf-8"))
-        if progress_path.is_file()
-        else {
-            "rung": args.rung,
-            "params": hub.param_count,
-            "context_L": spec.L,
-            "num_workers": num_workers,
-            "aggregation_mode": agg_mode,
-            "worker_mix_weights": worker_mix,
-            "batch_per_gpu_worker": spec.batch,
-            "inner_steps_H": args.H,
-            "cpu_math_H": args.cpu_math_H if args.enable_cpu_math_worker else 0,
-            "cpu_math_batch": args.cpu_math_batch if args.enable_cpu_math_worker else 0,
-            "wire_dtype": args.wire_dtype,
-            "eta": args.eta,
-            "mu": args.mu,
-            "mac_backend": args.mac_backend,
-            "cuda_backend": args.cuda_backend,
-            "cuda_gpu": gpu_desc,
-            "start_full_nats_per_char": ev0["loss"],
-            "start_tail_nats_per_char": ev0["tail_loss"],
-            "start_ood_math_accuracy": math0["accuracy"],
-            "start_ood_subjects_accuracy": subj0["accuracy"],
-            "start_ood_by_subject": subj0["by_subject"],
-            "subjects": list(active_subjects),
-            "gpu_subject_blend": float(args.gpu_subject_blend),
-            "rounds": [],
-        }
-    )
+    if progress_path.is_file() and hub.round > 0:
+        progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        progress["subjects"] = list(active_subjects)
+        progress["gpu_subject_blend"] = float(args.gpu_subject_blend)
+        progress["preschool_blend"] = float(args.preschool_blend)
+        print(
+            f"[diloco-L{spec.L} | resume round={hub.round}] Skipping redundant Round-0 re-eval; entering Round {hub.round + 1} immediately!",
+            flush=True,
+        )
+    else:
+        ev0 = eval_on_sel2metal(
+            model="bpe",
+            spec=spec,
+            params=hub.theta,
+            Xte=Xte,
+            Yte=Yte,
+            vocab_size=corp.vocab_size,
+            clen=clen,
+            sel2metal_backend=args.mac_backend,
+        )
+        math0, subj0, preschool0 = _eval_fast_ood_and_preschool(hub.theta)
+        print(
+            f"[diloco-L{spec.L} | start round={hub.round}] L={spec.L} holdout full={ev0['loss']:.5f} | "
+            f"strided_tail={ev0['tail_loss']:.5f} nats/char | OOD_subjects={float(subj0['accuracy'])*100:.1f}% "
+            f"(math={math0['accuracy']*100:.1f}%) | preschool_test={float(preschool0['accuracy'])*100:.1f}% {preschool0['by_suite']}",
+            flush=True,
+        )
+        progress = (
+            json.loads(progress_path.read_text(encoding="utf-8"))
+            if progress_path.is_file()
+            else {
+                "rung": args.rung,
+                "params": hub.param_count,
+                "context_L": spec.L,
+                "num_workers": num_workers,
+                "aggregation_mode": agg_mode,
+                "worker_mix_weights": worker_mix,
+                "batch_per_gpu_worker": spec.batch,
+                "inner_steps_H": args.H,
+                "cpu_math_H": args.cpu_math_H if args.enable_cpu_math_worker else 0,
+                "cpu_math_batch": args.cpu_math_batch if args.enable_cpu_math_worker else 0,
+                "wire_dtype": args.wire_dtype,
+                "eta": args.eta,
+                "mu": args.mu,
+                "mac_backend": args.mac_backend,
+                "cuda_backend": args.cuda_backend,
+                "cuda_gpu": gpu_desc,
+                "start_full_nats_per_char": ev0["loss"],
+                "start_tail_nats_per_char": ev0["tail_loss"],
+                "start_ood_math_accuracy": math0["accuracy"],
+                "start_ood_subjects_accuracy": subj0["accuracy"],
+                "start_ood_by_subject": subj0["by_subject"],
+                "start_preschool_test_accuracy": preschool0["accuracy"],
+                "start_preschool_by_suite": preschool0["by_suite"],
+                "subjects": list(active_subjects),
+                "gpu_subject_blend": float(args.gpu_subject_blend),
+                "preschool_blend": float(args.preschool_blend),
+                "rounds": [],
+            }
+        )
     _atomic_write_json(progress_path, progress)
 
     t_run0 = time.perf_counter()
@@ -861,20 +996,45 @@ def main(argv: list[str] | None = None) -> int:
             if cpu_math_worker is not None
             else None
         )
+        total_gpu_toks = max(262_144, int(args.H) * int(spec.batch) * int(spec.L) + 16_384)
         fresh_mac_gpu_stream = (
             synthesize_blended_story_and_subjects_stream(
                 train_mm[story_shards[0].start_token : story_shards[0].end_token],
                 enc_fn,
                 seed=args.seed + 2_000_000 + r_num * 17_389,
-                total_tokens=max(262_144, int(args.H) * int(spec.batch) * int(spec.L) + 16_384),
+                total_tokens=total_gpu_toks,
                 subject_fraction=float(args.gpu_subject_blend),
                 plays_fraction=float(args.plays_blend),
                 block_tokens=max(2048, int(spec.L) * 2),
                 subjects=active_subjects,
             )
-            if (float(args.gpu_subject_blend) > 0.0 or float(args.plays_blend) > 0.0)
+            if (float(args.gpu_subject_blend) > 0.0 or float(args.plays_blend) > 0.0 or float(args.preschool_blend) > 0.0)
             else None
         )
+        if fresh_mac_gpu_stream is not None and float(args.preschool_blend) > 0.0:
+            ps_frac = min(0.50, max(0.0, float(args.preschool_blend)))
+            ps_tok_budget = int(round(len(fresh_mac_gpu_stream) * ps_frac))
+            if ps_tok_budget >= max(512, int(spec.L)):
+                ps_toks = _build_preschool_train_tokens(
+                    enc_fn,
+                    rng_seed=args.seed + 3_000_000 + r_num * 23_563,
+                    target_tokens=ps_tok_budget,
+                )
+                if len(ps_toks) > 0:
+                    blk = max(1024, int(spec.L))
+                    n_blks = max(1, len(ps_toks) // blk)
+                    stride_dst = max(blk, len(fresh_mac_gpu_stream) // n_blks)
+                    stream_mut = np.array(fresh_mac_gpu_stream, dtype=np.uint16, copy=True)
+                    for bi in range(n_blks):
+                        s_src = bi * blk
+                        e_src = min(len(ps_toks), s_src + blk)
+                        s_dst = min(max(0, len(stream_mut) - (e_src - s_src)), bi * stride_dst)
+                        stream_mut[s_dst : s_dst + (e_src - s_src)] = ps_toks[s_src:e_src]
+                    fresh_mac_gpu_stream = stream_mut
+
+        # Offload 14+ GiB float64 Hub theta & vel from Python RAM while Metal GPU subprocess executes!
+        if hub.param_count > 250_000_000:
+            hub.offload_ram()
 
         # Run Mac Metal GPU, Colab CUDA GPU, and Mac Accelerate CPU Schoolhouse Specialist SIMULTANEOUSLY
         # (reusing any already-completed valid worker manifest in `inbox/` on resume!)
@@ -927,6 +1087,70 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as cuda_exc:
                     print(f"[diloco-quorum] Colab worker_01 missed round {r_num} ({cuda_exc}); closing on Mac GPU+CPU quorum!", flush=True)
 
+        # Merge any live online Kindera learning / CT brush deltas (`hub/online_inbox/`) via norm-bounded DiLoCo mix
+        # (`85%` broad corpus/preschool/menagerie Worker 0 + `15%` online Kindera deltas) so online learning persists without catastrophic forgetting!
+        online_merged_info: dict[str, Any] = {"merged": False, "updates": 0, "edited_tensors": [], "norm": 0.0}
+        online_inbox = hub_dir / "online_inbox"
+        online_manifest_p = online_inbox / "kindera_manifest.json"
+        online_delta_p = online_inbox / "kindera_sparse_delta.npz"
+        w0_manifest_p = rdir / "inbox" / "manifest_worker_00.json"
+        if online_manifest_p.is_file() and online_delta_p.is_file() and w0_manifest_p.is_file():
+            try:
+                om = json.loads(online_manifest_p.read_text(encoding="utf-8"))
+                wm0_raw = json.loads(w0_manifest_p.read_text(encoding="utf-8"))
+                w0_delta_p = rdir / "inbox" / str(wm0_raw["delta_file"])
+                if w0_delta_p.is_file():
+                    from bigbabytalk.diloco import resolve_wire_dtype as _res_wdt
+                    _, w0_dt = _res_wdt(str(wm0_raw["wire_dtype"]))
+                    with np.load(online_delta_p, allow_pickle=False) as zo:
+                        sparse_k = {k[3:]: np.asarray(zo[k], dtype=np.float32) for k in zo.files if k.startswith("d::")}
+                    if sparse_k:
+                        w0_tensors: dict[str, np.ndarray] = {}
+                        w0_sq = 0.0
+                        with np.load(w0_delta_p, allow_pickle=False) as zw0:
+                            for k_s, sh_s in shapes.items():
+                                arr0 = np.asarray(zw0[f"d::{k_s}"], dtype=w0_dt).reshape(sh_s)
+                                w0_tensors[k_s] = arr0
+                                af = arr0.astype(np.float32, copy=False).ravel()
+                                w0_sq += float(np.dot(af, af))
+                        k_sq = sum(float(np.dot(v.ravel(), v.ravel())) for v in sparse_k.values())
+                        w0_norm = max(1e-6, math.sqrt(max(0.0, w0_sq)))
+                        k_norm = math.sqrt(max(0.0, k_sq))
+                        if k_norm > 1e-8:
+                            # Norm-cap online displacement to <= 0.65 * ||delta_worker_00||_2, mixed at alpha=0.15
+                            cap_scale = min(1.0, (0.65 * w0_norm) / k_norm)
+                            alpha_online = 0.15
+                            for k_s in w0_tensors:
+                                if k_s in sparse_k:
+                                    blended = (1.0 - alpha_online) * w0_tensors[k_s].astype(np.float32) + (
+                                        alpha_online * cap_scale
+                                    ) * sparse_k[k_s].reshape(shapes[k_s])
+                                    w0_tensors[k_s] = np.ascontiguousarray(blended.astype(w0_dt))
+                            new_bytes = _atomic_save_npz(
+                                w0_delta_p,
+                                {f"d::{k_s}": arr for k_s, arr in sorted(w0_tensors.items())},
+                                compressed=False,
+                            )
+                            wm0_raw["delta_file_sha256"] = compute_file_sha256(w0_delta_p)
+                            wm0_raw["delta_tensors_sha256"] = compute_tensors_sha256(w0_tensors, str(wm0_raw["wire_dtype"]))
+                            wm0_raw["bytes_uploaded"] = int(new_bytes)
+                            _atomic_write_json(w0_manifest_p, wm0_raw)
+                            online_merged_info = {
+                                "merged": True,
+                                "updates": int(om.get("update_count", 0)),
+                                "edited_tensors": list(om.get("edited_tensors", [])),
+                                "norm": round(k_norm, 6),
+                            }
+                            print(
+                                f"[diloco-online] Merged Kindera online deltas ({online_merged_info['updates']} updates across {online_merged_info['edited_tensors']}, norm={k_norm:.5f}) at 15% norm-bounded DiLoCo share!",
+                                flush=True,
+                            )
+                        del w0_tensors, sparse_k
+                online_manifest_p.unlink(missing_ok=True)
+                online_delta_p.unlink(missing_ok=True)
+            except Exception as onl_exc:
+                print(f"[diloco-online] Skipped online delta merge: {onl_exc}", flush=True)
+
         # Outer Nesterov step on Hub (`src/models/diloco.sel` on `--backend cpu` in IEEE-754 float64)
         min_quorum = 2 if cpu_math_worker is not None else 1
         keep_deltas = hub.param_count < 150_000_000
@@ -944,12 +1168,7 @@ def main(argv: list[str] | None = None) -> int:
             clen=clen,
             sel2metal_backend=args.mac_backend,
         )
-        math_ev = evaluate_heldout_arithmetic_accuracy(
-            hub.theta, lambda s: corp.encode(s, fallback=" "), L=spec.L
-        )
-        subj_ev = evaluate_heldout_subjects_accuracy(
-            hub.theta, lambda s: corp.encode(s, fallback=" "), L=spec.L
-        )
+        math_ev, subj_ev, preschool_ev = _eval_fast_ood_and_preschool(hub.theta)
         round_wall_s = time.perf_counter() - t_round0
         cos_mc = 0.0 if args.mac_studio_only else entry["pairwise_delta_cosines"].get("worker_00_vs_worker_01", 0.0)
         cos_mm = entry["pairwise_delta_cosines"].get(f"worker_00_vs_{cpu_worker_id}", 0.0)
@@ -965,6 +1184,9 @@ def main(argv: list[str] | None = None) -> int:
             "ood_math_accuracy": math_ev["accuracy"],
             "ood_subjects_accuracy": subj_ev["accuracy"],
             "ood_by_subject": subj_ev["by_subject"],
+            "preschool_test_accuracy": preschool_ev["accuracy"],
+            "preschool_by_suite": preschool_ev["by_suite"],
+            "kindera_online_diloco": online_merged_info,
             "cos_metal_vs_cuda": cos_mc,
             "cos_metal_vs_cpu_math": cos_mm,
             "pairwise_cosines": entry["pairwise_delta_cosines"],
@@ -996,7 +1218,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[DiLoCo L={spec.L} Round {hub.round}/{args.rounds} DONE in {round_wall_s:.1f}s] "
             f"+{chars_seen:,} chars | tail={ev['tail_loss']:.5f} nats/char | "
-            f"OOD_6subj={float(subj_ev['accuracy'])*100:.1f}% (math={math_ev['accuracy']*100:.1f}%) | "
+            f"OOD_subj={float(subj_ev['accuracy'])*100:.1f}% (math={math_ev['accuracy']*100:.1f}%) | "
+            f"preschool_test={float(preschool_ev['accuracy'])*100:.1f}% | "
             f"cos(M,C)={cos_mc:.4f} cos(M,Subj)={cos_mm:.4f} | MacGPU={wm_mac.train_s:.1f}s{cpu_str}, {cuda_str} "
             f"({rec['wire_bytes_round']/1e6:.1f} MB wire) | hot-mirrored to chat_big_kid.py!",
             flush=True,

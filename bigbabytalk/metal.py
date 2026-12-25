@@ -137,13 +137,14 @@ def find_sel2metal(explicit: str | Path | None = None) -> Path:
             return found
         raise FileNotFoundError(f"sel2metal binary not found at $SEL2METAL={env_val!r}")
 
+    for sib_name in ("sel2metal", "sel2metal-native"):
+        sibling = _resolve_candidate_binary(PACKAGE_ROOT.parent / sib_name)
+        if sibling is not None:
+            return sibling
+
     which_val = shutil.which("sel2metal")
     if which_val:
         return Path(which_val).resolve()
-
-    sibling = _resolve_candidate_binary(PACKAGE_ROOT.parent / "sel2metal")
-    if sibling is not None:
-        return sibling
 
     raise FileNotFoundError(
         "Could not locate `sel2metal` compiler binary. Build sibling `../sel2metal` "
