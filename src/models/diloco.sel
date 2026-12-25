@@ -1,0 +1,23 @@
+-- models/diloco.sel: Canonical outer DiLoCo Nesterov optimizer step (Douillard et al., 2023).
+--
+-- Executed in IEEE-754 float64 on `--backend cpu` at the DiLoCo hub (or identically
+-- on every peer in a hubless round). Given flattened shared weights `Theta[N]`,
+-- token-weighted averaged worker displacement `Delta[N] = sum_k w_k (Theta - Theta_k)`,
+-- and outer velocity `Vel[N]`, computes one Nesterov momentum update:
+--
+--   vel_next[i]   = MU * Vel[i] + Delta[i]
+--   lookahead[i]  = MU * vel_next[i] + Delta[i]
+--   theta_next[i] = Theta[i] - ETA * lookahead[i]
+--
+-- Setting `ETA = 1.0, MU = 0.0` yields `B1` / `D2-avg` (plain federated averaging),
+-- while `SelMutator` AST knockouts cleanly isolate outer momentum and lookahead.
+
+vel_next[i]   = MU * Vel[i] + Delta[i]
+lookahead[i]  = MU * vel_next[i] + Delta[i]
+theta_next[i] = Theta[i] - ETA * lookahead[i]
+
+nesterov_rule(x, g, v) = (x - ETA * (MU * (MU * v + g) + g), MU * v + g)
+
+delta_sq_norm = +[i] (Delta[i] * Delta[i])
+vel_sq_norm   = +[i] (vel_next[i] * vel_next[i])
+step_sq_norm  = +[i] ((theta_next[i] - Theta[i]) * (theta_next[i] - Theta[i]))

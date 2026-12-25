@@ -1,0 +1,1247 @@
+"""DiLoCo across `sel2metal` backends: Hub, pure-SEL outer Nesterov step, and Worker driver.
+
+Implements the locked Phase 0-2 DiLoCo architecture (`docs/DILOCO.md`, `configs/diloco_lock.json`):
+  - Canonical shared weights `theta` and outer Nesterov velocity `vel` live on the Hub in
+    IEEE-754 `float64`, stored together with `round` and the append-only `ledger` inside a
+    single atomic `hub_checkpoint.npz` so any node holding that file can take over as Hub.
+  - The outer step runs `src/models/diloco.sel` on `sel2metal --backend cpu` in `float64`:
+      vel_next   = MU * Vel + Delta
+      theta_next = Theta - ETA * (MU * vel_next + Delta)
+  - Each worker holds its own data shard and persistent AdamW moments (`opt_m`, `opt_v`,
+    `local_step`), downloads round `t` weights (checking SHA-256), runs `H` inner steps on
+    its assigned `sel2metal` backend (`metal-f32`, `cuda-f32`, `cuda-tc`, `cpu`, etc.), and
+    uploads `delta_i = theta_start - theta_worker` with a cryptographically hashed manifest.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from typing import Any, Literal
+
+import numpy as np
+
+from .corpus import ShardedCorpus, make_eval_windows
+from .engine import cosine_lr
+from .metal import (
+    _run_sel2metal,
+    _save_npz,
+    build_sel2metal_data,
+    build_via_clause,
+    eval_on_sel2metal,
+    find_sel2metal,
+    init_params_via_sel2metal,
+    parse_sel2metal_backend_flag,
+)
+from .models import MODELS_DIR, get_model
+from . import reference
+from .rungs import RungSpec, param_shapes
+
+DILOCO_SEL_PATH = MODELS_DIR / "diloco.sel"
+_S2M_OBJ_RE = re.compile(r"objective:?\s+([-+0-9.eE]+)")
+
+WireDtypeName = Literal["float16", "float32", "float64"]
+
+_WIRE_DTYPES: dict[str, np.dtype] = {
+    "float16": np.dtype("<f2"),
+    "f16": np.dtype("<f2"),
+    "float32": np.dtype("<f4"),
+    "f32": np.dtype("<f4"),
+    "float64": np.dtype("<f8"),
+    "f64": np.dtype("<f8"),
+}
+
+
+def resolve_wire_dtype(name: str) -> tuple[str, np.dtype]:
+    key = name.strip().lower()
+    if key not in _WIRE_DTYPES:
+        raise ValueError(f"Unsupported wire_dtype {name!r}; expected float16, float32, or float64")
+    dt = _WIRE_DTYPES[key]
+    canonical = {2: "float16", 4: "float32", 8: "float64"}[dt.itemsize]
+    return canonical, dt
+
+
+def compute_tensors_sha256(tensors: dict[str, np.ndarray], dtype_name: str = "float64") -> str:
+    """Deterministic SHA-256 over sorted parameter names, shapes, and little-endian bytes."""
+    _, dt = resolve_wire_dtype(dtype_name)
+    h = hashlib.sha256()
+    for name in sorted(tensors):
+        arr = np.ascontiguousarray(np.asarray(tensors[name]).astype(dt, copy=False))
+        h.update(name.encode("utf-8") + b"\0")
+        h.update(repr(arr.shape).encode("utf-8") + b"\0")
+        h.update(dt.str.encode("utf-8") + b"\0")
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    _atomic_write_bytes(path, (json.dumps(obj, indent=2) + "\n").encode("utf-8"))
+
+
+def _atomic_save_npz(path: Path, arrays: dict[str, np.ndarray], *, compressed: bool = False) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.npz"
+    saver = np.savez_compressed if compressed else np.savez
+    with open(tmp, "wb") as fh:
+        saver(fh, **arrays)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return int(path.stat().st_size)
+
+
+def flatten_params_f64(
+    params: dict[str, np.ndarray],
+    shapes: dict[str, tuple[int, ...]],
+) -> np.ndarray:
+    """Pack parameter dict in canonical sorted-key order into a 1D `float64` vector."""
+    ordered = sorted(shapes)
+    total = int(sum(math.prod(shapes[k]) for k in ordered))
+    flat = np.empty(total, dtype=np.float64)
+    off = 0
+    for k in ordered:
+        sz = int(math.prod(shapes[k]))
+        arr = np.asarray(params[k], dtype=np.float64).reshape(-1)
+        if arr.size != sz:
+            raise ValueError(f"Parameter {k!r} has size {arr.size}, expected {sz} for shape {shapes[k]}")
+        flat[off : off + sz] = arr
+        off += sz
+    return flat
+
+
+def unflatten_params_f64(
+    flat: np.ndarray,
+    shapes: dict[str, tuple[int, ...]],
+) -> dict[str, np.ndarray]:
+    """Unpack a canonical 1D `float64` vector back into shaped parameter arrays."""
+    ordered = sorted(shapes)
+    out: dict[str, np.ndarray] = {}
+    off = 0
+    vec = np.asarray(flat, dtype=np.float64).reshape(-1)
+    for k in ordered:
+        sh = shapes[k]
+        sz = int(math.prod(sh))
+        out[k] = vec[off : off + sz].reshape(sh).copy()
+        off += sz
+    if off != vec.size:
+        raise ValueError(f"Flat vector length {vec.size} does not match expected total {off}")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Pure-SEL Outer Nesterov Step (`src/models/diloco.sel` on `--backend cpu`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OuterStepTelemetry:
+    delta_l2_norm: float
+    vel_l2_norm: float
+    step_l2_norm: float
+    elapsed_s: float
+
+
+def run_diloco_outer_step_sel(
+    theta_f64: dict[str, np.ndarray],
+    delta_bar_f64: dict[str, np.ndarray],
+    vel_f64: dict[str, np.ndarray],
+    shapes: dict[str, tuple[int, ...]],
+    *,
+    eta: float = 0.7,
+    mu: float = 0.9,
+    sel_source: str | None = None,
+    binary: str | Path | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], OuterStepTelemetry]:
+    """Execute one outer DiLoCo Nesterov step via `src/models/diloco.sel` on `--backend cpu` in `float64`."""
+    exe = find_sel2metal(binary)
+    theta_vec = flatten_params_f64(theta_f64, shapes)
+    delta_vec = flatten_params_f64(delta_bar_f64, shapes)
+    vel_vec = flatten_params_f64(vel_f64, shapes)
+
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        sel_file = DILOCO_SEL_PATH
+        if sel_source is not None:
+            sel_file = td_p / "diloco_mutant.sel"
+            sel_file.write_text(sel_source + "\n", encoding="utf-8")
+
+        in_npz = td_p / "outer_in.npz"
+        out_npz = td_p / "outer_out.npz"
+        _save_npz(
+            in_npz,
+            {
+                "Theta": theta_vec,
+                "Delta": delta_vec,
+                "Vel": vel_vec,
+                "ETA": np.asarray(float(eta), dtype=np.float64),
+                "MU": np.asarray(float(mu), dtype=np.float64),
+            },
+        )
+        _run_sel2metal(
+            [
+                "run",
+                str(sel_file),
+                "theta_next",
+                "vel_next",
+                "delta_sq_norm",
+                "vel_sq_norm",
+                "step_sq_norm",
+                "--data",
+                str(in_npz),
+                "--backend",
+                "cpu",
+                "--out",
+                str(out_npz),
+            ],
+            binary=exe,
+        )
+        with np.load(out_npz, allow_pickle=False) as z:
+            theta_next_vec = np.asarray(z["theta_next"], dtype=np.float64).reshape(-1)
+            vel_next_vec = np.asarray(z["vel_next"], dtype=np.float64).reshape(-1)
+            d_sq = float(np.asarray(z["delta_sq_norm"]).reshape(-1)[0])
+            v_sq = float(np.asarray(z["vel_sq_norm"]).reshape(-1)[0])
+            s_sq = float(np.asarray(z["step_sq_norm"]).reshape(-1)[0])
+
+    dt = time.perf_counter() - t0
+    theta_next = unflatten_params_f64(theta_next_vec, shapes)
+    vel_next = unflatten_params_f64(vel_next_vec, shapes)
+    return (
+        theta_next,
+        vel_next,
+        OuterStepTelemetry(
+            delta_l2_norm=math.sqrt(max(0.0, d_sq)),
+            vel_l2_norm=math.sqrt(max(0.0, v_sq)),
+            step_l2_norm=math.sqrt(max(0.0, s_sq)),
+            elapsed_s=dt,
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Protocol Records: Shard Map, Worker Assignment, Worker Manifest
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ShardSlice:
+    shard_id: int
+    start_token: int
+    end_token: int
+
+    @property
+    def num_tokens(self) -> int:
+        return max(0, int(self.end_token) - int(self.start_token))
+
+
+def build_contiguous_shards(total_tokens: int, num_shards: int, min_context_L: int = 128) -> tuple[ShardSlice, ...]:
+    """Partition `[0, total_tokens)` into `num_shards` disjoint contiguous token shards."""
+    if num_shards < 1:
+        raise ValueError(f"num_shards must be >= 1, got {num_shards}")
+    per = total_tokens // num_shards
+    if per <= min_context_L + 4:
+        raise ValueError(f"Corpus length {total_tokens} too small for {num_shards} shards at L={min_context_L}")
+    shards: list[ShardSlice] = []
+    for k in range(num_shards):
+        s = k * per
+        e = total_tokens if k == num_shards - 1 else (k + 1) * per
+        shards.append(ShardSlice(shard_id=k, start_token=s, end_token=e))
+    return tuple(shards)
+
+
+@dataclass(frozen=True)
+class WorkerManifest:
+    round: int
+    base_weights_sha256: str
+    worker_id: str
+    backend: str
+    shard_id: int
+    seed: int
+    steps: int
+    tokens: int
+    batch_size: int
+    local_step_start: int
+    local_step_end: int
+    mean_train_loss: float
+    delta_file: str
+    delta_file_sha256: str
+    delta_tensors_sha256: str
+    wire_dtype: str
+    download_s: float = 0.0
+    train_s: float = 0.0
+    upload_s: float = 0.0
+    bytes_downloaded: int = 0
+    bytes_uploaded: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> WorkerManifest:
+        return cls(
+            round=int(d["round"]),
+            base_weights_sha256=str(d["base_weights_sha256"]),
+            worker_id=str(d["worker_id"]),
+            backend=str(d["backend"]),
+            shard_id=int(d["shard_id"]),
+            seed=int(d["seed"]),
+            steps=int(d["steps"]),
+            tokens=int(d["tokens"]),
+            batch_size=int(d["batch_size"]),
+            local_step_start=int(d["local_step_start"]),
+            local_step_end=int(d["local_step_end"]),
+            mean_train_loss=float(d["mean_train_loss"]),
+            delta_file=str(d["delta_file"]),
+            delta_file_sha256=str(d["delta_file_sha256"]),
+            delta_tensors_sha256=str(d["delta_tensors_sha256"]),
+            wire_dtype=str(d["wire_dtype"]),
+            download_s=float(d.get("download_s", 0.0)),
+            train_s=float(d.get("train_s", 0.0)),
+            upload_s=float(d.get("upload_s", 0.0)),
+            bytes_downloaded=int(d.get("bytes_downloaded", 0)),
+            bytes_uploaded=int(d.get("bytes_uploaded", 0)),
+        )
+
+
+# ---------------------------------------------------------------------------
+# DiLoCo Hub (Single-File `float64` Checkpoint + Append-Only Ledger)
+# ---------------------------------------------------------------------------
+
+
+class DiLoCoHub:
+    """File-backed DiLoCo Hub holding canonical `float64` weights, outer velocity, and ledger."""
+
+    def __init__(
+        self,
+        hub_dir: Path,
+        *,
+        spec: RungSpec,
+        vocab_size: int,
+        model_name: str = "bpe",
+        num_workers: int = 2,
+        inner_steps_H: int = 250,
+        total_steps_per_worker: int | None = None,
+        eta: float = 0.7,
+        mu: float = 0.9,
+        wire_dtype: str = "float32",
+        shards: tuple[ShardSlice, ...] | None = None,
+        init_params: dict[str, np.ndarray] | None = None,
+        seed: int = 0,
+        max_delta_l2_norm: float | None = None,
+        sel_outer_source: str | None = None,
+        binary: str | Path | None = None,
+    ) -> None:
+        self.hub_dir = Path(hub_dir)
+        self.hub_dir.mkdir(parents=True, exist_ok=True)
+        self.spec = spec
+        self.vocab_size = int(vocab_size)
+        self.model_name = model_name
+        self.num_workers = int(num_workers)
+        self.inner_steps_H = int(inner_steps_H)
+        self.eta = float(eta)
+        self.mu = float(mu)
+        self.wire_dtype, self._wire_np_dtype = resolve_wire_dtype(wire_dtype)
+        self.seed = int(seed)
+        self.max_delta_l2_norm = max_delta_l2_norm
+        self.sel_outer_source = sel_outer_source
+        self.binary = binary
+
+        dims = spec.sel_data_dims(self.vocab_size)
+        self.shapes = param_shapes(**{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
+        self.param_count = int(sum(math.prod(sh) for sh in self.shapes.values()))
+        self.total_steps_per_worker = (
+            int(total_steps_per_worker)
+            if total_steps_per_worker is not None
+            else max(1, spec.steps_for(get_model(model_name).default_chars_per_token) // self.num_workers)
+        )
+        self.shards = shards or tuple(
+            ShardSlice(shard_id=k, start_token=0, end_token=0) for k in range(self.num_workers)
+        )
+
+        self.round: int = 0
+        self.total_tokens_seen: int = 0
+        self.ledger: list[dict[str, Any]] = []
+        self.rejected_manifests: list[dict[str, Any]] = []
+
+        if (self.hub_dir / "hub_checkpoint.npz").is_file():
+            self._load_hub_checkpoint(self.hub_dir / "hub_checkpoint.npz")
+        else:
+            if init_params is None:
+                raw_init = init_params_via_sel2metal(
+                    spec, self.vocab_size, seed=self.seed, model=self.model_name, binary=self.binary
+                )
+            else:
+                raw_init = init_params
+            self.theta: dict[str, np.ndarray] = {
+                k: np.array(raw_init[k], dtype=np.float64, copy=True).reshape(sh)
+                for k, sh in self.shapes.items()
+            }
+            self.vel: dict[str, np.ndarray] = {
+                k: np.zeros(sh, dtype=np.float64) for k, sh in self.shapes.items()
+            }
+            self.save_hub_checkpoint()
+            self.publish_round()
+
+    @property
+    def checkpoint_path(self) -> Path:
+        return self.hub_dir / "hub_checkpoint.npz"
+
+    @property
+    def ledger_path(self) -> Path:
+        return self.hub_dir / "ledger.jsonl"
+
+    def round_dir(self, r: int | None = None) -> Path:
+        rr = self.round if r is None else int(r)
+        return self.hub_dir / "rounds" / f"round_{rr:06d}"
+
+    def save_hub_checkpoint(self) -> Path:
+        """Write ALL hub state (`theta`, `vel` in `float64`, `round`, and `ledger`) into one atomic `.npz`."""
+        meta = {
+            "rung": self.spec.name,
+            "model_name": self.model_name,
+            "vocab_size": self.vocab_size,
+            "param_count": self.param_count,
+            "round": self.round,
+            "num_workers": self.num_workers,
+            "inner_steps_H": self.inner_steps_H,
+            "total_steps_per_worker": self.total_steps_per_worker,
+            "eta": self.eta,
+            "mu": self.mu,
+            "wire_dtype": self.wire_dtype,
+            "seed": self.seed,
+            "total_tokens_seen": self.total_tokens_seen,
+            "theta_f64_sha256": compute_tensors_sha256(self.theta, "float64"),
+            "theta_wire_sha256": compute_tensors_sha256(self.theta, self.wire_dtype),
+            "vel_f64_sha256": compute_tensors_sha256(self.vel, "float64"),
+            "shards": [asdict(s) for s in self.shards],
+        }
+        ledger_text = "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in self.ledger)
+
+        arrays: dict[str, np.ndarray] = {}
+        for k in sorted(self.shapes):
+            arrays[f"p::{k}"] = np.ascontiguousarray(self.theta[k], dtype=np.float64)
+            arrays[f"vel::{k}"] = np.ascontiguousarray(self.vel[k], dtype=np.float64)
+        arrays["meta_json"] = np.frombuffer(json.dumps(meta, sort_keys=True).encode("utf-8"), dtype=np.uint8)
+        arrays["ledger_jsonl"] = np.frombuffer(ledger_text.encode("utf-8"), dtype=np.uint8)
+
+        _atomic_save_npz(self.checkpoint_path, arrays, compressed=False)
+        _atomic_write_bytes(self.ledger_path, ledger_text.encode("utf-8"))
+        _atomic_write_json(self.hub_dir / "hub_status.json", meta)
+        return self.checkpoint_path
+
+    def _load_hub_checkpoint(self, ckpt_path: Path) -> None:
+        with np.load(ckpt_path, allow_pickle=False) as z:
+            meta = json.loads(bytes(np.asarray(z["meta_json"], dtype=np.uint8)).decode("utf-8"))
+            ledger_raw = bytes(np.asarray(z["ledger_jsonl"], dtype=np.uint8)).decode("utf-8")
+            self.theta = {
+                k: np.array(z[f"p::{k}"], dtype=np.float64, copy=True).reshape(sh)
+                for k, sh in self.shapes.items()
+            }
+            self.vel = {
+                k: np.array(z[f"vel::{k}"], dtype=np.float64, copy=True).reshape(sh)
+                for k, sh in self.shapes.items()
+            }
+        actual_sha = compute_tensors_sha256(self.theta, "float64")
+        if actual_sha != meta["theta_f64_sha256"]:
+            raise ValueError(
+                f"Hub checkpoint theta SHA-256 mismatch: expected {meta['theta_f64_sha256']}, got {actual_sha}"
+            )
+        actual_vel_sha = compute_tensors_sha256(self.vel, "float64")
+        if actual_vel_sha != meta["vel_f64_sha256"]:
+            raise ValueError(
+                f"Hub checkpoint vel SHA-256 mismatch: expected {meta['vel_f64_sha256']}, got {actual_vel_sha}"
+            )
+        self.round = int(meta["round"])
+        self.eta = float(meta["eta"])
+        self.mu = float(meta["mu"])
+        self.wire_dtype, self._wire_np_dtype = resolve_wire_dtype(str(meta["wire_dtype"]))
+        self.total_tokens_seen = int(meta["total_tokens_seen"])
+        self.total_steps_per_worker = int(meta["total_steps_per_worker"])
+        self.shards = tuple(ShardSlice(**s) for s in meta["shards"])
+        self.ledger = [json.loads(ln) for ln in ledger_raw.splitlines() if ln.strip()]
+
+    def publish_round(self) -> Path:
+        """Publish `rounds/round_XXXXXX/shared_weights.npz` and `round_spec.json`."""
+        rdir = self.round_dir(self.round)
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "inbox").mkdir(parents=True, exist_ok=True)
+
+        wire_params = {
+            k: np.ascontiguousarray(self.theta[k].astype(self._wire_np_dtype))
+            for k in sorted(self.shapes)
+        }
+        weights_npz = rdir / "shared_weights.npz"
+        weights_bytes = _atomic_save_npz(
+            weights_npz,
+            {f"p::{k}": arr for k, arr in wire_params.items()},
+            compressed=False,
+        )
+        base_wire_sha = compute_tensors_sha256(wire_params, self.wire_dtype)
+        weights_file_sha = compute_file_sha256(weights_npz)
+
+        done_steps_per_worker = self.round * self.inner_steps_H
+        rem = max(0, self.total_steps_per_worker - done_steps_per_worker)
+        step_budget = min(self.inner_steps_H, rem)
+        warmup_per_worker = max(0, self.spec.warmup_steps // max(1, self.num_workers))
+
+        assignments: dict[str, dict[str, Any]] = {}
+        for k in range(self.num_workers):
+            wid = f"worker_{k:02d}"
+            sh = self.shards[k % len(self.shards)]
+            assignments[wid] = {
+                "worker_id": wid,
+                "shard_id": sh.shard_id,
+                "shard_start_token": sh.start_token,
+                "shard_end_token": sh.end_token,
+                "seed": self.seed + k * 10_007,
+                "steps": step_budget,
+                "batch_size": self.spec.batch,
+                "local_step_start": done_steps_per_worker,
+                "horizon_steps": self.total_steps_per_worker,
+                "warmup_steps": warmup_per_worker,
+            }
+
+        spec_obj = {
+            "round": self.round,
+            "rung": self.spec.name,
+            "wire_dtype": self.wire_dtype,
+            "shared_weights_file": weights_npz.name,
+            "shared_weights_bytes": weights_bytes,
+            "shared_weights_file_sha256": weights_file_sha,
+            "base_weights_sha256": base_wire_sha,
+            "hub_theta_f64_sha256": compute_tensors_sha256(self.theta, "float64"),
+            "assignments": assignments,
+        }
+        _atomic_write_json(rdir / "round_spec.json", spec_obj)
+        _atomic_write_json(self.hub_dir / "current_round.json", {"round": self.round, "round_dir": str(rdir)})
+        return rdir
+
+    def close_round(
+        self,
+        *,
+        quorum: int | None = None,
+        preserve_deltas_for_replay: bool = True,
+        heldout_screen_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Screen inbox manifests for current round, average deltas weighted by tokens, and step `diloco.sel`."""
+        rdir = self.round_dir(self.round)
+        spec_obj = json.loads((rdir / "round_spec.json").read_text(encoding="utf-8"))
+        expected_base_sha = str(spec_obj["base_weights_sha256"])
+        inbox = rdir / "inbox"
+
+        manifest_paths = sorted(inbox.glob("manifest_*.json"))
+        req_quorum = self.num_workers if quorum is None else max(1, int(quorum))
+
+        accepted: list[ tuple[WorkerManifest, dict[str, np.ndarray]] ] = []
+        rejected: list[dict[str, Any]] = []
+
+        # Reference shared wire weights so hub screening can optionally evaluate candidate single-worker weights
+        base_wire_theta: dict[str, np.ndarray] = {}
+        with np.load(rdir / spec_obj["shared_weights_file"], allow_pickle=False) as zw:
+            for k, sh in self.shapes.items():
+                base_wire_theta[k] = np.asarray(zw[f"p::{k}"], dtype=np.float64).reshape(sh)
+
+        for mp in manifest_paths:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            wm = WorkerManifest.from_dict(raw)
+            if wm.round != self.round:
+                rejected.append({"worker_id": wm.worker_id, "reason": f"stale_round:{wm.round}!={self.round}"})
+                continue
+            if wm.base_weights_sha256 != expected_base_sha:
+                rejected.append({"worker_id": wm.worker_id, "reason": "stale_base_weights_sha256"})
+                continue
+            if wm.tokens <= 0 or wm.steps <= 0:
+                rejected.append({"worker_id": wm.worker_id, "reason": "non_positive_tokens_or_steps"})
+                continue
+            if not math.isfinite(wm.mean_train_loss) or wm.mean_train_loss <= 0.0:
+                rejected.append({"worker_id": wm.worker_id, "reason": f"invalid_mean_train_loss:{wm.mean_train_loss}"})
+                continue
+
+            delta_path = inbox / wm.delta_file
+            if not delta_path.is_file():
+                rejected.append({"worker_id": wm.worker_id, "reason": "missing_delta_file"})
+                continue
+            actual_file_sha = compute_file_sha256(delta_path)
+            if actual_file_sha != wm.delta_file_sha256:
+                rejected.append({"worker_id": wm.worker_id, "reason": "delta_file_sha256_mismatch"})
+                continue
+
+            _, w_dt = resolve_wire_dtype(wm.wire_dtype)
+            raw_delta: dict[str, np.ndarray] = {}
+            finite_ok = True
+            with np.load(delta_path, allow_pickle=False) as zd:
+                for k, sh in self.shapes.items():
+                    key = f"d::{k}"
+                    if key not in zd.files:
+                        finite_ok = False
+                        break
+                    arr = np.asarray(zd[key], dtype=w_dt).reshape(sh)
+                    if not np.all(np.isfinite(arr)):
+                        finite_ok = False
+                        break
+                    raw_delta[k] = arr
+            if not finite_ok or len(raw_delta) != len(self.shapes):
+                rejected.append({"worker_id": wm.worker_id, "reason": "corrupt_or_non_finite_delta_tensors"})
+                continue
+
+            actual_tensor_sha = compute_tensors_sha256(raw_delta, wm.wire_dtype)
+            if actual_tensor_sha != wm.delta_tensors_sha256:
+                rejected.append({"worker_id": wm.worker_id, "reason": "delta_tensors_sha256_mismatch"})
+                continue
+
+            delta_f64 = {k: np.asarray(v, dtype=np.float64) for k, v in raw_delta.items()}
+            d_norm = math.sqrt(sum(float(np.sum(v * v)) for v in delta_f64.values()))
+            if self.max_delta_l2_norm is not None and d_norm > self.max_delta_l2_norm:
+                rejected.append(
+                    {"worker_id": wm.worker_id, "reason": f"delta_norm_exceeded:{d_norm:.4f}>{self.max_delta_l2_norm}"}
+                )
+                continue
+
+            if heldout_screen_fn is not None:
+                cand_theta = {k: base_wire_theta[k] - delta_f64[k] for k in self.shapes}
+                if not bool(heldout_screen_fn(self.theta, cand_theta, wm)):
+                    rejected.append({"worker_id": wm.worker_id, "reason": "heldout_screen_rejected"})
+                    continue
+
+            accepted.append((wm, delta_f64))
+
+        self.rejected_manifests.extend(rejected)
+        if len(accepted) < req_quorum:
+            raise RuntimeError(
+                f"Round {self.round} has only {len(accepted)}/{req_quorum} valid worker deltas "
+                f"(rejected={rejected})"
+            )
+
+        t_hub0 = time.perf_counter()
+        total_round_tokens = sum(wm.tokens for wm, _ in accepted)
+        weights = [float(wm.tokens) / float(total_round_tokens) for wm, _ in accepted]
+
+        # Compute per-worker delta norms and pairwise cosines in float64
+        flat_deltas = [flatten_params_f64(df64, self.shapes) for _, df64 in accepted]
+        worker_norms = {
+            accepted[i][0].worker_id: float(np.linalg.norm(flat_deltas[i]))
+            for i in range(len(accepted))
+        }
+        pairwise_cosines: dict[str, float] = {}
+        for i in range(len(accepted)):
+            for j in range(i + 1, len(accepted)):
+                ni = worker_norms[accepted[i][0].worker_id]
+                nj = worker_norms[accepted[j][0].worker_id]
+                pair_key = f"{accepted[i][0].worker_id}_vs_{accepted[j][0].worker_id}"
+                if ni > 1e-15 and nj > 1e-15:
+                    pairwise_cosines[pair_key] = float(np.dot(flat_deltas[i], flat_deltas[j]) / (ni * nj))
+                else:
+                    pairwise_cosines[pair_key] = 0.0
+
+        # Token-weighted average delta in float64
+        delta_bar: dict[str, np.ndarray] = {
+            k: np.zeros(sh, dtype=np.float64) for k, sh in self.shapes.items()
+        }
+        for w_i, (_, df64) in zip(weights, accepted):
+            for k in self.shapes:
+                delta_bar[k] += w_i * df64[k]
+
+        # When wire_dtype != float64 and K=1, eta=1, mu=0 (`B1` on float32 wire),note that workers
+        # started from `base_wire_theta` (the published wire copy of `self.theta`). Stepping from
+        # `self.theta` in float64 implements exact DiLoCo canonical float64 hub state (`theta^{(t)}`).
+        theta_prev_sha = compute_tensors_sha256(self.theta, "float64")
+        theta_next, vel_next, outer_tel = run_diloco_outer_step_sel(
+            self.theta,
+            delta_bar,
+            self.vel,
+            self.shapes,
+            eta=self.eta,
+            mu=self.mu,
+            sel_source=self.sel_outer_source,
+            binary=self.binary,
+        )
+        hub_step_s = time.perf_counter() - t_hub0
+
+        self.theta = theta_next
+        self.vel = vel_next
+        self.total_tokens_seen += int(total_round_tokens)
+        closed_round = self.round
+        self.round += 1
+
+        max_train_s = max(wm.train_s for wm, _ in accepted)
+        max_dl_s = max(wm.download_s for wm, _ in accepted)
+        max_ul_s = max(wm.upload_s for wm, _ in accepted)
+        non_train_s = max_dl_s + max_ul_s + hub_step_s
+        round_total_s = max_train_s + non_train_s
+        overhead_frac = (non_train_s / round_total_s) if round_total_s > 1e-12 else 0.0
+        bytes_transferred = sum(wm.bytes_downloaded + wm.bytes_uploaded for wm, _ in accepted)
+
+        ledger_entry = {
+            "round": closed_round,
+            "next_round": self.round,
+            "accepted_workers": [wm.to_dict() for wm, _ in accepted],
+            "rejected_workers": rejected,
+            "token_weights": {accepted[i][0].worker_id: weights[i] for i in range(len(accepted))},
+            "round_tokens": int(total_round_tokens),
+            "cumulative_tokens_seen": int(self.total_tokens_seen),
+            "theta_prev_f64_sha256": theta_prev_sha,
+            "theta_next_f64_sha256": compute_tensors_sha256(self.theta, "float64"),
+            "vel_next_f64_sha256": compute_tensors_sha256(self.vel, "float64"),
+            "worker_delta_l2_norms": worker_norms,
+            "averaged_delta_l2_norm": outer_tel.delta_l2_norm,
+            "outer_vel_l2_norm": outer_tel.vel_l2_norm,
+            "outer_step_l2_norm": outer_tel.step_l2_norm,
+            "pairwise_delta_cosines": pairwise_cosines,
+            "timing": {
+                "max_download_s": max_dl_s,
+                "max_train_s": max_train_s,
+                "max_upload_s": max_ul_s,
+                "hub_step_s": hub_step_s,
+                "outer_sel_cpu_s": outer_tel.elapsed_s,
+                "round_wall_s": round_total_s,
+                "overhead_fraction": overhead_frac,
+            },
+            "bytes_transferred": int(bytes_transferred),
+        }
+        self.ledger.append(ledger_entry)
+        self.save_hub_checkpoint()
+
+        if not preserve_deltas_for_replay:
+            for wm, _ in accepted:
+                (inbox / wm.delta_file).unlink(missing_ok=True)
+
+        done_steps = self.round * self.inner_steps_H
+        if done_steps < self.total_steps_per_worker:
+            self.publish_round()
+
+        return ledger_entry
+
+
+def replay_hub_from_logged_deltas(
+    hub_dir: Path,
+    *,
+    init_theta_f64: dict[str, np.ndarray],
+    shapes: dict[str, tuple[int, ...]],
+    eta: float,
+    mu: float,
+    binary: str | Path | None = None,
+) -> dict[str, np.ndarray]:
+    """Deterministically replay every outer step in `ledger.jsonl` from logged worker delta `.npz` files."""
+    hub_dir = Path(hub_dir)
+    theta = {k: np.array(init_theta_f64[k], dtype=np.float64, copy=True) for k in shapes}
+    vel = {k: np.zeros(sh, dtype=np.float64) for k, sh in shapes.items()}
+
+    entries = [
+        json.loads(ln)
+        for ln in (hub_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    for entry in entries:
+        r = int(entry["round"])
+        inbox = hub_dir / "rounds" / f"round_{r:06d}" / "inbox"
+        wms = [WorkerManifest.from_dict(d) for d in entry["accepted_workers"]]
+        tot_tok = sum(w.tokens for w in wms)
+        delta_bar = {k: np.zeros(sh, dtype=np.float64) for k, sh in shapes.items()}
+        for wm in wms:
+            _, w_dt = resolve_wire_dtype(wm.wire_dtype)
+            with np.load(inbox / wm.delta_file, allow_pickle=False) as zd:
+                for k, sh in shapes.items():
+                    delta_bar[k] += (float(wm.tokens) / float(tot_tok)) * np.asarray(
+                        zd[f"d::{k}"], dtype=w_dt
+                    ).reshape(sh).astype(np.float64)
+        theta, vel, _ = run_diloco_outer_step_sel(
+            theta, delta_bar, vel, shapes, eta=eta, mu=mu, binary=binary
+        )
+        sha = compute_tensors_sha256(theta, "float64")
+        if sha != entry["theta_next_f64_sha256"]:
+            raise ValueError(
+                f"Ledger replay mismatch at round {r}: expected {entry['theta_next_f64_sha256']}, got {sha}"
+            )
+    return theta
+
+
+# ---------------------------------------------------------------------------
+# DiLoCo Worker (Persistent Local AdamW State + Crash-Resilient Resume)
+# ---------------------------------------------------------------------------
+
+
+class DiLoCoWorker:
+    """Outbound-only DiLoCo worker backed by `sel2metal` (`metal-*`, `cuda-*`, or `cpu`)."""
+
+    def __init__(
+        self,
+        worker_id: str,
+        *,
+        worker_dir: Path,
+        spec: RungSpec,
+        corpus: ShardedCorpus,
+        shard_stream: np.ndarray,
+        shard_id: int,
+        backend: str = "metal-f32",
+        model_name: str = "bpe",
+        wire_dtype: str = "float32",
+        seed: int = 0,
+        Xte_eval: np.ndarray | None = None,
+        Yte_eval: np.ndarray | None = None,
+        binary: str | Path | None = None,
+    ) -> None:
+        self.worker_id = str(worker_id)
+        self.worker_dir = Path(worker_dir)
+        self.worker_dir.mkdir(parents=True, exist_ok=True)
+        self.spec = spec
+        self.corpus = corpus
+        self.shard_stream = shard_stream
+        self.shard_id = int(shard_id)
+        self.backend_label = backend
+        self.s2m_backend = parse_sel2metal_backend_flag(backend)
+        self.model_name = model_name
+        self.variant = get_model(model_name)
+        self.wire_dtype, self._wire_np_dtype = resolve_wire_dtype(wire_dtype)
+        self.seed = int(seed)
+        self.binary = binary
+
+        dims = spec.sel_data_dims(corpus.vocab_size)
+        self.shapes = param_shapes(**{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
+        self.opt_m: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=np.float64) for k, sh in self.shapes.items()}
+        self.opt_v: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=np.float64) for k, sh in self.shapes.items()}
+        self.local_step: int = 0
+
+        if Xte_eval is not None and Yte_eval is not None:
+            self.Xte_small = np.ascontiguousarray(Xte_eval[: min(len(Xte_eval), max(spec.batch, 16))])
+            self.Yte_small = np.ascontiguousarray(Yte_eval[: min(len(Yte_eval), max(spec.batch, 16))])
+        else:
+            X_h, Y_h = make_eval_windows(corpus.open_hold(), spec.L, max_windows=max(spec.batch, 16), stride=spec.L2)
+            self.Xte_small = X_h
+            self.Yte_small = Y_h
+
+        if self.local_state_path.is_file():
+            self._load_local_state()
+
+    @property
+    def local_state_path(self) -> Path:
+        return self.worker_dir / f"{self.worker_id}_adamw_state.npz"
+
+    def save_local_state(self) -> None:
+        arrays: dict[str, np.ndarray] = {
+            "local_step": np.asarray([self.local_step], dtype=np.int64),
+        }
+        for k in sorted(self.shapes):
+            arrays[f"m::{k}"] = np.ascontiguousarray(self.opt_m[k], dtype=np.float64)
+            arrays[f"v::{k}"] = np.ascontiguousarray(self.opt_v[k], dtype=np.float64)
+        _atomic_save_npz(self.local_state_path, arrays, compressed=False)
+
+    def _load_local_state(self) -> None:
+        with np.load(self.local_state_path, allow_pickle=False) as z:
+            self.local_step = int(np.asarray(z["local_step"]).reshape(-1)[0])
+            for k, sh in self.shapes.items():
+                self.opt_m[k] = np.array(z[f"m::{k}"], dtype=np.float64, copy=True).reshape(sh)
+                self.opt_v[k] = np.array(z[f"v::{k}"], dtype=np.float64, copy=True).reshape(sh)
+
+    def execute_round(self, round_dir: Path, *, min_lr_ratio: float = 0.1) -> WorkerManifest:
+        """Download round weights, verify SHA-256, run `H` inner steps on `sel2metal`, upload delta + manifest."""
+        round_dir = Path(round_dir)
+        t_dl0 = time.perf_counter()
+        spec_obj = json.loads((round_dir / "round_spec.json").read_text(encoding="utf-8"))
+        round_num = int(spec_obj["round"])
+        assign = spec_obj["assignments"][self.worker_id]
+        weights_file = round_dir / str(spec_obj["shared_weights_file"])
+        bytes_dl = int(weights_file.stat().st_size)
+
+        actual_file_sha = compute_file_sha256(weights_file)
+        if actual_file_sha != spec_obj["shared_weights_file_sha256"]:
+            raise ValueError(
+                f"[{self.worker_id}] Round {round_num} shared_weights file SHA-256 mismatch!"
+            )
+
+        _, hub_wire_dt = resolve_wire_dtype(str(spec_obj["wire_dtype"]))
+        start_wire_params: dict[str, np.ndarray] = {}
+        with np.load(weights_file, allow_pickle=False) as z:
+            for k, sh in self.shapes.items():
+                start_wire_params[k] = np.array(z[f"p::{k}"], dtype=hub_wire_dt, copy=True).reshape(sh)
+
+        actual_base_sha = compute_tensors_sha256(start_wire_params, str(spec_obj["wire_dtype"]))
+        if actual_base_sha != spec_obj["base_weights_sha256"]:
+            raise ValueError(
+                f"[{self.worker_id}] Round {round_num} base_weights_sha256 mismatch: "
+                f"expected {spec_obj['base_weights_sha256']}, got {actual_base_sha}"
+            )
+        dl_s = time.perf_counter() - t_dl0
+
+        steps = int(assign["steps"])
+        batch_size = int(assign["batch_size"])
+        horizon_steps = int(assign["horizon_steps"])
+        warmup_steps = int(assign["warmup_steps"])
+        worker_seed = int(assign["seed"])
+        step_start = self.local_step
+
+        # Slice a 16M-token window from this worker's shard (matching engine.py's O(1)-RAM stream windowing)
+        t_tr0 = time.perf_counter()
+        window_cap = 16_000_000
+        n_shard = int(self.shard_stream.shape[0])
+        if n_shard > window_cap:
+            stride = 12_000_000
+            max_start = n_shard - window_cap
+            n_windows = max(1, (max_start // stride) + 1)
+            win_start = min(max_start, ((round_num % n_windows) * stride))
+            stream_slice = np.asarray(self.shard_stream[win_start : win_start + window_cap])
+            # Match engine.py chunk_seed rule (`seed` on initial chunk 0, `(seed * 100_003) + slice_idx` after)
+            chunk_seed = worker_seed if round_num == 0 else ((worker_seed * 100_003) + round_num)
+        else:
+            stream_slice = np.asarray(self.shard_stream)
+            # Note: when stream_slice is unwindowed, sel2metal fast-forwards its minibatch RNG by
+            # `opt_step` (`src/solvers.cpp:1428`), so keeping `chunk_seed = worker_seed` guarantees
+            # `B1` draws the EXACT same minibatch sequence as unchunked `B0`!
+            chunk_seed = worker_seed
+
+        start_f64 = {k: np.asarray(v, dtype=np.float64) for k, v in start_wire_params.items()}
+        worker_spec = replace(self.spec, batch=batch_size, warmup_steps=warmup_steps)
+        via_clause = build_via_clause(
+            worker_spec,
+            steps=steps,
+            batch=batch_size,
+            warmup_steps=warmup_steps,
+            lr=self.spec.lr,
+            cosine_decay=True,
+            measure_rows=min(max(batch_size, 16), len(self.Xte_small)),
+        )
+        payload = build_sel2metal_data(
+            model=self.variant.name,
+            spec=worker_spec,
+            vocab_size=self.corpus.vocab_size,
+            stream=stream_slice,
+            Xte=self.Xte_small,
+            Yte=self.Yte_small,
+            clen=self.corpus.clen_vector,
+            params=start_f64,
+            opt_m=self.opt_m,
+            opt_v=self.opt_v,
+            opt_step=step_start,
+            opt_horizon_steps=horizon_steps,
+            opt_min_lr_ratio=min_lr_ratio,
+            opt_weight_decay=self.spec.weight_decay,
+            opt_grad_clip=self.spec.grad_clip,
+            max_stream_tokens=window_cap,
+            eval_windows=len(self.Xte_small),
+        )
+
+        first_pname = next(iter(self.shapes))
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            in_npz = _save_npz(td_p / "worker_in.npz", payload)
+            out_npz = td_p / "worker_out.npz"
+            proc = _run_sel2metal(
+                [
+                    "run",
+                    str(self.variant.sel_path),
+                    "fit",
+                    "--data",
+                    str(in_npz),
+                    "--via",
+                    f"fit via {via_clause}",
+                    "--seed",
+                    str(chunk_seed),
+                    "--backend",
+                    self.s2m_backend,
+                    "--out",
+                    str(out_npz),
+                ],
+                binary=self.binary,
+            )
+            m_obj = _S2M_OBJ_RE.search(proc.stdout)
+            mean_tr_loss = float(m_obj.group(1)) if m_obj else float("nan")
+            with np.load(out_npz, allow_pickle=False) as z:
+                trained_f64 = {
+                    pname: np.asarray(z[f"fit.{pname}"], dtype=np.float64).reshape(pshape)
+                    for pname, pshape in self.shapes.items()
+                }
+                if f"fit.opt_m.{first_pname}" in z.files:
+                    self.opt_m = {
+                        pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=np.float64).reshape(pshape)
+                        for pname, pshape in self.shapes.items()
+                    }
+                    self.opt_v = {
+                        pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=np.float64).reshape(pshape)
+                        for pname, pshape in self.shapes.items()
+                    }
+
+        self.local_step = step_start + steps
+        self.save_local_state()
+        train_s = time.perf_counter() - t_tr0
+
+        # Compute displacement delta: shared_start - worker_trained, quantized to wire_dtype
+        t_ul0 = time.perf_counter()
+        delta_wire: dict[str, np.ndarray] = {}
+        for k in sorted(self.shapes):
+            diff_f64 = np.asarray(start_wire_params[k], dtype=np.float64) - trained_f64[k]
+            delta_wire[k] = np.ascontiguousarray(diff_f64.astype(self._wire_np_dtype))
+
+        inbox = round_dir / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        delta_fname = f"delta_{self.worker_id}.npz"
+        delta_path = inbox / delta_fname
+        bytes_ul = _atomic_save_npz(
+            delta_path,
+            {f"d::{k}": arr for k, arr in delta_wire.items()},
+            compressed=False,
+        )
+        delta_file_sha = compute_file_sha256(delta_path)
+        delta_tensors_sha = compute_tensors_sha256(delta_wire, self.wire_dtype)
+        tokens_processed = steps * batch_size * self.spec.L
+        ul_s = time.perf_counter() - t_ul0
+
+        manifest = WorkerManifest(
+            round=round_num,
+            base_weights_sha256=actual_base_sha,
+            worker_id=self.worker_id,
+            backend=self.s2m_backend,
+            shard_id=self.shard_id,
+            seed=worker_seed,
+            steps=steps,
+            tokens=tokens_processed,
+            batch_size=batch_size,
+            local_step_start=step_start,
+            local_step_end=self.local_step,
+            mean_train_loss=mean_tr_loss,
+            delta_file=delta_fname,
+            delta_file_sha256=delta_file_sha,
+            delta_tensors_sha256=delta_tensors_sha,
+            wire_dtype=self.wire_dtype,
+            download_s=dl_s,
+            train_s=train_s,
+            upload_s=ul_s,
+            bytes_downloaded=bytes_dl,
+            bytes_uploaded=bytes_ul,
+        )
+        _atomic_write_json(inbox / f"manifest_{self.worker_id}.json", manifest.to_dict())
+        return manifest
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 Multi-Worker Local Simulator (`B1`, `D2-sim`, `D2-avg`, `D1-outer`, `D4-sim`, `D8-sim`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DiLoCoSimulationResult:
+    arm: str
+    rung: str
+    num_workers: int
+    inner_steps_H: int
+    rounds_completed: int
+    total_tokens_seen: int
+    total_chars_seen: int
+    eta: float
+    mu: float
+    wire_dtype: str
+    final_full_nats_per_char: float
+    final_tail_nats_per_char: float
+    theta_f64_sha256: str
+    wall_s: float
+    history: list[dict[str, Any]]
+    hub_dir: Path
+    params: dict[str, np.ndarray]
+
+
+def run_simulated_diloco(
+    spec: RungSpec,
+    corpus: ShardedCorpus,
+    *,
+    arm: str = "D2-sim",
+    work_dir: Path,
+    num_workers: int = 2,
+    inner_steps_H: int = 250,
+    total_steps_single_worker: int | None = None,
+    eta: float = 0.7,
+    mu: float = 0.9,
+    wire_dtype: str = "float32",
+    backend: str = "metal-f32",
+    model_name: str = "bpe",
+    seed: int = 0,
+    init_params: dict[str, np.ndarray] | None = None,
+    eval_every_rounds: int = 1,
+    max_eval_windows: int | None = None,
+    preserve_deltas_for_replay: bool = False,
+    verbose: bool = True,
+    binary: str | Path | None = None,
+) -> DiLoCoSimulationResult:
+    """Run `K` DiLoCo workers sequentially on one machine through the full file-backed Hub protocol."""
+    work_dir = Path(work_dir)
+    hub_dir = work_dir / "hub"
+    workers_root = work_dir / "workers"
+
+    train_mm = corpus.open_train()
+    hold_mm = corpus.open_hold()
+    Xte, Yte = make_eval_windows(hold_mm, spec.L, max_windows=max_eval_windows, stride=spec.L2)
+    clen = corpus.clen_vector
+    full_cpt = float(clen[Yte].mean())
+    tail_cpt = float(clen[Yte[:, spec.L2 :]].mean())
+
+    base_total_steps = (
+        int(total_steps_single_worker)
+        if total_steps_single_worker is not None
+        else spec.steps_for(corpus.chars_per_token)
+    )
+    steps_per_worker = max(1, base_total_steps // num_workers)
+
+    shards = (
+        (ShardSlice(shard_id=0, start_token=0, end_token=int(train_mm.shape[0])),)
+        if num_workers == 1
+        else build_contiguous_shards(int(train_mm.shape[0]), num_workers, min_context_L=spec.L)
+    )
+
+    hub = DiLoCoHub(
+        hub_dir,
+        spec=spec,
+        vocab_size=corpus.vocab_size,
+        model_name=model_name,
+        num_workers=num_workers,
+        inner_steps_H=inner_steps_H,
+        total_steps_per_worker=steps_per_worker,
+        eta=eta,
+        mu=mu,
+        wire_dtype=wire_dtype,
+        shards=shards,
+        init_params=init_params,
+        seed=seed,
+        binary=binary,
+    )
+
+    workers = [
+        DiLoCoWorker(
+            f"worker_{k:02d}",
+            worker_dir=workers_root / f"worker_{k:02d}",
+            spec=spec,
+            corpus=corpus,
+            shard_stream=train_mm[shards[k].start_token : shards[k].end_token],
+            shard_id=shards[k].shard_id,
+            backend=backend,
+            model_name=model_name,
+            wire_dtype=wire_dtype,
+            seed=seed + k * 10_007,
+            Xte_eval=Xte,
+            Yte_eval=Yte,
+            binary=binary,
+        )
+        for k in range(num_workers)
+    ]
+
+    total_rounds = math.ceil(float(steps_per_worker) / float(inner_steps_H))
+    history: list[dict[str, Any]] = []
+    t0 = time.perf_counter()
+
+    while hub.round < total_rounds:
+        r_num = hub.round
+        rdir = hub.round_dir(r_num)
+        if not (rdir / "round_spec.json").is_file():
+            hub.publish_round()
+
+        for w in workers:
+            w.execute_round(rdir)
+
+        entry = hub.close_round(preserve_deltas_for_replay=preserve_deltas_for_replay)
+        is_last = hub.round >= total_rounds
+        if (hub.round % max(1, eval_every_rounds) == 0) or is_last:
+            # Evaluate canonical hub weights in float64 / sel2metal
+            if parse_sel2metal_backend_flag(backend) == "cpu":
+                tok_full, tok_tail = reference.both_losses(hub.theta, Xte, Yte, L2=spec.L2)
+                full_l = tok_full / max(1e-12, full_cpt)
+                tail_l = tok_tail / max(1e-12, tail_cpt)
+            else:
+                ev = eval_on_sel2metal(
+                    model=model_name,
+                    spec=spec,
+                    params=hub.theta,
+                    Xte=Xte,
+                    Yte=Yte,
+                    vocab_size=corpus.vocab_size,
+                    clen=clen,
+                    sel2metal_backend=backend,
+                    binary=binary,
+                )
+                full_l = ev["loss"]
+                tail_l = ev["tail_loss"]
+
+            chars_seen = int(round(hub.total_tokens_seen * corpus.chars_per_token))
+            rec = {
+                "round": hub.round,
+                "tokens_seen": hub.total_tokens_seen,
+                "chars_seen": chars_seen,
+                "held_loss": full_l,
+                "tail_loss": tail_l,
+                "averaged_delta_l2_norm": entry["averaged_delta_l2_norm"],
+                "outer_vel_l2_norm": entry["outer_vel_l2_norm"],
+                "pairwise_delta_cosines": entry["pairwise_delta_cosines"],
+                "overhead_fraction": entry["timing"]["overhead_fraction"],
+                "bytes_transferred": entry["bytes_transferred"],
+                "wall_s": time.perf_counter() - t0,
+            }
+            history.append(rec)
+            if verbose:
+                cos_vals = list(entry["pairwise_delta_cosines"].values())
+                cos_str = f"{np.mean(cos_vals):.4f}" if cos_vals else "n/a"
+                print(
+                    f"[{arm} round {hub.round:3d}/{total_rounds}] {chars_seen:>12,} chars | "
+                    f"held {full_l:.5f} | tail {tail_l:.5f} nats/char | "
+                    f"|d|={entry['averaged_delta_l2_norm']:.3f} cos={cos_str} | "
+                    f"overhead={entry['timing']['overhead_fraction']*100:.2f}%",
+                    flush=True,
+                )
+
+    wall_s = time.perf_counter() - t0
+    # Final authoritative float64 holdout score via sel2metal `--backend cpu` (Accelerate/OpenBLAS float64)
+    ev_f64 = eval_on_sel2metal(
+        model=model_name,
+        spec=spec,
+        params=hub.theta,
+        Xte=Xte,
+        Yte=Yte,
+        vocab_size=corpus.vocab_size,
+        clen=clen,
+        sel2metal_backend="cpu",
+        binary=binary,
+    )
+    final_full = ev_f64["loss"]
+    final_tail = ev_f64["tail_loss"]
+    chars_seen = int(round(hub.total_tokens_seen * corpus.chars_per_token))
+
+    return DiLoCoSimulationResult(
+        arm=arm,
+        rung=spec.name,
+        num_workers=num_workers,
+        inner_steps_H=inner_steps_H,
+        rounds_completed=hub.round,
+        total_tokens_seen=hub.total_tokens_seen,
+        total_chars_seen=chars_seen,
+        eta=eta,
+        mu=mu,
+        wire_dtype=hub.wire_dtype,
+        final_full_nats_per_char=final_full,
+        final_tail_nats_per_char=final_tail,
+        theta_f64_sha256=compute_tensors_sha256(hub.theta, "float64"),
+        wall_s=wall_s,
+        history=history,
+        hub_dir=hub_dir,
+        params=hub.theta,
+    )
