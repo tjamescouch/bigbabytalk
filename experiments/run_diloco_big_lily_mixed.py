@@ -52,7 +52,13 @@ from bigbabytalk.diloco import (
 from bigbabytalk.metal import eval_on_sel2metal
 from bigbabytalk.procedural_math import (
     evaluate_heldout_arithmetic_accuracy,
-    synthesize_arithmetic_token_stream,
+)
+from bigbabytalk.procedural_subjects import (
+    ALL_SUBJECTS,
+    evaluate_heldout_subjects_accuracy,
+    parse_subjects_arg,
+    synthesize_blended_story_and_subjects_stream,
+    synthesize_schoolhouse_token_stream,
 )
 from bigbabytalk.rungs import get_rung, param_shapes
 from experiments.run_diloco import verify_locked_holdout
@@ -331,6 +337,7 @@ print("COLAB_INFO::" + json.dumps({"info": info, "has_shard1": has_shard1}))
         "metal.py",
         "models.py",
         "procedural_math.py",
+        "procedural_subjects.py",
         "reference.py",
         "rungs.py",
         "scaling.py",
@@ -518,9 +525,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Run a concurrent 3rd DiLoCo worker on Mac Studio Accelerate CPU (`float64`) learning on-the-fly procedural arithmetic",
     )
     ap.add_argument("--no-cpu-math-worker", dest="enable_cpu_math_worker", action="store_false")
-    ap.add_argument("--cpu-math-H", type=int, default=24, help="Inner steps per round for the Mac CPU procedural arithmetic worker")
-    ap.add_argument("--cpu-math-batch", type=int, default=4, help="Batch size for the Mac CPU procedural arithmetic worker")
-    ap.add_argument("--cpu-math-mix", type=float, default=0.08, help="Convex mix share for the Mac CPU procedural arithmetic worker")
+    ap.add_argument("--cpu-math-H", type=int, default=24, help="Inner steps per round for the Mac CPU procedural schoolhouse worker")
+    ap.add_argument("--cpu-math-batch", type=int, default=4, help="Batch size for the Mac CPU procedural schoolhouse worker")
+    ap.add_argument("--cpu-math-mix", type=float, default=0.10, help="Convex mix share for the Mac CPU procedural schoolhouse worker")
+    ap.add_argument(
+        "--subjects",
+        default="all",
+        help="Comma-separated procedural subjects (`all` or subset of math,spatial,science,history,english,sel_code)",
+    )
+    ap.add_argument(
+        "--gpu-subject-blend",
+        type=float,
+        default=0.28,
+        help="Fraction of Mac GPU Worker 0's token stream interleaved with fresh procedural schoolhouse episodes (0..0.85)",
+    )
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--try-upgrade-gpu", action="store_true")
     args = ap.parse_args(argv)
@@ -538,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
     init_npz = Path(args.init_npz)
     if not init_npz.is_file() and FALLBACK_INIT_NPZ.is_file():
         init_npz = FALLBACK_INIT_NPZ
-    print(f"[diloco-L512] Loading warm 104.18M L=512 Big-Lily checkpoint from {init_npz}...", flush=True)
+    print(f"[diloco-L{spec.L}] Loading warm L={spec.L} Big-Lily checkpoint from {init_npz}...", flush=True)
     init_params = load_params_from_npz(init_npz, shapes)
 
     train_mm = corp.open_train()
@@ -604,10 +622,14 @@ def main(argv: list[str] | None = None) -> int:
         Yte_eval=Yte,
     )
 
+    active_subjects = parse_subjects_arg(args.subjects)
     cpu_math_worker: DiLoCoWorker | None = None
     if args.enable_cpu_math_worker:
-        init_math_stream = synthesize_arithmetic_token_stream(
-            lambda s: corp.encode(s, fallback=" "), seed=args.seed + 900_000, min_tokens=131_072
+        init_math_stream = synthesize_schoolhouse_token_stream(
+            lambda s: corp.encode(s, fallback=" "),
+            seed=args.seed + 900_000,
+            subjects=active_subjects,
+            min_tokens=max(131_072, spec.L * max(args.cpu_math_batch, 4) * max(args.cpu_math_H, 8) + 4096),
         )
         cpu_math_worker = DiLoCoWorker(
             "worker_02",
@@ -630,15 +652,18 @@ def main(argv: list[str] | None = None) -> int:
         shard1_slice=story_shards[1],
         try_upgrade_gpu=args.try_upgrade_gpu,
     )
-    print(f"[diloco-L512] Colab CUDA Worker 1 ready: {gpu_desc}", flush=True)
+    print(
+        f"[diloco-L{spec.L}] Colab CUDA Worker 1 ready: {gpu_desc} | Mac GPU subject_blend={args.gpu_subject_blend:.0%} across {','.join(active_subjects)}",
+        flush=True,
+    )
     if cpu_math_worker is not None:
         print(
-            f"[diloco-L512] Mac Studio CPU Worker 2 ready: cpu-accelerate-f64 "
-            f"(on-the-fly procedural arithmetic, zero corpora, H={args.cpu_math_H}, batch={args.cpu_math_batch}, FedNova mix={args.cpu_math_mix:.0%})",
+            f"[diloco-L{spec.L}] Mac Studio CPU Worker 2 ready: cpu-accelerate-f64 "
+            f"(on-the-fly 6-subject schoolhouse: {','.join(active_subjects)}, H={args.cpu_math_H}, batch={args.cpu_math_batch}, mix={args.cpu_math_mix:.0%})",
             flush=True,
         )
 
-    # Measure Round-0 initial holdout nats/char on L=512 (`519` strided windows) + OOD arithmetic accuracy
+    # Measure Round-0 initial holdout nats/char on spec.L strided windows + OOD multi-subject & arithmetic accuracy
     ev0 = eval_on_sel2metal(
         model="bpe",
         spec=spec,
@@ -652,9 +677,13 @@ def main(argv: list[str] | None = None) -> int:
     math0 = evaluate_heldout_arithmetic_accuracy(
         hub.theta, lambda s: corp.encode(s, fallback=" "), L=spec.L
     )
+    subj0 = evaluate_heldout_subjects_accuracy(
+        hub.theta, lambda s: corp.encode(s, fallback=" "), L=spec.L
+    )
     print(
-        f"[diloco-L512 | start round={hub.round}] L=512 holdout full={ev0['loss']:.5f} | "
-        f"strided_tail={ev0['tail_loss']:.5f} nats/char | OOD_math={math0['accuracy']*100:.1f}% (floor=25.0%)",
+        f"[diloco-L{spec.L} | start round={hub.round}] L={spec.L} holdout full={ev0['loss']:.5f} | "
+        f"strided_tail={ev0['tail_loss']:.5f} nats/char | OOD_subjects={float(subj0['accuracy'])*100:.1f}% "
+        f"(math={math0['accuracy']*100:.1f}%, floor=25.0%)",
         flush=True,
     )
 
@@ -682,6 +711,10 @@ def main(argv: list[str] | None = None) -> int:
             "start_full_nats_per_char": ev0["loss"],
             "start_tail_nats_per_char": ev0["tail_loss"],
             "start_ood_math_accuracy": math0["accuracy"],
+            "start_ood_subjects_accuracy": subj0["accuracy"],
+            "start_ood_by_subject": subj0["by_subject"],
+            "subjects": list(active_subjects),
+            "gpu_subject_blend": float(args.gpu_subject_blend),
             "rounds": [],
         }
     )
@@ -695,37 +728,57 @@ def main(argv: list[str] | None = None) -> int:
             hub.publish_round()
 
         w_banner = (
-            f"Mac GPU ({args.mac_backend}, H={args.H}) || Colab GPU ({args.cuda_backend}, H={args.H}) "
-            f"|| Mac CPU (float64 on-the-fly arithmetic, H={args.cpu_math_H})"
+            f"Mac GPU ({args.mac_backend}, H={args.H}, +{args.gpu_subject_blend:.0%} 6-subj) || "
+            f"Colab GPU ({args.cuda_backend}, H={args.H}) || "
+            f"Mac CPU (float64 6-subject schoolhouse, H={args.cpu_math_H})"
             if cpu_math_worker is not None
             else f"Mac ({args.mac_backend}, Shard 0) || Colab ({args.cuda_backend}, Shard 1), H={args.H}"
         )
         print(
-            f"\n=== [DiLoCo Tri-Backend L=512 | Round {r_num + 1}/{args.rounds}] {w_banner} ===",
+            f"\n=== [DiLoCo Tri-Backend L={spec.L} | Round {r_num + 1}/{args.rounds}] {w_banner} ===",
             flush=True,
         )
         t_round0 = time.perf_counter()
 
-        # Synthesize fresh on-the-fly procedural arithmetic tokens in RAM for this round (zero corpora!)
+        # Synthesize fresh on-the-fly procedural 6-subject tokens in RAM for this round (zero corpora!)
+        enc_fn = lambda s: corp.encode(s, fallback=" ")
         fresh_math_stream = (
-            synthesize_arithmetic_token_stream(
-                lambda s: corp.encode(s, fallback=" "),
+            synthesize_schoolhouse_token_stream(
+                enc_fn,
                 seed=args.seed + 1_000_000 + r_num * 9_973,
-                min_tokens=131_072,
+                subjects=active_subjects,
+                min_tokens=max(131_072, spec.L * max(args.cpu_math_batch, 4) * max(args.cpu_math_H, 8) + 4096),
                 exclude_heldout=True,
             )
             if cpu_math_worker is not None
             else None
         )
+        fresh_mac_gpu_stream = (
+            synthesize_blended_story_and_subjects_stream(
+                train_mm[story_shards[0].start_token : story_shards[0].end_token],
+                enc_fn,
+                seed=args.seed + 2_000_000 + r_num * 17_389,
+                total_tokens=max(262_144, int(args.H) * int(spec.batch) * int(spec.L) + 16_384),
+                subject_fraction=float(args.gpu_subject_blend),
+                block_tokens=max(2048, int(spec.L) * 2),
+                subjects=active_subjects,
+            )
+            if float(args.gpu_subject_blend) > 0.0
+            else None
+        )
 
-        # Run Mac Metal GPU, Colab CUDA GPU, and Mac Accelerate CPU Math Specialist SIMULTANEOUSLY
+        # Run Mac Metal GPU, Colab CUDA GPU, and Mac Accelerate CPU Schoolhouse Specialist SIMULTANEOUSLY
         # (reusing any already-completed valid worker manifest in `inbox/` on resume!)
         cached_mac = _existing_valid_manifest(rdir, "worker_00")
         cached_cuda = _existing_valid_manifest(rdir, "worker_01")
         cached_cpu = _existing_valid_manifest(rdir, "worker_02") if cpu_math_worker is not None else None
 
         with ThreadPoolExecutor(max_workers=num_workers) as pool:
-            fut_mac = pool.submit(mac_worker.execute_round, rdir) if cached_mac is None else None
+            fut_mac = (
+                pool.submit(mac_worker.execute_round, rdir, shard_stream_override=fresh_mac_gpu_stream)
+                if cached_mac is None
+                else None
+            )
             fut_cuda = (
                 pool.submit(
                     execute_remote_colab_worker_round,
@@ -783,6 +836,9 @@ def main(argv: list[str] | None = None) -> int:
         math_ev = evaluate_heldout_arithmetic_accuracy(
             hub.theta, lambda s: corp.encode(s, fallback=" "), L=spec.L
         )
+        subj_ev = evaluate_heldout_subjects_accuracy(
+            hub.theta, lambda s: corp.encode(s, fallback=" "), L=spec.L
+        )
         round_wall_s = time.perf_counter() - t_round0
         cos_mc = entry["pairwise_delta_cosines"].get("worker_00_vs_worker_01", 0.0)
         cos_mm = entry["pairwise_delta_cosines"].get("worker_00_vs_worker_02", 0.0)
@@ -796,6 +852,8 @@ def main(argv: list[str] | None = None) -> int:
             "strided_tail_nats_per_char": ev["tail_loss"],
             "tok_tail_nats_per_tok": ev["tok_tail_loss"],
             "ood_math_accuracy": math_ev["accuracy"],
+            "ood_subjects_accuracy": subj_ev["accuracy"],
+            "ood_by_subject": subj_ev["by_subject"],
             "cos_metal_vs_cuda": cos_mc,
             "cos_metal_vs_cpu_math": cos_mm,
             "pairwise_cosines": entry["pairwise_delta_cosines"],
@@ -825,9 +883,10 @@ def main(argv: list[str] | None = None) -> int:
             else "CUDA=quorum-skipped"
         )
         print(
-            f"[DiLoCo L=512 Round {hub.round}/{args.rounds} DONE in {round_wall_s:.1f}s] "
-            f"+{chars_seen:,} chars | tail={ev['tail_loss']:.5f} nats/char | OOD_math={math_ev['accuracy']*100:.1f}% | "
-            f"cos(M,C)={cos_mc:.4f} cos(M,Math)={cos_mm:.4f} | MacGPU={wm_mac.train_s:.1f}s{cpu_str}, {cuda_str} "
+            f"[DiLoCo L={spec.L} Round {hub.round}/{args.rounds} DONE in {round_wall_s:.1f}s] "
+            f"+{chars_seen:,} chars | tail={ev['tail_loss']:.5f} nats/char | "
+            f"OOD_6subj={float(subj_ev['accuracy'])*100:.1f}% (math={math_ev['accuracy']*100:.1f}%) | "
+            f"cos(M,C)={cos_mc:.4f} cos(M,Subj)={cos_mm:.4f} | MacGPU={wm_mac.train_s:.1f}s{cpu_str}, {cuda_str} "
             f"({rec['wire_bytes_round']/1e6:.1f} MB wire) | hot-mirrored to chat_big_kid.py!",
             flush=True,
         )

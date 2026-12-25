@@ -447,6 +447,97 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             self.assertGreaterEqual(ev_m["accuracy"], 0.0)
             self.assertLessEqual(ev_m["accuracy"], 1.0)
 
+    def test_multi_subject_schoolhouse_and_context_expansion_adamw_upgrade(self) -> None:
+        from bigbabytalk.procedural_subjects import (
+            ALL_SUBJECTS,
+            build_heldout_subject_probes,
+            check_sel_snippet_compiles,
+            evaluate_heldout_subjects_accuracy,
+            synthesize_blended_story_and_subjects_stream,
+            synthesize_schoolhouse_token_stream,
+        )
+
+        self.assertEqual(
+            ALL_SUBJECTS,
+            ("math", "spatial", "science", "history", "english", "sel_code"),
+        )
+        ok_valid, _ = check_sel_snippet_compiles(
+            "vel_next[i] = MU * Vel[i] + Delta[i]\nsq_norm = +[i] (Delta[i] * Delta[i])"
+        )
+        self.assertTrue(ok_valid)
+        ok_bad_dim, reason_dim = check_sel_snippet_compiles(
+            "net = embed(V, 64) >> ffn(128, 256) >> out(128, V)",
+            stage_widths=((64, 64), (128, 128)),
+        )
+        self.assertFalse(ok_bad_dim)
+        self.assertIn("dimension mismatch", reason_dim)
+
+        probes = build_heldout_subject_probes()
+        self.assertEqual({p.subject for p in probes}, set(ALL_SUBJECTS))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            corp = self._make_tiny_bpe_corpus(td_path)
+            enc = lambda s: corp.encode(s, fallback=" ")
+            s_all = synthesize_schoolhouse_token_stream(enc, seed=77, min_tokens=3072, exclude_heldout=True)
+            self.assertGreaterEqual(int(s_all.size), 3072)
+            decoded = corp.decode(s_all.tolist())
+            self.assertNotIn("glass observatory", decoded)
+            self.assertNotIn("7 + 8 =", decoded)
+
+            blended = synthesize_blended_story_and_subjects_stream(
+                corp.open_train(),
+                enc,
+                seed=88,
+                total_tokens=4096,
+                subject_fraction=0.30,
+                block_tokens=512,
+            )
+            self.assertEqual(int(blended.size), 4096)
+
+            # Verify DiLoCoWorker seamlessly upgrades saved L=16 AdamW moments when instantiated at L=32!
+            spec16 = replace(
+                get_rung("tiny"),
+                L=16, DM=16, DK=4, NH=4, DH=32, NL=2, batch=2, warmup_steps=1, target_chars=2048,
+            )
+            w_dir = td_path / "worker_upgrade"
+            w16 = DiLoCoWorker(
+                "worker_01",
+                worker_dir=w_dir,
+                spec=spec16,
+                corpus=corp,
+                shard_stream=corp.open_train(),
+                shard_id=0,
+                backend="cpu",
+                seed=11,
+                binary=self.s2m_bin,
+            )
+            w16.opt_m["posenc0.P"][:] = 0.25
+            w16.local_step = 42
+            w16.save_local_state()
+
+            spec32 = replace(spec16, L=32)
+            w32 = DiLoCoWorker(
+                "worker_01",
+                worker_dir=w_dir,
+                spec=spec32,
+                corpus=corp,
+                shard_stream=corp.open_train(),
+                shard_id=0,
+                backend="cpu",
+                seed=11,
+                binary=self.s2m_bin,
+            )
+            self.assertEqual(w32.local_step, 42)
+            self.assertEqual(w32.opt_m["posenc0.P"].shape, (32, 16))
+            self.assertTrue(np.allclose(w32.opt_m["posenc0.P"][:16], 0.25))
+            self.assertTrue(np.allclose(w32.opt_m["posenc0.P"][16:], 0.0))
+
+            from bigbabytalk.metal import init_params_via_sel2metal
+            p32 = init_params_via_sel2metal(spec32, corp.vocab_size, seed=1, model="bpe", binary=self.s2m_bin)
+            ev_s = evaluate_heldout_subjects_accuracy(p32, enc, L=spec32.L)
+            self.assertEqual(set(ev_s["by_subject"].keys()), set(ALL_SUBJECTS))
+
 
 if __name__ == "__main__":
     unittest.main()

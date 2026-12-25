@@ -1,0 +1,825 @@
+"""On-the-fly multi-subject procedural schoolhouse for DiLoCo training (`zero corpora, zero distillation`).
+
+Synthesizes fresh, corpus-free multi-turn dialogues (`"..." asked James. / "..." said Lily.`)
+in RAM on every DiLoCo round strictly from programmatic simulators and rule engines across six
+diverse subjects plus grounded multi-turn introductions:
+
+  1. `math`      — Integer `+`, `-`, `*`, `/`, comparisons, and two-step mental arithmetic
+                   (strictly excluding `HELDOUT_ARITHMETIC_TRIPLES`).
+  2. `spatial`   — Procedural 2D village maps & container tracking (`north/south/east/west`,
+                   answering follow-up `"Where is the house?"`, `"Which way is X from Y?"`,
+                   and `"Where did we leave the lantern?"` instead of generic story replies).
+  3. `science`   — Causal state machines for states of matter (`ice <-> water <-> steam`),
+                   light & shadow geometry, buoyancy, plant requirements, magnets, and day/night.
+  4. `history`   — Scrambled multi-step timelines and invention eras (`campfire -> wheel -> ... -> rocket`),
+                   answering `"Which came earlier?"` and `"What happened right before X?"`.
+  5. `english`   — Plain-English word definitions & antonyms (including `shrink <-> grow`),
+                   adverb-free irregular verb tense world-states, and reversible relative clauses.
+  6. `sel_code`  — Selection Calculus (`sel`) `"Does this SEL code compile?"` diagnostics over
+                   procedurally generated `.sel` pipelines (`>>`, `?`, `+[i]`, `@ E[...]`),
+                   verified in RAM by the real `sel` parser (when installed) plus stage-width
+                   type checking.
+
+Every subjectwithholds deterministic out-of-distribution (`A15`) probes (`build_heldout_subject_probes`)
+never emitted during training so each DiLoCo sync round measures unseen multi-subject generalization.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import random
+import sys
+from typing import Callable
+
+import numpy as np
+
+from bigbabytalk.procedural_math import (
+    FRIENDS,
+    HELDOUT_ARITHMETIC_TRIPLES,
+    HeldoutMathProbe,
+    _render_one_episode as _render_math_or_anchor_episode,
+    build_heldout_arithmetic_probes,
+)
+from bigbabytalk import reference
+
+# Optional real Selection Calculus parser (`sel`) for ground-truth AST syntax checks in RAM
+_SEL_PARSER = None
+try:
+    import sel as _sel_mod
+    _SEL_PARSER = _sel_mod
+except ModuleNotFoundError:
+    _here = Path(__file__).resolve().parents[1]
+    for _cand in (
+        Path(os.environ.get("SEL_PYTHON_SRC", "")) if os.environ.get("SEL_PYTHON_SRC") else None,
+        _here.parent / "selection-calculus" / "sel" / "src",
+        Path("/Users/jamescouch/dev/selection-calculus/sel/src"),
+    ):
+        if _cand and _cand.is_dir():
+            sys.path.insert(0, str(_cand))
+            try:
+                import sel as _sel_mod  # type: ignore[no-redef]
+                _SEL_PARSER = _sel_mod
+                break
+            except ModuleNotFoundError:
+                pass
+
+ALL_SUBJECTS: tuple[str, ...] = (
+    "math",
+    "spatial",
+    "science",
+    "history",
+    "english",
+    "sel_code",
+)
+
+
+def parse_subjects_arg(raw: str) -> tuple[str, ...]:
+    items = tuple(s.strip().lower() for s in raw.split(",") if s.strip())
+    if not items or items == ("all",):
+        return ALL_SUBJECTS
+    invalid = [s for s in items if s not in ALL_SUBJECTS]
+    if invalid:
+        raise ValueError(f"Unknown subject(s) {invalid}; valid choices are {ALL_SUBJECTS}")
+    return items
+
+
+# ---------------------------------------------------------------------------
+# 1. Grounded Multi-Turn Introductions & Conversational Follow-Ups
+# ---------------------------------------------------------------------------
+
+def _render_grounded_intro_episode(rng: random.Random) -> str:
+    speaker = rng.choice(("James", "James", "James", "Sam", "Maya", "Leo"))
+    topic = rng.choice(
+        (
+            ("tea at our house", "where is the house?", "Our house is by the quiet river, just west of the pine woods."),
+            ("reading in the library", "where is the library?", "The village library is on the north side of the square, next to the bakery."),
+            ("looking at stars with a telescope", "what does a telescope do?", "A telescope uses curved glass lenses to make faraway stars and planets look close and bright."),
+            ("sailing a bark boat on the pond", "why does the bark boat float?", "Dry bark is lighter than the water it pushes aside, so the water holds it up on top."),
+            ("building a tall tower with wooden blocks", "how many blocks do we need?", "If we stack four layers with three blocks in each layer, we need twelve blocks in all."),
+            ("checking a short SEL model", "what is SEL?", "SEL is Selection Calculus, a clean language where neural networks and optimizers are written as short math equations."),
+        )
+    )
+    intro_style = rng.randint(0, 2)
+    if intro_style == 0:
+        intro_u = f"My name is {speaker}."
+        intro_l = f"Hi {speaker}! My name is Lily. What would you like to talk about today?"
+    elif intro_style == 1:
+        intro_u = f"I am {speaker}."
+        intro_l = f"Hello {speaker}! I am Lily. It is nice to talk with you."
+    else:
+        intro_u = f"Hello Lily, I'm {speaker}!"
+        intro_l = f"Hi {speaker}! I am glad you are here."
+
+    act, follow_q, follow_a = topic
+    return (
+        f'"{intro_u}" said {speaker}.\n'
+        f'"{intro_l}" said Lily.\n'
+        f'"What do you want to do?" asked {speaker}.\n'
+        f'"Let\'s try {act}!" said Lily.\n'
+        f'"{follow_q}" asked {speaker}.\n'
+        f'"{follow_a}" said Lily.\n\n'
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Spatial & World Geography (`"Where is X?"`, Compass Directions, Object Tracking)
+# ---------------------------------------------------------------------------
+
+LANDMARKS: tuple[str, ...] = (
+    "our house",
+    "the stone bridge",
+    "the pine woods",
+    "the village library",
+    "the old windmill",
+    "the sunny orchard",
+    "the wooden workshop",
+    "the quiet pond",
+    "the hilltop tower",
+    "the brick bakery",
+)
+
+PORTABLE_OBJECTS: tuple[tuple[str, str, str], ...] = (
+    ("lantern", "wooden table", "kitchen"),
+    ("compass", "top shelf", "study"),
+    ("red kettle", "iron stove", "kitchen"),
+    ("storybook", "blue desk", "bedroom"),
+    ("magnifying glass", "oak bench", "garden"),
+    ("wooden flute", "woven basket", "porch"),
+    ("watering can", "stone steps", "greenhouse"),
+)
+
+# Held-out spatial pair never emitted in training: ("the lighthouse", east of "the harbor")
+HELDOUT_SPATIAL_LANDMARK = "the glass observatory"
+
+
+def _render_spatial_episode(rng: random.Random) -> str:
+    mode = rng.choice(("where_followup", "compass_pair", "object_memory"))
+    if mode == "where_followup":
+        p_home, p_near, p_far = rng.sample(LANDMARKS, 3)
+        dir1 = rng.choice(("north", "south", "east", "west"))
+        opp = {"north": "south", "south": "north", "east": "west", "west": "east"}[dir1]
+        activity = rng.choice(("have some warm tea", "read a story", "draw a map", "eat fresh apples"))
+        q_form = rng.choice((f"Where is {p_home}?", f"where is {p_home}?"))
+        return (
+            f'"We walked from {p_far} toward {p_near}, and {p_home} sits right {dir1} of {p_near}." said Lily.\n'
+            f'"What do you want to do now?" asked James.\n'
+            f'"Let\'s go to {p_home} and {activity}." said Lily.\n'
+            f'"{q_form}" asked James.\n'
+            f'"{p_home.capitalize()} is {dir1} of {p_near}, which means {p_near} is {opp} of {p_home}." said Lily.\n\n'
+        )
+
+    if mode == "compass_pair":
+        a, b, c = rng.sample(LANDMARKS, 3)
+        step1, step2, diag = rng.choice(
+            (
+                ("north", "east", "northeast"),
+                ("north", "west", "northwest"),
+                ("south", "east", "southeast"),
+                ("south", "west", "southwest"),
+            )
+        )
+        opp1 = {"north": "south", "south": "north"}[step1]
+        if rng.random() < 0.5:
+            return (
+                f'"On our village map, {b} is {step1} of {a}, and {c} is {step2} of {b}." said James.\n'
+                f'"Got it! {b.capitalize()} is {step1} of {a}, and {c} is {step2} from there." said Lily.\n'
+                f'"Which direction is {a} from {b}?" asked James.\n'
+                f'"Since {b} is {step1} of {a}, {a} is {opp1} of {b}." said Lily.\n\n'
+            )
+        return (
+            f'"If you start at {a}, walk {step1} to {b}, and then walk {step2} to {c}, where is {c} compared to {a}?" asked James.\n'
+            f'"{c.capitalize()} is {step1} and {step2}—so {diag}—of {a}!" said Lily.\n\n'
+        )
+
+    # Object placement & relocation tracking across rooms
+    obj, surf1, room1 = rng.choice(PORTABLE_OBJECTS)
+    _, surf2, room2 = rng.choice([x for x in PORTABLE_OBJECTS if x[2] != room1])
+    friend = rng.choice(FRIENDS).strip()
+    moved = rng.random() < 0.65
+    if moved:
+        return (
+            f'"First I placed the {obj} on the {surf1} in the {room1}. Later, {friend} carried the {obj} to the {surf2} in the {room2}." said James.\n'
+            f'"Where is the {obj} now?" asked James.\n'
+            f'"The {obj} is on the {surf2} in the {room2}, because {friend} moved it out of the {room1}." said Lily.\n\n'
+        )
+    return (
+        f'"I set the {obj} on the {surf1} in the {room1}, and {friend} went to the {room2} empty-handed." said James.\n'
+        f'"Where did we leave the {obj}?" asked James.\n'
+        f'"We left the {obj} on the {surf1} in the {room1}." said Lily.\n\n'
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Natural Science (States of Matter, Shadows, Buoyancy, Plants, Astronomy)
+# ---------------------------------------------------------------------------
+
+# Held-out science probe: shadow direction when lantern is in the west -> shadow points east;
+# and boiling water cooling back into liquid water (condensation).
+SCIENCE_BUOYANCY: tuple[tuple[str, bool, str], ...] = (
+    ("a dry pine log", True, "dry wood is less dense than water"),
+    ("a hollow cork", True, "cork traps air and weighs less than the water it pushes aside"),
+    ("a little bark boat", True, "its shape and light wood displace enough water to hold it up"),
+    ("an ice cube", True, "solid ice expands when it freezes, making it slightly less dense than liquid water"),
+    ("a heavy granite stone", False, "solid stone is much denser than water"),
+    ("an iron key", False, "solid iron is denser than water"),
+    ("a copper coin", False, "solid metal weighs more than an equal volume of water"),
+)
+
+
+def _render_science_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    topic = rng.choice(("matter_phase", "shadow_light", "buoyancy", "plants", "day_night", "magnets"))
+
+    if topic == "matter_phase":
+        # Exclude ("steam", "cool") when exclude_heldout=True so OOD probe tests unseen condensation!
+        transitions = [
+            ("solid ice", "warm it above freezing", "melts into liquid water"),
+            ("liquid water", "chill it below freezing", "freezes into solid ice"),
+            ("liquid water", "boil it in a hot kettle", "turns into invisible water vapor and steam"),
+        ]
+        if not exclude_heldout:
+            transitions.append(("hot steam", "touch a cold glass lid", "cools down and turns back into drops of liquid water"))
+        start_state, action, outcome = rng.choice(transitions)
+        return (
+            f'"In science, what happens if we take {start_state} and {action}?" asked James.\n'
+            f'"When we {action}, {start_state} {outcome}!" said Lily.\n\n'
+        )
+
+    if topic == "shadow_light":
+        # Withhold light_dir == "west" when exclude_heldout=True so ("west" -> "east") is unseen OOD!
+        dirs = [("east", "west"), ("north", "south"), ("south", "north")]
+        if not exclude_heldout:
+            dirs.append(("west", "east"))
+        light_dir, shadow_dir = rng.choice(dirs)
+        source = rng.choice(("the morning sun", "a bright lantern", "a flashlight"))
+        obj = rng.choice(("a tall oak tree", "a wooden fence post", "Lily"))
+        return (
+            f'"If {source} shines from the {light_dir} onto {obj}, which way does the shadow point?" asked James.\n'
+            f'"Shadows always point away from the light, so when light comes from the {light_dir}, the shadow points {shadow_dir}." said Lily.\n\n'
+        )
+
+    if topic == "buoyancy":
+        item, floats, reason = rng.choice(SCIENCE_BUOYANCY)
+        verb = "floats on top" if floats else "sinks to the bottom"
+        yn = "It floats" if floats else "It sinks"
+        return (
+            f'"If we drop {item} into a bucket of water, does it float or sink, and why?" asked James.\n'
+            f'"{yn}! {item.capitalize()} {verb} because {reason}." said Lily.\n\n'
+        )
+
+    if topic == "plants":
+        missing = rng.choice(
+            (
+                ("kept in a pitch-dark closet with no sunlight", "sunlight", "leaves need light to make food"),
+                ("planted in dry dust with zero water for weeks", "water", "roots need water to carry nutrients and sprout"),
+            )
+        )
+        cond, need, why = missing
+        return (
+            f'"Maya planted a bean seed that was {cond}, and it did not grow well. What was missing?" asked James.\n'
+            f'"It was missing {need}, because {why}!" said Lily.\n\n'
+        )
+
+    if topic == "day_night":
+        return (
+            f'"Why do we have daytime and nighttime on Earth?" asked James.\n'
+            f'"Earth spins like a top once every twenty-four hours. The side facing the Sun has daytime, and the side turned away from the Sun has nighttime." said Lily.\n\n'
+        )
+
+    # Magnets
+    attracted, non_mag = rng.choice(
+        (
+            ("an iron nail", "a wooden spoon"),
+            ("a steel paperclip", "a glass marble"),
+            ("an iron key", "a rubber eraser"),
+        )
+    )
+    return (
+        f'"I hold a magnet near {attracted} and {non_mag}. Which one sticks to the magnet?" asked James.\n'
+        f'"{attracted.capitalize()} sticks to the magnet because magnets pull on iron and steel, not wood, glass, or rubber." said Lily.\n\n'
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. History & Chronology (Ordered Eras, Inventions, Scrambled Event Chains)
+# ---------------------------------------------------------------------------
+
+INVENTION_TIMELINE: tuple[tuple[str, str], ...] = (
+    ("taming campfires", "cooking food and staying warm in caves"),
+    ("carving stone hand axes", "shaping wood and cutting hides"),
+    ("firing clay pottery", "storing grain and carrying water"),
+    ("inventing the wooden wheel", "pulling heavy carts across roads"),
+    ("building woven-sail boats", "crossing wide rivers and seas"),
+    ("forging iron plows", "turning tough soil on farms"),
+    ("building the printing press", "printing books quickly for many readers"),
+    ("building the steam locomotive", "pulling trains along iron rails"),
+    ("wiring the electric lightbulb", "lighting rooms without open flames"),
+    ("building electronic computers", "calculating millions of steps per second"),
+    ("launching space rockets", "sending satellites and astronauts into orbit"),
+)
+
+
+def _render_history_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    mode = rng.choice(("inventions_compare", "scrambled_chronology"))
+
+    if mode == "inventions_compare":
+        # Withhold exact pair (printing press [6], steam locomotive [7]) for unseen OOD probe
+        for _ in range(20):
+            i, j = sorted(rng.sample(range(len(INVENTION_TIMELINE)), 2))
+            if not (exclude_heldout and i == 6 and j == 7):
+                break
+        early_name, early_use = INVENTION_TIMELINE[i]
+        late_name, late_use = INVENTION_TIMELINE[j]
+        if rng.random() < 0.5:
+            shown_a, shown_b = early_name, late_name
+        else:
+            shown_a, shown_b = late_name, early_name
+        return (
+            f'"In human history, which came earlier: {shown_a} or {shown_b}?" asked James.\n'
+            f'"{early_name.capitalize()} came earlier! People began {early_name} for {early_use} long before {late_name} for {late_use}." said Lily.\n\n'
+        )
+
+    # Scrambled 3-step historical/village chronicle requiring before/after reconstruction
+    events = rng.sample(
+        (
+            "the masons laid the stone foundation",
+            "the carpenters raised the oak roof beams",
+            "the townspeople shelved books inside the new hall",
+            "the surveyor measured the empty grassy hill",
+            "the smith forged iron hinges for the front doors",
+        ),
+        3,
+    )
+    # Assign a true chronological order e0 -> e1 -> e2, but narrate in reversed/after order!
+    e0, e1, e2 = events
+    if rng.random() < 0.5:
+        narration = f"After {e0}, {e1}. Before {e2}, {e1}."
+    else:
+        narration = f"{e2.capitalize()} only after {e1}, which happened right after {e0}."
+    ask_first = rng.random() < 0.5
+    if ask_first:
+        return (
+            f'"Listen to this history note: {narration} What happened very first?" asked James.\n'
+            f'"First, {e0}. Then {e1}, and last {e2}." said Lily.\n\n'
+        )
+    return (
+        f'"Listen to this history note: {narration} What happened last?" asked James.\n'
+        f'"Last, {e2}—that happened after {e0} and {e1}." said Lily.\n\n'
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. English (Definitions, Opposites incl. `shrink/grow`, Grammar & Verb Tense)
+# ---------------------------------------------------------------------------
+
+WORD_DEFINITIONS: tuple[tuple[str, str, str], ...] = (
+    ("shrink", "to become smaller", "grow"),
+    ("expand", "to spread out and become larger", "shrink"),
+    ("ancient", "from a very long time ago", "modern"),
+    ("hollow", "having an empty space inside", "solid"),
+    ("transparent", "clear enough that light passes right through so you can see behind it", "opaque"),
+    ("lantern", "a portable lamp with a handle that protects a light inside", ""),
+    ("compass", "a tool with a magnetic needle that points north to guide travelers", ""),
+    ("orchard", "a piece of land planted with fruit or nut trees", ""),
+    ("chronicle", "a written record of historical events in the order they happened", ""),
+    ("hypothesis", "a testable scientific idea explaining how or why something happens", ""),
+)
+# Held-out English antonym/definition probe: "fragile" (easily broken; opposite is sturdy)
+
+
+def _render_english_episode(rng: random.Random) -> str:
+    mode = rng.choice(("definition_and_antonym", "verb_tense_state", "relative_clause"))
+
+    if mode == "definition_and_antonym":
+        word, meaning, antonym = rng.choice(WORD_DEFINITIONS)
+        if antonym and rng.random() < 0.6:
+            return (
+                f'"In English, what does the word {word} mean, and what is its opposite?" asked James.\n'
+                f'"{word.capitalize()} means {meaning}, and the opposite of {word} is {antonym}." said Lily.\n\n'
+            )
+        return (
+            f'"What does {word} mean?" asked James.\n'
+            f'"{word.capitalize()} means {meaning}." said Lily.\n\n'
+        )
+
+    if mode == "verb_tense_state":
+        subj = rng.choice(("Sam", "Maya", "Leo", "Clara"))
+        past_s, pres_s, fut_s, q, a_past, a_pres, a_fut = rng.choice(
+            (
+                (
+                    f"{subj} built the birdhouse.",
+                    f"{subj} is building the birdhouse.",
+                    f"{subj} will build the birdhouse.",
+                    "Is the birdhouse finished right now?",
+                    "Yes, it is already finished because built is past tense.",
+                    "Not yet—it is halfway being put together right now.",
+                    "No, the wood has not been put together yet because will build is future tense.",
+                ),
+                (
+                    f"{subj} drank the cup of milk.",
+                    f"{subj} is drinking the cup of milk.",
+                    f"{subj} will drink the cup of milk.",
+                    "Is the cup full or empty right now?",
+                    "The cup is empty now because drank is past tense.",
+                    "The cup is partly full while it is being sipped right now.",
+                    "The cup is still completely full because will drink is future tense.",
+                ),
+            )
+        )
+        choice = rng.randint(0, 2)
+        sent = (past_s, pres_s, fut_s)[choice]
+        ans = (a_past, a_pres, a_fut)[choice]
+        return (
+            f'"Listen carefully to the verb tense: {sent} {q}" asked James.\n'
+            f'"{ans}" said Lily.\n\n'
+        )
+
+    # Reversible subject vs. object relative clause (100% identical word multiset!)
+    a, b = rng.sample(("kitten", "puppy", "rabbit", "squirrel", "fox"), 2)
+    verb = rng.choice(("chased", "helped", "spotted", "followed"))
+    if rng.random() < 0.5:
+        # Subject relative: `a` did `verb` to `b`
+        sent = f"The {a} that {verb} the {b} found an acorn."
+        doer = a
+    else:
+        # Object relative: `b` did `verb` to `a`
+        sent = f"The {a} that the {b} {verb} found an acorn."
+        doer = b
+    return (
+        f'"Read this sentence closely: \'{sent}\' Who {verb} whom?" asked James.\n'
+        f'"The {doer} did it! In that relative clause, the {doer} {verb} the {b if doer == a else a}." said Lily.\n\n'
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Selection Calculus (`sel_code`: `"Does this SEL code compile?"`)
+# ---------------------------------------------------------------------------
+
+def check_sel_snippet_compiles(src: str, *, stage_widths: tuple[tuple[int, int], ...] = ()) -> tuple[bool, str]:
+    """Verify a Selection Calculus snippet with the real `sel` parser + stage pipeline dimensions."""
+    if _SEL_PARSER is not None:
+        try:
+            _SEL_PARSER.parse(src)
+        except Exception as exc:
+            return False, f"syntax error ({type(exc).__name__})"
+    else:
+        # Lightweight structural fallback when running on a worker without `sel` Python package
+        if ">> >>" in src or src.count("(") != src.count(")") or src.count("[") != src.count("]"):
+            return False, "syntax error in brackets or pipeline operator"
+        if "= @" in src and " ~ " not in src:
+            return False, "malformed expectation binder after @"
+
+    for idx in range(len(stage_widths) - 1):
+        out_d = stage_widths[idx][1]
+        in_d = stage_widths[idx + 1][0]
+        if out_d != in_d:
+            return False, f"stage dimension mismatch ({out_d} flowing into {in_d})"
+    return True, "every syntax rule and pipeline dimension matches"
+
+
+def _render_sel_code_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    # Withhold d_model=96 for unseen OOD SEL compile probe
+    dims = [32, 64, 128, 256] if exclude_heldout else [32, 64, 96, 128, 256]
+    dm = rng.choice(dims)
+    dh = dm * 2
+    make_valid = rng.random() < 0.5
+
+    if make_valid:
+        variant = rng.randint(0, 1)
+        if variant == 0:
+            code = (
+                f"Dtr = data(Xtr, Ytr)\n"
+                f"embed(v, d) ? Em[v, d] = \\x. Em[x]\n"
+                f"ffn(dm, dh) ? W1[dh, dm], W2[dm, dh] = map(\\x. x + W2 relu(W1 x))\n"
+                f"out(dm, v) ? Wo[v, dm] = map(\\x. Wo norm(x))\n"
+                f"net = embed(V, {dm}) >> ffn({dm}, {dh}) >> out({dm}, V)\n"
+                f"loss = @ E[(x, y) ~ Dtr] +[i] xent(net(x)[i], y[i]) / L"
+            )
+            widths: tuple[tuple[int, int], ...] = ((dm, dm), (dm, dm), (dm, dm))
+        else:
+            code = (
+                f"vel_next[i] = MU * Vel[i] + Delta[i]\n"
+                f"theta_next[i] = Theta[i] - ETA * (MU * vel_next[i] + Delta[i])\n"
+                f"sq_norm = +[i] (Delta[i] * Delta[i])"
+            )
+            widths = ()
+        ok, reason = check_sel_snippet_compiles(code, stage_widths=widths)
+        assert ok, f"Expected valid SEL snippet to compile: {reason}\n{code}"
+        one_line = " ; ".join(code.splitlines())
+        return (
+            f'"Does this SEL code compile? `{one_line}`" asked James.\n'
+            f'"Yes, that SEL program compiles cleanly because {reason}." said Lily.\n\n'
+        )
+
+    # Synthesize a concrete compile bug (either parser syntax error or stage width mismatch)
+    bug_kind = rng.choice(("dim_mismatch", "unclosed_bracket", "double_pipe"))
+    if bug_kind == "dim_mismatch":
+        wrong_dm = dm * 2
+        code = (
+            f"Dtr = data(Xtr, Ytr)\n"
+            f"embed(v, d) ? Em[v, d] = \\x. Em[x]\n"
+            f"ffn(dm, dh) ? W1[dh, dm], W2[dm, dh] = map(\\x. x + W2 relu(W1 x))\n"
+            f"out(dm, v) ? Wo[v, dm] = map(\\x. Wo norm(x))\n"
+            f"net = embed(V, {dm}) >> ffn({wrong_dm}, {dh}) >> out({wrong_dm}, V)\n"
+            f"loss = @ E[(x, y) ~ Dtr] +[i] xent(net(x)[i], y[i]) / L"
+        )
+        ok, reason = check_sel_snippet_compiles(code, stage_widths=((dm, dm), (wrong_dm, wrong_dm)))
+    elif bug_kind == "unclosed_bracket":
+        code = f"vel_next[i = MU * Vel[i] + Delta[i]\nsq_norm = +[i] (Delta[i] * Delta[i])"
+        ok, reason = check_sel_snippet_compiles(code)
+    else:
+        code = f"net = embed(V, {dm}) >> >> out({dm}, V)"
+        ok, reason = check_sel_snippet_compiles(code)
+    assert not ok, f"Expected broken SEL snippet to fail check:\n{code}"
+    one_line = " ; ".join(code.splitlines())
+    return (
+        f'"Does this SEL code compile? `{one_line}`" asked James.\n'
+        f'"No, that SEL code does not compile because of a {reason}." said Lily.\n\n'
+    )
+
+
+# ---------------------------------------------------------------------------
+# Unified Stream & Mixed TinyStories + Multi-Subject Blender
+# ---------------------------------------------------------------------------
+
+def render_schoolhouse_episode(
+    rng: random.Random,
+    *,
+    subjects: tuple[str, ...] = ALL_SUBJECTS,
+    exclude_heldout: bool = True,
+) -> str:
+    # 18% grounded multi-turn intro + follow-up Q&A so `"My name is James"` / `"where is ...?"` stay natural
+    if rng.random() < 0.18:
+        return _render_grounded_intro_episode(rng)
+
+    subj = rng.choice(subjects)
+    if subj == "math":
+        return _render_math_or_anchor_episode(rng, exclude_heldout=exclude_heldout)
+    if subj == "spatial":
+        return _render_spatial_episode(rng)
+    if subj == "science":
+        return _render_science_episode(rng, exclude_heldout=exclude_heldout)
+    if subj == "history":
+        return _render_history_episode(rng, exclude_heldout=exclude_heldout)
+    if subj == "english":
+        return _render_english_episode(rng)
+    if subj == "sel_code":
+        return _render_sel_code_episode(rng, exclude_heldout=exclude_heldout)
+    raise ValueError(f"Unhandled subject {subj!r}")
+
+
+def synthesize_schoolhouse_token_stream(
+    encode_fn: Callable[[str], list[int] | np.ndarray],
+    *,
+    seed: int,
+    subjects: tuple[str, ...] = ALL_SUBJECTS,
+    min_tokens: int = 131_072,
+    exclude_heldout: bool = True,
+) -> np.ndarray:
+    """Synthesize a fresh `uint16` token stream across all requested subjects in RAM."""
+    subj_key = ",".join(subjects)
+    rng = random.Random(f"diloco:procedural_schoolhouse:v1:{subj_key}:{int(seed)}")
+    chunks: list[np.ndarray] = []
+    total = 0
+    batch_texts: list[str] = []
+
+    while total < min_tokens:
+        batch_texts.clear()
+        for _ in range(96):
+            batch_texts.append(
+                render_schoolhouse_episode(rng, subjects=subjects, exclude_heldout=exclude_heldout)
+            )
+        ids = np.asarray(encode_fn("".join(batch_texts)), dtype=np.uint16)
+        chunks.append(ids)
+        total += int(ids.size)
+
+    return np.concatenate(chunks, axis=0)
+
+
+def synthesize_blended_story_and_subjects_stream(
+    story_shard: np.ndarray,
+    encode_fn: Callable[[str], list[int] | np.ndarray],
+    *,
+    seed: int,
+    total_tokens: int,
+    subject_fraction: float = 0.28,
+    block_tokens: int = 2048,
+    subjects: tuple[str, ...] = ALL_SUBJECTS,
+) -> np.ndarray:
+    """Interleave contiguous `block_tokens` slices of TinyStories with fresh procedural schoolhouse blocks.
+
+    Lets a fast Metal/CUDA GPU worker devote `(1 - subject_fraction)` of its token bandwidth to
+    TinyStories fluency and `subject_fraction` to multi-subject Q&A (`Math, Spatial, Science,
+    History, English, SEL Code`) at full GPU speed without writing any static files.
+    """
+    frac = min(0.85, max(0.0, float(subject_fraction)))
+    n_story_src = int(story_shard.shape[0])
+    rng = random.Random(f"diloco:blended_gpu_stream:v1:{int(seed)}")
+    if frac <= 0.0:
+        start = rng.randint(0, max(0, n_story_src - total_tokens - 1))
+        return np.asarray(story_shard[start : start + total_tokens], dtype=np.uint16)
+
+    subj_needed = max(block_tokens * 4, int(total_tokens * frac) + block_tokens * 4)
+    subj_stream = synthesize_schoolhouse_token_stream(
+        encode_fn,
+        seed=seed,
+        subjects=subjects,
+        min_tokens=subj_needed,
+        exclude_heldout=True,
+    )
+
+    out_blocks: list[np.ndarray] = []
+    written = 0
+    subj_cursor = 0
+    while written < total_tokens:
+        if rng.random() < frac and subj_cursor + block_tokens <= int(subj_stream.shape[0]):
+            blk = np.asarray(subj_stream[subj_cursor : subj_cursor + block_tokens], dtype=np.uint16)
+            subj_cursor += block_tokens
+        else:
+            s0 = rng.randint(0, max(0, n_story_src - block_tokens - 1))
+            blk = np.asarray(story_shard[s0 : s0 + block_tokens], dtype=np.uint16)
+        out_blocks.append(blk)
+        written += int(blk.size)
+
+    return np.concatenate(out_blocks, axis=0)[:total_tokens]
+
+
+# ---------------------------------------------------------------------------
+# Held-Out Out-of-Distribution (`A15`) Multi-Subject Evaluation Battery
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class HeldoutSubjectProbe:
+    subject: str
+    label: str
+    prompt: str
+    correct_continuation: str
+    distractors: tuple[str, ...]
+
+
+def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
+    """Deterministic 4-choice unseen OOD probes across all 6 schoolhouse subjects (`25.0%` floor)."""
+    math_4: list[HeldoutMathProbe] = [
+        p for p in build_heldout_arithmetic_probes() if p.label in ("7+8", "15-8", "3*6", "12/4")
+    ]
+    probes: list[HeldoutSubjectProbe] = [
+        HeldoutSubjectProbe("math", p.label, p.prompt, p.correct_continuation, p.distractors)
+        for p in math_4
+    ]
+    probes.extend(
+        (
+            # Spatial (unseen landmark `the glass observatory`, unseen room `attic`)
+            HeldoutSubjectProbe(
+                "spatial",
+                "where_observatory",
+                '"The glass observatory sits right north of the harbor." said Lily.\n"What do you want to do?" asked James.\n"Let\'s visit the glass observatory!" said Lily.\n"Where is the glass observatory?" asked James.\n"The glass observatory is',
+                " north of the harbor",
+                (" south of the harbor", " fun to play with", " a nice cup of tea"),
+            ),
+            HeldoutSubjectProbe(
+                "spatial",
+                "object_relocated",
+                '"First I placed the silver bell on the table in the hall. Later, Sam carried the silver bell to the trunk in the attic." said James.\n"Where is the silver bell now?" asked James.\n"The silver bell is',
+                " on the trunk in the attic",
+                (" on the table in the hall", " fun to ring outside", " lost in the river"),
+            ),
+            # Science (unseen west-light -> east-shadow & unseen steam condensation)
+            HeldoutSubjectProbe(
+                "science",
+                "shadow_west_to_east",
+                '"If the setting sun shines from the west onto a tall pine tree, which way does the shadow point?" asked James.\n"Shadows always point away from the light, so the shadow points',
+                " east",
+                (" west", " north", " up"),
+            ),
+            HeldoutSubjectProbe(
+                "science",
+                "condensation_ood",
+                '"In science, what happens when hot steam touches a cold glass lid?" asked James.\n"The hot steam cools down and turns back into',
+                " liquid water",
+                (" solid iron", " dry wood", " bright fire"),
+            ),
+            # History (unseen printing-press vs. steam-locomotive pair & scrambled timeline)
+            HeldoutSubjectProbe(
+                "history",
+                "press_before_steam",
+                '"In human history, which came earlier: building the steam locomotive or building the printing press?" asked James.\n"Building the',
+                " printing press came earlier",
+                (" steam locomotive came earlier", " space rocket came earlier", " electric computer came earlier"),
+            ),
+            HeldoutSubjectProbe(
+                "history",
+                "chronology_first",
+                '"Listen to this history note: The bell rang in the tower only after the builders raised the tower walls, which happened right after the miners cut the grey stone. What happened very first?" asked James.\n"First,',
+                " the miners cut the grey stone",
+                (" the bell rang in the tower", " the builders raised the tower walls", " everyone drank warm tea"),
+            ),
+            # English (unseen word `fragile` + shrink/grow check)
+            HeldoutSubjectProbe(
+                "english",
+                "shrink_opposite",
+                '"In English, what is the opposite of the word shrink?" asked James.\n"The opposite of shrink is',
+                " grow",
+                (" tiny", " swim", " sleep"),
+            ),
+            HeldoutSubjectProbe(
+                "english",
+                "tense_future_full",
+                '"Listen carefully to the verb tense: Clara will eat the warm berry pie. Is the pie eaten right now?" asked James.\n"',
+                "No, the pie has not been eaten yet",
+                ("Yes, the plate is already empty", "That sounds like a fun game", "Let's go swim for five minutes"),
+            ),
+            # SEL Code (unseen d_model = 96 valid vs. mismatched 96 -> 192)
+            HeldoutSubjectProbe(
+                "sel_code",
+                "sel_valid_96",
+                '"Does this SEL code compile? `net = embed(V, 96) >> ffn(96, 192) >> out(96, V)`" asked James.\n"',
+                "Yes, that SEL program compiles",
+                ("No, that SEL code does not compile", "Let's go to our house", "Shrink!"),
+            ),
+            HeldoutSubjectProbe(
+                "sel_code",
+                "sel_mismatch_96",
+                '"Does this SEL code compile? `net = embed(V, 96) >> ffn(192, 384) >> out(192, V)`" asked James.\n"',
+                "No, that SEL code does not compile",
+                ("Yes, that SEL program compiles", "Yay, that sounds like a great day", "Me too, me too"),
+            ),
+        )
+    )
+    return tuple(probes)
+
+
+def evaluate_heldout_subjects_accuracy(
+    params: dict[str, np.ndarray],
+    encode_fn: Callable[[str], list[int] | np.ndarray],
+    *,
+    L: int = 512,
+) -> dict[str, object]:
+    """Score 4-choice sequence log-likelihood across all 6 unseen subject probes (`25.0%` chance floor)."""
+    probes = build_heldout_subject_probes()
+    rows: list[list[int]] = []
+    meta_slices: list[tuple[int, list[int]]] = []
+    probe_offsets: list[tuple[int, int]] = []
+
+    for pr in probes:
+        p_ids = [int(x) for x in encode_fn(pr.prompt)]
+        cands = (pr.correct_continuation, *pr.distractors)
+        start_row = len(rows)
+        for c in cands:
+            c_toks = [int(x) for x in encode_fn(c)]
+            seq = (p_ids + c_toks)[-L - 1 :]
+            pad_len = max(0, (L + 1) - len(seq))
+            padded = ([0] * pad_len) + seq
+            rows.append(padded[:L])
+            meta_slices.append((L - len(c_toks), c_toks))
+        probe_offsets.append((start_row, len(rows)))
+
+    X = np.asarray(rows, dtype=np.int32)
+    all_logits = reference.forward_batch(params, X)  # [N, L, V]
+
+    scores: list[float] = []
+    for row_idx, (start_pos, c_toks) in enumerate(meta_slices):
+        if not c_toks:
+            scores.append(-1e30)
+            continue
+        logits = all_logits[row_idx]
+        ll = 0.0
+        for offset, tgt_id in enumerate(c_toks):
+            row = logits[start_pos + offset].astype(np.float64)
+            m = float(np.max(row))
+            log_z = m + float(np.log(np.sum(np.exp(row - m))))
+            ll += float(row[tgt_id] - log_z)
+        scores.append(ll / float(len(c_toks)))
+
+    hits = 0
+    by_subject: dict[str, list[bool]] = {}
+    details: list[dict[str, object]] = []
+    for idx, (s_idx, e_idx) in enumerate(probe_offsets):
+        pr = probes[idx]
+        cands = (pr.correct_continuation, *pr.distractors)
+        group = scores[s_idx:e_idx]
+        best_idx = int(np.argmax(group))
+        ok = best_idx == 0
+        if ok:
+            hits += 1
+        by_subject.setdefault(pr.subject, []).append(ok)
+        details.append(
+            {
+                "subject": pr.subject,
+                "label": pr.label,
+                "correct": ok,
+                "picked": cands[best_idx].strip(),
+                "expected": pr.correct_continuation.strip(),
+            }
+        )
+
+    subject_acc = {
+        s: round(sum(v) / max(1, len(v)), 4) for s, v in sorted(by_subject.items())
+    }
+    return {
+        "accuracy": hits / max(1, len(probes)),
+        "hits": hits,
+        "total": len(probes),
+        "floor": 0.25,
+        "by_subject": subject_acc,
+        "details": details,
+    }

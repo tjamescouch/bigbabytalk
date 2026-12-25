@@ -22,7 +22,7 @@ python3 experiments/plot_results_gallery.py --all
 
 ## At a glance
 
-Nine study and mechanism folders. Click any tile for the math, code references,
+Ten study and mechanism folders. Click any tile for the math, code references,
 and caveats.
 
 <table>
@@ -31,11 +31,13 @@ and caveats.
 <td align="center" width="210"><a href="ladder/README.md"><img src="ladder/ladder.png" width="195"><br><sub><b>ladder</b> · 2.23 GB TinyStories</sub></a></td>
 <td align="center" width="210"><a href="prototyping/README.md"><img src="prototyping/prototyping.png" width="195"><br><sub><b>prototyping</b> · 55-run .sel ablations</sub></a></td>
 <td align="center" width="210"><a href="epochs/README.md"><img src="epochs/epochs.png" width="195"><br><sub><b>epochs</b> · 45x passes vs. fresh text</sub></a></td>
+<td align="center" width="210"><a href="diloco/README.md"><img src="diloco/diloco.png" width="195"><br><sub><b>diloco</b> · Metal + CUDA + CPU</sub></a></td>
 </tr>
 <tr>
 <td align="center" width="210"><a href="plays/README.md"><img src="plays/plays.png" width="195"><br><sub><b>plays</b> · 113 CC0 drama plays</sub></a></td>
 <td align="center" width="210"><a href="oasst2/README.md"><img src="oasst2/oasst2.png" width="195"><br><sub><b>oasst2</b> · OASST2 &amp; 70M throughput</sub></a></td>
 <td align="center" width="210"><a href="grpo/README.md"><img src="grpo/grpo.png" width="195"><br><sub><b>grpo</b> · mechanism only</sub></a></td>
+<td align="center" width="210"><a href="emergent/README.md"><img src="emergent/emergent.png" width="195"><br><sub><b>emergent</b> · signalling &amp; Big-Lily</sub></a></td>
 <td align="center" width="210"><a href="silicon/README.md"><img src="silicon/silicon.png" width="195"><br><sub><b>silicon</b> · taught.sel to talk_lm.v</sub></a></td>
 </tr>
 </table>
@@ -59,6 +61,7 @@ measure.
 | [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M`..`84.29M` total / `1.35M`..`78.00M` core weights, `L=128`) | single run | `0.406`, `0.360`, `0.323`, `0.295` (`0.294` on official `valid`; paired drop `-0.111 [-0.113, -0.109]`); 4-pass `A3_40M` `0.305 [0.299, 0.312]` | `A0`, `A1` (step-confounded at `110M` c), `4` 1-pass `A2` sizes (`E_inf ~ 0.21–0.28`), 4-pass `A3_40M` (`44.63M`, `0.305`), and live CUDA `A2_80M` cross-check (`0.327` @ `917M` c); equal-step `L=256` control open |
 | [`prototyping/`](prototyping/README.md) | 12 `.sel` variants (`55` M3 Ultra GPU runs) | `3 seeds` (key rows) | `1.317 ± 0.014 -> 1.252 ± 0.005 nats/c` on `char.sel` (`r2_08`) | Preliminary `tiny` multi-pass sweeps; single-pass `A0` validation/test gate pending |
 | [`epochs/`](epochs/README.md) | `r2_08` (`2,167,552` weights, `1 hr` M3 Ultra) | single run (`3 seeds` on `blind_50` eval) | pre-cooldown `0.479` vs. `0.424`; `blind_50` sampled LCS `48.8 ± 15.1c` vs. `53.5 ± 16.3c` on `400` held-out stories | **Phase 2 control complete:** `400` untouched held-out stories (`60.5% >= 48c` len-matched) beside `50` `blind_50.txt` prompts (greedy & 3-seed sampled) |
+| [`diloco/`](diloco/README.md) | [`src/models/diloco.sel`](../src/models/diloco.sel) (`A2_1M4` `2.93M` gate; `BIG_LILY` `104.18M` $L=512$ & `104.64M` $L=1024$) | single run (locked SHA-256 holdout) | Phase 1 `B1` vs. `B0` `4.0e-6` (`float32` wire) / `<1e-13` (`float64`); `D2-sim` **`1.459`** beats `B2` `1.471` & `D2-avg` `1.480`; Phase 2 3-backend (`Mac Metal + Colab T4 CUDA + Mac CPU`) **`0.488 -> 0.371 nats/c`** in Round 1 ($\cos_{M,C}=+0.366$, $\cos_{M,\text{Subj}}=+0.028$) | Pure-SEL `float64` outer Nesterov ($\eta=0.7, \mu=0.9$), SHA-256 replayable ledger, `float16` wire sync, and corpus-free 6-subject procedural schoolhouse (`Math, Spatial, Science, History, English, SEL Code`) |
 
 ---
 

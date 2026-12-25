@@ -966,8 +966,33 @@ class DiLoCoWorker:
         with np.load(self.local_state_path, allow_pickle=False) as z:
             self.local_step = int(np.asarray(z["local_step"]).reshape(-1)[0])
             for k, sh in self.shapes.items():
-                self.opt_m[k] = np.array(z[f"m::{k}"], dtype=self._staging_dtype, copy=True).reshape(sh)
-                self.opt_v[k] = np.array(z[f"v::{k}"], dtype=self._staging_dtype, copy=True).reshape(sh)
+                mk = f"m::{k}"
+                vk = f"v::{k}"
+                if mk not in z or vk not in z:
+                    self.opt_m[k] = np.zeros(sh, dtype=self._staging_dtype)
+                    self.opt_v[k] = np.zeros(sh, dtype=self._staging_dtype)
+                    continue
+                m_raw = np.array(z[mk], dtype=self._staging_dtype, copy=True)
+                v_raw = np.array(z[vk], dtype=self._staging_dtype, copy=True)
+                if m_raw.size == int(np.prod(sh)) and v_raw.size == int(np.prod(sh)):
+                    self.opt_m[k] = m_raw.reshape(sh)
+                    self.opt_v[k] = v_raw.reshape(sh)
+                elif (
+                    len(sh) == 2
+                    and m_raw.ndim == 2
+                    and m_raw.shape[1] == sh[1]
+                    and m_raw.shape[0] <= sh[0]
+                ):
+                    # Context-length expansion (e.g. posenc0.P 512 -> 1024): keep warm prefix moments, zero new rows
+                    m_ext = np.zeros(sh, dtype=self._staging_dtype)
+                    v_ext = np.zeros(sh, dtype=self._staging_dtype)
+                    m_ext[: m_raw.shape[0], :] = m_raw
+                    v_ext[: v_raw.shape[0], :] = v_raw
+                    self.opt_m[k] = m_ext
+                    self.opt_v[k] = v_ext
+                else:
+                    self.opt_m[k] = np.zeros(sh, dtype=self._staging_dtype)
+                    self.opt_v[k] = np.zeros(sh, dtype=self._staging_dtype)
 
     def execute_round(
         self,

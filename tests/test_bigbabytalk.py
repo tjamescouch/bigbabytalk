@@ -637,6 +637,7 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
             "ladder",
             "prototyping",
             "epochs",
+            "diloco",
             "plays",
             "oasst2",
             "grpo",
