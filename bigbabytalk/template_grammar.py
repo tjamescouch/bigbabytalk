@@ -42,6 +42,7 @@ PROVENANCE_CATALOG: Mapping[str, str] = {
     "SYM_MORPH": "Grammatical feature matrix (gender x number x part-of-speech)",
     "SYM_CLUE_SET": "Exact set-difference solver over 4x4x4 Clue card deck",
     "SYM_LIFO_STACK": "Exact LIFO push/pop stack automaton & nested subgoal call-stack",
+    "SYM_COURTROOM": "Symbolic evidentiary proof, witness impeachment, & Bayesian persuasion matrix",
     "LEX_FAKER": "Faker (MIT) algorithmic proper-noun generator (names, places, countries)",
     "LEX_WORDNET": "Princeton WordNet 3.1 (1985-2012 human lexical database, pre-LLM BSD)",
 }
@@ -343,6 +344,21 @@ GRAMMAR_RULES: Dict[str, Tuple[str, ...]] = {
         "On top of the stack sits {top_item} ({stack_reason}).",
         "Popping the finished items leaves {top_item} active!",
         "{top_item_cap}—{stack_reason}.",
+    ),
+    # ------------------------------------------------------------------
+    # 11. Courtroom Persuasion, Cross-Exam & Proof (`SYM_COURTROOM` + `LEX_FAKER`)
+    # ------------------------------------------------------------------
+    "courtroom.persuade_q": (
+        "{_q_opener}In {city} court before Magistrate {judge}, {case_summary} {trial_question}",
+        "{_q_opener}Trial docket ({city}, Magistrate {judge}): {case_summary} {trial_question}",
+        "{_q_opener}Before Magistrate {judge} in {city}, {case_summary} {trial_question}",
+        "{_q_opener}Courtroom persuasion check in {city} (Magistrate {judge}): {case_summary} {trial_question}",
+    ),
+    "courtroom.persuade_a": (
+        "{ruling_core}, {_because} {proof_reason}.",
+        "May it please Magistrate {judge}: {ruling_core} ({proof_reason}).",
+        "Because {proof_reason}, {ruling_lower}.",
+        "Sound courtroom argument—{ruling_lower}, {_because} {proof_reason}.",
     ),
 }
 
