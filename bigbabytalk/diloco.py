@@ -971,11 +971,12 @@ class DiLoCoWorker:
         self.opt_v: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
         self.local_step: int = 0
 
+        small_cap = spec.batch if spec.L >= 1024 else max(spec.batch, 16)
         if Xte_eval is not None and Yte_eval is not None:
-            self.Xte_small = np.ascontiguousarray(Xte_eval[: min(len(Xte_eval), max(spec.batch, 16))])
-            self.Yte_small = np.ascontiguousarray(Yte_eval[: min(len(Yte_eval), max(spec.batch, 16))])
+            self.Xte_small = np.ascontiguousarray(Xte_eval[: min(len(Xte_eval), small_cap)])
+            self.Yte_small = np.ascontiguousarray(Yte_eval[: min(len(Yte_eval), small_cap)])
         else:
-            X_h, Y_h = make_eval_windows(corpus.open_hold(), spec.L, max_windows=max(spec.batch, 16), stride=spec.L2)
+            X_h, Y_h = make_eval_windows(corpus.open_hold(), spec.L, max_windows=small_cap, stride=spec.L2)
             self.Xte_small = X_h
             self.Yte_small = Y_h
 

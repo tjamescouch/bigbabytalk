@@ -587,7 +587,8 @@ def main(argv: list[str] | None = None) -> int:
     verify_locked_holdout(corp, shards_dir, Path(args.lock))
 
     spec = get_rung(args.rung)
-    Xte, Yte = make_eval_windows(corp.open_hold(), spec.L, max_windows=None, stride=spec.L2)
+    max_ev_win = 32 if spec.L >= 2048 else None
+    Xte, Yte = make_eval_windows(corp.open_hold(), spec.L, max_windows=max_ev_win, stride=spec.L2)
     clen = corp.clen_vector
     dims = spec.sel_data_dims(corp.vocab_size)
     shapes = param_shapes(**{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
