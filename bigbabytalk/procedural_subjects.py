@@ -1663,6 +1663,99 @@ def _render_charades_nav_episode(rng: random.Random, *, exclude_heldout: bool = 
 # Unified Stream & Mixed TinyStories + Multi-Subject Blender
 # ---------------------------------------------------------------------------
 
+def _render_score_deduction_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Programmatic score-ledger & speech-action consistency episodes grounding 'points lost' = point deduction."""
+    ref_speaker = rng.choice(("Sam", "James", "Hannah", "Iris", "Caleb"))
+    mode = rng.randint(0, 2)
+
+    # Exclude held-out OOD pairs: (s0=46, delta=14) and (s0=35, delta=11)
+    while True:
+        s0 = rng.randint(15, 60)
+        delta = rng.choice((3, 5, 6, 8, 10, 12, 15))
+        if not (exclude_heldout and ((s0 == 46 and delta == 14) or (s0 == 35 and delta == 11))):
+            break
+
+    is_loss = rng.random() < 0.55
+    if mode == 0:
+        if is_loss:
+            s1 = s0 - delta
+            phr = rng.choice(
+                (
+                    f"Penalty: {delta} points lost on that turn! Your score was {s0} points.",
+                    f"{delta} points lost for breaking the turn rule! You started this turn at {s0} points.",
+                    f"Referee ruling: {delta} points lost — that is a {delta}-point deduction from {s0} points.",
+                )
+            )
+            q = rng.choice(
+                (
+                    f"{phr} Did your score go up or down, and what is your new score?",
+                    f"{phr} What does '{delta} points lost' mean for your {s0}-point score?",
+                )
+            )
+            a = rng.choice(
+                (
+                    f"'{delta} points lost' is a point deduction, so my score went down by {delta} points from {s0} to {s1} points.",
+                    f"My score went down because points lost means a point deduction, dropping me from {s0} to {s1} points.",
+                )
+            )
+        else:
+            s1 = s0 + delta
+            phr = rng.choice(
+                (
+                    f"Bonus: {delta} points gained on that turn! Your score was {s0} points.",
+                    f"Clean move: +{delta} points gained from your {s0}-point total!",
+                )
+            )
+            q = f"{phr} Did your score go up or down, and what is your new score?"
+            a = f"'{delta} points gained' is a point reward, so my score went up by {delta} points from {s0} to {s1} points."
+        return f'"{q}" asked {ref_speaker}.\nLily said, "{a}"\n\n'
+
+    if mode == 1:
+        scenarios = (
+            ("moved your knight to f3", "talked about moving your rook", "name my knight move to f3"),
+            ("moved your bishop to c4", "spoke about pushing a pawn", "name my bishop move to c4"),
+            ("opened Door 2 to the Belltower", "spoke about Door 4 and the Observatory", "name Door 2 and the Belltower"),
+            ("cited Exhibit B for the defense", "argued about Exhibit A instead", "cite Exhibit B accurately"),
+            ("walked north toward the forest", "said you were walking south", "say I am walking north"),
+        )
+        did_act, wrong_talk, fix_talk = rng.choice(scenarios)
+        if is_loss:
+            s1 = s0 - delta
+            q = (
+                f"Penalty: {delta} points lost (point deduction) — you {did_act} but {wrong_talk}! "
+                f"Starting from {s0} points, what happens to your score and how do you avoid losing points next turn?"
+            )
+            a = (
+                f"That {delta} points lost notice is a point deduction that lowers my score from {s0} to {s1} points. "
+                f"Next turn I will {fix_talk} so my spoken words match my exact action."
+            )
+        else:
+            s1 = s0 + delta
+            q = (
+                f"Well played: {delta} points gained because you {did_act} and your spoken words matched your move! "
+                f"Starting from {s0} points, what is your score now?"
+            )
+            a = (
+                f"Matching my speech to my move earned {delta} points, raising my score from {s0} to {s1} points without any point deduction."
+            )
+        return f'"{q}" asked {ref_speaker}.\nLily said, "{a}"\n\n'
+
+    # mode == 2: two-step signed ledger contrasting points gained vs points lost
+    g1 = rng.choice((8, 10, 12))
+    d2 = delta
+    final_s = s0 + g1 - d2
+    q = (
+        f"You start at {s0} points. On Turn 1 you earn {g1} points gained for a matched move, "
+        f"and on Turn 2 the referee calls '{d2} points lost' for a mismatched line. "
+        f"Does Turn 2 add or deduct points, and what is your score after Turn 2?"
+    )
+    a = (
+        f"'{d2} points lost' deducts {d2} points — it is a point deduction, so my score rises to {s0 + g1} on Turn 1 "
+        f"and then drops by {d2} to {final_s} points on Turn 2."
+    )
+    return f'"{q}" asked {ref_speaker}.\nLily said, "{a}"\n\n'
+
+
 def render_schoolhouse_episode(
     rng: random.Random,
     *,
@@ -1674,6 +1767,9 @@ def render_schoolhouse_episode(
     if rng.random() < 0.04:
         ep = _render_grounded_intro_episode(rng)
         return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
+    # 8% explicit score-deduction & speech-action consistency ('points lost' = point deduction)
+    if rng.random() < 0.08:
+        return _render_score_deduction_episode(rng, exclude_heldout=exclude_heldout)
 
     subj = rng.choice(subjects)
     if subj == "math":
@@ -2244,6 +2340,17 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                 '"Track the score in Hazel and Caleb\'s navigation game (start at 0 points; +10 points when an instruction is followed, -10 points when broken). Turn 1: Hazel followed the slate terrace rule. Turn 2: Hazel touched the forbidden glass prism! Turn 3: Hazel hung the compass on the brass peg as instructed. What is their final score?" asked James.\nLily said, "',
                 "+10 points",
                 ("+30 points", "-10 points", "-30 points"),
+            ),
+            HeldoutSubjectProbe(
+                "charades_nav",
+                "score_points_lost_deduction_ood",
+                '"Penalty: 14 points lost on that turn! Your score was 46 points. What does \'14 points lost\' mean for your score?" asked James.\nLily said, "',
+                "It is a point deduction, so my score went down by 14 points from 46 to 32 points",
+                (
+                    "It is a point bonus, so my score went up by 14 points from 46 to 60 points",
+                    "My score stayed unchanged at 46 points with no deduction",
+                    "It doubled my score to 92 points",
+                ),
             ),
         )
     )
