@@ -9,9 +9,14 @@ from bigbabytalk.bpe import BPETokenizer, apply_whole_word_input_dropout
 from bigbabytalk.diloco import _atomic_save_npz
 from bigbabytalk.metal import _save_npz
 from bigbabytalk.rungs import get_rung
-from bigbabytalk.template_grammar import DEFAULT_GRAMMAR, audit_zero_distillation_grammar
+from bigbabytalk.template_grammar import (
+    DEFAULT_GRAMMAR,
+    audit_zero_distillation_grammar,
+    configure_default_grammar_vocab,
+)
 from bigbabytalk.thesaurus import (
     active_thesaurus_backend,
+    configure_thesaurus_vocab,
     diversify_surface_synonyms,
     synset_synonyms,
 )
@@ -80,6 +85,34 @@ class TestWordDropoutThesaurusAndBiggestLily(unittest.TestCase):
         report = audit_zero_distillation_grammar(DEFAULT_GRAMMAR)
         self.assertIsInstance(report, dict)
         self.assertEqual(report.get("violations", []), [])
+
+    def test_configurable_thesaurus_vocab_scales_from_small_subsets_to_full_brain(self) -> None:
+        try:
+            full_b = configure_default_grammar_vocab("full")
+            full_bright = synset_synonyms("bright.s.01")
+            self.assertGreaterEqual(len(full_bright), 5)
+
+            # Small model auto-scaling (<15M params) restricts to basic high-frequency subset
+            small_b = configure_default_grammar_vocab("auto", param_count=4_000_000)
+            self.assertLess(small_b.active_unique_words, full_b.active_unique_words)
+            self.assertEqual(small_b.max_per_synset, 2)
+            small_bright = synset_synonyms("bright.s.01")
+            self.assertLessEqual(len(small_bright), 2)
+            self.assertEqual(small_bright[0], "bright")
+            self.assertLessEqual(len(DEFAULT_GRAMMAR.rules["_bright_adj"]), 2)
+
+            # Explicit integer cap (e.g. --thesaurus-vocab-limit 30) caps total unique lemmas across synsets
+            capped_b = configure_thesaurus_vocab(30)
+            self.assertLessEqual(capped_b.active_unique_words, 30)
+            self.assertEqual(synset_synonyms("clever.s.02")[0], "clever")
+
+            # Biggest-Lily (943.41M) auto-scaling unlocks 100% full dictionary vocabulary
+            big_b = configure_default_grammar_vocab("auto", param_count=943_409_152)
+            self.assertIsNone(big_b.max_total_words)
+            self.assertEqual(big_b.active_unique_words, full_b.full_unique_words)
+            self.assertEqual(len(synset_synonyms("bright.s.01")), len(full_bright))
+        finally:
+            configure_default_grammar_vocab("full")
 
     def test_biggest_lily_943m_rung_and_zip64_npz_compatibility(self) -> None:
         spec = get_rung("BIGGEST_LILY_943M_L2048")

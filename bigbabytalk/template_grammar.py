@@ -27,7 +27,13 @@ import random
 import re
 from typing import Dict, Mapping, Sequence, Tuple
 
-from bigbabytalk.thesaurus import sample_synonym, synset_synonyms
+from bigbabytalk.thesaurus import (
+    ThesaurusVocabBudget,
+    VocabLimitSpec,
+    configure_thesaurus_vocab,
+    sample_synonym,
+    synset_synonyms,
+)
 
 MAX_STATIC_LITERAL_SPAN: int = 68
 MIN_UTTERANCE_VARIANTS: int = 4
@@ -451,6 +457,35 @@ class TemplateGrammar:
 
 
 DEFAULT_GRAMMAR = TemplateGrammar()
+
+_GRAMMAR_SYNSET_NONTERMINALS: Mapping[str, str] = {
+    "_ask_verb": "ask.v.01",
+    "_reply_verb": "reply.v.01",
+    "_explain_verb": "explain.v.01",
+    "_clever_adj": "clever.s.02",
+    "_careful_adj": "careful.a.01",
+    "_bright_adj": "bright.s.01",
+}
+
+
+def configure_default_grammar_vocab(
+    limit: VocabLimitSpec = "full",
+    *,
+    param_count: int | None = None,
+    max_per_synset: int | None = None,
+    grammar: TemplateGrammar = DEFAULT_GRAMMAR,
+) -> ThesaurusVocabBudget:
+    """Configure active thesaurus vocabulary size and refresh `grammar` synset non-terminals in place."""
+    budget = configure_thesaurus_vocab(
+        limit,
+        param_count=param_count,
+        max_per_synset=max_per_synset,
+    )
+    updated_rules = dict(grammar.rules)
+    for nt_key, syn_id in _GRAMMAR_SYNSET_NONTERMINALS.items():
+        updated_rules[nt_key] = synset_synonyms(syn_id)
+    object.__setattr__(grammar, "rules", updated_rules)
+    return budget
 
 
 def audit_zero_distillation_grammar(
