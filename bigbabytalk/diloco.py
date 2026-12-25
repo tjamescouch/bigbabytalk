@@ -159,8 +159,11 @@ def unflatten_params_f64(
 def load_params_from_npz(
     npz_path: str | Path,
     shapes: dict[str, tuple[int, ...]],
+    *,
+    allow_posenc_upscale: bool = True,
+    upscale_seed: int = 20261024,
 ) -> dict[str, np.ndarray]:
-    """Load `p::<name>`, `fit.<name>`, or `<name>` weights from a checkpoint `.npz` into `float64`."""
+    """Load `p::<name>`, `fit.<name>`, or `<name>` weights from `.npz` into `float64` (with lossless `posenc0.P` extension)."""
     p = Path(npz_path)
     out: dict[str, np.ndarray] = {}
     with np.load(p, allow_pickle=False) as z:
@@ -169,6 +172,30 @@ def load_params_from_npz(
             for cand in (f"p::{k}", f"fit.{k}", k):
                 if cand in files:
                     arr = np.array(z[cand], dtype=np.float64, copy=True)
+                    if (
+                        k == "posenc0.P"
+                        and allow_posenc_upscale
+                        and arr.ndim == 2
+                        and len(sh) == 2
+                        and arr.shape[1] == sh[1]
+                        and arr.shape[0] < sh[0]
+                    ):
+                        old_L, dm = int(arr.shape[0]), int(sh[1])
+                        new_L = int(sh[0])
+                        ext = np.empty((new_L, dm), dtype=np.float64)
+                        ext[:old_L] = arr
+                        # Seed new positions from the mature upper half of `arr` in matching norm shell + tiny symmetry break
+                        tail_src = arr[old_L // 2 :]
+                        t_len = int(tail_src.shape[0])
+                        rng = np.random.default_rng(upscale_seed)
+                        col_std = np.maximum(1e-4, np.std(tail_src, axis=0, keepdims=True))
+                        cur = old_L
+                        while cur < new_L:
+                            take = min(t_len, new_L - cur)
+                            jitter = rng.standard_normal((take, dm)) * (0.05 * col_std)
+                            ext[cur : cur + take] = 0.90 * tail_src[:take] + jitter
+                            cur += take
+                        arr = ext
                     if tuple(arr.shape) != tuple(sh):
                         raise ValueError(
                             f"Checkpoint {p} tensor {cand!r} has shape {tuple(arr.shape)}, expected {sh}"
@@ -939,8 +966,33 @@ class DiLoCoWorker:
         with np.load(self.local_state_path, allow_pickle=False) as z:
             self.local_step = int(np.asarray(z["local_step"]).reshape(-1)[0])
             for k, sh in self.shapes.items():
-                self.opt_m[k] = np.array(z[f"m::{k}"], dtype=self._staging_dtype, copy=True).reshape(sh)
-                self.opt_v[k] = np.array(z[f"v::{k}"], dtype=self._staging_dtype, copy=True).reshape(sh)
+                mk = f"m::{k}"
+                vk = f"v::{k}"
+                if mk not in z or vk not in z:
+                    self.opt_m[k] = np.zeros(sh, dtype=self._staging_dtype)
+                    self.opt_v[k] = np.zeros(sh, dtype=self._staging_dtype)
+                    continue
+                m_raw = np.array(z[mk], dtype=self._staging_dtype, copy=True)
+                v_raw = np.array(z[vk], dtype=self._staging_dtype, copy=True)
+                if m_raw.size == int(np.prod(sh)) and v_raw.size == int(np.prod(sh)):
+                    self.opt_m[k] = m_raw.reshape(sh)
+                    self.opt_v[k] = v_raw.reshape(sh)
+                elif (
+                    len(sh) == 2
+                    and m_raw.ndim == 2
+                    and m_raw.shape[1] == sh[1]
+                    and m_raw.shape[0] <= sh[0]
+                ):
+                    # Context-length expansion (e.g. posenc0.P 512 -> 1024): keep warm prefix moments, zero new rows
+                    m_ext = np.zeros(sh, dtype=self._staging_dtype)
+                    v_ext = np.zeros(sh, dtype=self._staging_dtype)
+                    m_ext[: m_raw.shape[0], :] = m_raw
+                    v_ext[: v_raw.shape[0], :] = v_raw
+                    self.opt_m[k] = m_ext
+                    self.opt_v[k] = v_ext
+                else:
+                    self.opt_m[k] = np.zeros(sh, dtype=self._staging_dtype)
+                    self.opt_v[k] = np.zeros(sh, dtype=self._staging_dtype)
 
     def execute_round(
         self,
@@ -1010,6 +1062,7 @@ class DiLoCoWorker:
 
         start_staged = {k: np.asarray(v, dtype=self._staging_dtype) for k, v in start_wire_params.items()}
         worker_spec = replace(self.spec, batch=batch_size, warmup_steps=warmup_steps)
+        meas_cap = batch_size if self.spec.L >= 1024 else max(batch_size, 16)
         via_clause = build_via_clause(
             worker_spec,
             steps=steps,
@@ -1017,7 +1070,7 @@ class DiLoCoWorker:
             warmup_steps=warmup_steps,
             lr=self.spec.lr,
             cosine_decay=True,
-            measure_rows=min(max(batch_size, 16), len(self.Xte_small)),
+            measure_rows=min(meas_cap, len(self.Xte_small)),
         )
         payload = build_sel2metal_data(
             model=self.variant.name,

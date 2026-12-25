@@ -1528,12 +1528,86 @@ def render_ladder_a3_prelim_figure(
     return out_png
 
 
+def render_diloco_figure(out_png: Path) -> Path:
+    """Render `results/diloco/diloco.png`:
+      Left : Phase 1 A2_1M4 (2.93M, equal 12.92M chars) B0/B1 parity & D2-sim < B2 < D2-avg outer Nesterov gate.
+      Right: Phase 2 Simultaneous 3-Backend DiLoCo (Mac Metal + Colab T4 CUDA + Mac CPU) Round-1 Big-Lily drop & cosines.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.2, 4.65), dpi=145)
+    fig.patch.set_facecolor("white")
+
+    # Panel 1: Phase 1 Equal-Token Control Arms (A2_1M4, 12.92M chars, H=50)
+    arms = ["B0\n(1w direct)", "B1\n(1w via Hub)", "D2-sim\n(2w Nesterov)", "B2\n(1w 2x batch)", "D2-avg\n(2w plain avg)"]
+    vals = [1.301854, 1.301858, 1.459202, 1.470746, 1.480191]
+    cols = ["#0f172a", "#334155", "#0284c7", "#64748b", "#94a3b8"]
+    xs = np.arange(len(arms))
+    bars = ax1.bar(xs, vals, width=0.58, color=cols, edgecolor="#0f172a", linewidth=0.7)
+    ax1.set_ylim(1.24, 1.525)
+    ax1.set_xticks(xs, arms, fontsize=8.0)
+    ax1.set_ylabel("Locked TinyStories holdout (nats / char)", fontsize=8.8)
+    ax1.set_title("1. Phase 1 Gate (A2_1M4, 12.92M chars, diloco.sel)", fontsize=9.2, fontweight="bold", loc="left", pad=8)
+    ax1.grid(True, axis="y", alpha=0.25)
+    for b, v in zip(bars, vals):
+        ax1.text(b.get_x() + b.get_width() / 2.0, v + 0.004, f"{v:.4f}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
+    ax1.annotate(
+        "|B1 - B0| = 4e-6 (f32)\n< 1e-13 (f64 wire)",
+        xy=(1.0, 1.303),
+        xytext=(0.32, 1.395),
+        fontsize=7.6,
+        color="#0f172a",
+        arrowprops={"arrowstyle": "->", "color": "#475569", "lw": 0.9},
+    )
+
+    # Panel 2: Phase 2 3-Backend Big-Lily (104.18M L=512 -> 104.64M L=1024) Round-1 Sync & Delta Orthogonality
+    stages = ["Pre-sync\n(Round 0)", "Post-Round 1\n(Metal + T4 CUDA\n+ 32c CPU)"]
+    tail_l512 = [0.48849, 0.37084]
+    full_l512 = [0.49908, 0.38227]
+    x2 = np.arange(len(stages))
+    w = 0.28
+    b_tail = ax2.bar(x2 - w / 2, tail_l512, width=w, color="#0284c7", edgecolor="#0f172a", lw=0.7, label="Strided tail (nats/char)")
+    b_full = ax2.bar(x2 + w / 2, full_l512, width=w, color="#38bdf8", edgecolor="#0f172a", lw=0.7, label="Full window (nats/char)")
+    for b in (*b_tail, *b_full):
+        yv = b.get_height()
+        ax2.text(b.get_x() + b.get_width() / 2.0, yv + 0.008, f"{yv:.3f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
+    ax2.set_ylim(0.25, 0.565)
+    ax2.set_xticks(x2, stages, fontsize=8.3)
+    ax2.set_ylabel("L = 512 TinyStories holdout (nats / char)", fontsize=8.8)
+    ax2.set_title("2. Phase 2 Tri-Backend Big-Lily (104M, +9.88M chars)", fontsize=9.2, fontweight="bold", loc="left", pad=8)
+    ax2.grid(True, axis="y", alpha=0.25)
+    ax2.legend(loc="upper right", fontsize=7.7, framealpha=0.95)
+    ax2.text(
+        0.52,
+        0.468,
+        "cos(Metal, CUDA) = +0.3656\ncos(Story, Subj) = +0.0275\nWire: 192 MB f16+gzip each way",
+        fontsize=7.7,
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1"},
+    )
+
+    fig.suptitle(
+        "DiLoCo Across sel2metal Backends: Pure-SEL float64 Outer Nesterov (eta = 0.7, mu = 0.9)",
+        fontsize=10.0,
+        fontweight="bold",
+        y=0.985,
+    )
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+    fig.savefig(out_png)
+    plt.close(fig)
+    return out_png
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Render results/ gallery figures")
     ap.add_argument("--a2-out", default=str(REPO_ROOT / "results" / "ladder" / "a2_prelim.png"))
     ap.add_argument("--a3-out", default=str(REPO_ROOT / "results" / "ladder" / "a3_prelim.png"))
     ap.add_argument("--grpo-out", default=str(REPO_ROOT / "results" / "grpo" / "grpo.png"))
     ap.add_argument("--silicon-out", default=str(REPO_ROOT / "results" / "silicon" / "silicon.png"))
+    ap.add_argument("--diloco-out", default=str(REPO_ROOT / "results" / "diloco" / "diloco.png"))
+    ap.add_argument("--diloco-only", action="store_true", help="Render only results/diloco/diloco.png")
     ap.add_argument("--epochs-control-out", default=str(REPO_ROOT / "results" / "epochs" / "blind50_control.png"))
     ap.add_argument("--grpo-control-out", default=str(REPO_ROOT / "results" / "grpo" / "grpo_control.png"))
     ap.add_argument("--dream-step0-out", default=str(REPO_ROOT / "results" / "grpo" / "dream_step0.png"))
@@ -1544,6 +1618,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--all", action="store_true", help="Also regenerate prototyping and provenance figures")
     args = ap.parse_args(argv)
+
+    dl_png = render_diloco_figure(Path(args.diloco_out))
+    print(f"Wrote DiLoCo figure  -> {dl_png}")
+    if args.diloco_only:
+        return 0
 
     ckpt_root = (REPO_ROOT / "checkpoints") if args.live_checkpoints else None
     a2_png = render_ladder_a2_prelim_figure(Path(args.a2_out), live_ckpt_root=ckpt_root)
