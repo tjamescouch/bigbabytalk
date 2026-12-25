@@ -95,7 +95,7 @@ def _colab_bin() -> str:
     raise FileNotFoundError("Could not find `colab` CLI binary; set $COLAB_CLI")
 
 
-def colab_exec(session: str, py_code: str, *, timeout: int = 3600) -> subprocess.CompletedProcess:
+def colab_exec(session: str, py_code: str, *, timeout: int = 1200) -> subprocess.CompletedProcess:
     exe = _colab_bin()
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
         tf.write(py_code)
@@ -105,32 +105,49 @@ def colab_exec(session: str, py_code: str, *, timeout: int = 3600) -> subprocess
             [exe, "exec", "-s", session, "--timeout", str(timeout), "-f", tf_path],
             capture_output=True,
             text=True,
+            timeout=timeout + 25,
         )
     finally:
         Path(tf_path).unlink(missing_ok=True)
 
 
-def colab_upload_small(session: str, local_p: Path, remote_p: str) -> None:
+def colab_upload_small(session: str, local_p: Path, remote_p: str, *, timeout: int = 45) -> None:
     exe = _colab_bin()
     last_err = ""
-    for attempt in range(3):
-        r = subprocess.run([exe, "upload", "-s", session, str(local_p), remote_p], capture_output=True, text=True)
-        if r.returncode == 0:
-            return
-        last_err = f"{r.stdout} {r.stderr}".strip()
+    for attempt in range(2):
+        try:
+            r = subprocess.run(
+                [exe, "upload", "-s", session, str(local_p), remote_p],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if r.returncode == 0:
+                return
+            last_err = f"{r.stdout} {r.stderr}".strip()
+        except subprocess.TimeoutExpired:
+            last_err = f"timeout after {timeout}s"
         time.sleep(1.5 * (attempt + 1))
     raise RuntimeError(f"colab upload failed ({local_p} -> {remote_p}): {last_err}")
 
 
-def colab_download_small(session: str, remote_p: str, local_p: Path) -> None:
+def colab_download_small(session: str, remote_p: str, local_p: Path, *, timeout: int = 45) -> None:
     exe = _colab_bin()
     local_p.parent.mkdir(parents=True, exist_ok=True)
     last_err = ""
-    for attempt in range(3):
-        r = subprocess.run([exe, "download", "-s", session, remote_p, str(local_p)], capture_output=True, text=True)
-        if r.returncode == 0:
-            return
-        last_err = f"{r.stdout} {r.stderr}".strip()
+    for attempt in range(2):
+        try:
+            r = subprocess.run(
+                [exe, "download", "-s", session, remote_p, str(local_p)],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if r.returncode == 0:
+                return
+            last_err = f"{r.stdout} {r.stderr}".strip()
+        except subprocess.TimeoutExpired:
+            last_err = f"timeout after {timeout}s"
         time.sleep(1.5 * (attempt + 1))
     raise RuntimeError(f"colab download failed ({remote_p} -> {local_p}): {last_err}")
 
@@ -270,7 +287,7 @@ def ensure_and_stage_colab_worker(
 ) -> str:
     """Ensure Colab session is active, build `sel2metal` (`CUDA=1`) if missing, and stage Shard 1."""
     exe = _colab_bin()
-    sess_proc = subprocess.run([exe, "sessions"], capture_output=True, text=True)
+    sess_proc = subprocess.run([exe, "sessions"], capture_output=True, text=True, timeout=20)
     active_sessions = sess_proc.stdout if sess_proc.returncode == 0 else ""
 
     if f"[{session}]" not in active_sessions:
@@ -284,7 +301,7 @@ def ensure_and_stage_colab_worker(
         for flags in candidates:
             cmd = [exe, "new", "-s", session, "-a", flags[0], *flags[1:]]
             print(f"[colab-stage] Requesting Colab session {session!r} ({' '.join(flags)})...", flush=True)
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if r.returncode == 0:
                 allocated = True
                 break
@@ -314,7 +331,7 @@ info = subprocess.run([str(s2m), "info"], capture_output=True, text=True, check=
 has_shard1 = Path("/content/diloco_shards_s1/train.u16.bin").is_file()
 print("COLAB_INFO::" + json.dumps({"info": info, "has_shard1": has_shard1}))
 """
-    rv = colab_exec(session, "import json\n" + check_build, timeout=900)
+    rv = colab_exec(session, "import json\n" + check_build, timeout=120)
     if rv.returncode != 0 or "COLAB_INFO::" not in rv.stdout:
         raise RuntimeError(f"Colab VM init failed: {rv.stdout} {rv.stderr}")
     vm_info = json.loads(rv.stdout.split("COLAB_INFO::", 1)[1].splitlines()[0])
@@ -646,14 +663,19 @@ def main(argv: list[str] | None = None) -> int:
             Yte_eval=Yte[:8],
         )
 
-    gpu_desc = ensure_and_stage_colab_worker(
-        args.session,
-        shards_dir=shards_dir,
-        shard1_slice=story_shards[1],
-        try_upgrade_gpu=args.try_upgrade_gpu,
-    )
+    colab_ready = False
+    try:
+        gpu_desc = ensure_and_stage_colab_worker(
+            args.session,
+            shards_dir=shards_dir,
+            shard1_slice=story_shards[1],
+            try_upgrade_gpu=args.try_upgrade_gpu,
+        )
+        colab_ready = True
+    except Exception as stage_exc:
+        gpu_desc = f"offline ({str(stage_exc)[:120]}) — running Mac Metal + Mac CPU quorum"
     print(
-        f"[diloco-L{spec.L}] Colab CUDA Worker 1 ready: {gpu_desc} | Mac GPU subject_blend={args.gpu_subject_blend:.0%} across {','.join(active_subjects)}",
+        f"[diloco-L{spec.L}] Colab CUDA Worker 1: {gpu_desc} | Mac GPU subject_blend={args.gpu_subject_blend:.0%} across {','.join(active_subjects)}",
         flush=True,
     )
     if cpu_math_worker is not None:
@@ -791,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
                     shards_dir=shards_dir,
                     shard1_slice=story_shards[1],
                 )
-                if cached_cuda is None
+                if (cached_cuda is None and colab_ready)
                 else None
             )
             fut_cpu = (

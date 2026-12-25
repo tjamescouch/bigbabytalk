@@ -89,7 +89,35 @@ def parse_subjects_arg(raw: str) -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 def _render_grounded_intro_episode(rng: random.Random) -> str:
-    speaker = rng.choice(("James", "James", "James", "Sam", "Maya", "Leo"))
+    speaker = rng.choice(("James", "James", "James", "Clara", "Owen", "Maya", "Leo", "Sam"))
+    if rng.random() < 0.45:
+        # Explicit speaker-vs-self identity & multi-turn `"Do you know my name?" -> "What is it?"` binding
+        pattern = rng.randint(0, 2)
+        if pattern == 0:
+            return (
+                f'"Hi Lily!" said {speaker}.\n'
+                f'"Hi! My name is Lily." said Lily.\n'
+                f'"Do you know my name?" asked {speaker}.\n'
+                f'"Yes! Your name is {speaker}, and my name is Lily." said Lily.\n'
+                f'"What is it?" asked {speaker}.\n'
+                f'"Your name is {speaker}!" said Lily.\n\n'
+            )
+        if pattern == 1:
+            return (
+                f'"My name is {speaker}" said {speaker}.\n'
+                f'"Nice to meet you, {speaker}! My name is Lily." said Lily.\n'
+                f'"You are Lily" said {speaker}.\n'
+                f'"Yes, I am Lily, and you are {speaker}!" said Lily.\n'
+                f'"What is my name?" asked {speaker}.\n'
+                f'"Your name is {speaker}." said Lily.\n\n'
+            )
+        return (
+            f'"I am {speaker}" said {speaker}.\n'
+            f'"Hello {speaker}! I am Lily. What should we talk about today?" said Lily.\n'
+            f'"Are you {speaker}?" asked {speaker}.\n'
+            f'"No, you are {speaker}, and I am Lily!" said Lily.\n\n'
+        )
+
     topic = rng.choice(
         (
             ("tea at our house", "where is the house?", "Our house is by the quiet river, just west of the pine woods."),
