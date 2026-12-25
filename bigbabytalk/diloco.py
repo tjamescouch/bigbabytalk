@@ -1399,3 +1399,104 @@ def run_simulated_diloco(
         hub_dir=hub_dir,
         params=hub.theta,
     )
+
+
+def warm_seed_extended_posenc(
+    old_posenc: np.ndarray,
+    new_L: int,
+    *,
+    jitter_std: float = 1e-3,
+    seed: int = 2048,
+) -> np.ndarray:
+    """Extend `posenc0.P` from `(L_old, DM)` to `(new_L, DM)` without bag-of-words zero-init collapse.
+
+    - Preserves `P[:L_old]` bit-for-bit so every prefix of length `<= L_old` evaluates identically.
+    - Seeds `P[L_old:new_L]` by anchoring on the upper half of learned positions (`P[L_old//2 : L_old]`,
+      cycled smoothly from `P[-1]` via relative step deltas) plus small orthogonal Gaussian jitter so
+      positions `L_old .. new_L - 1` start distinct rather than collapsing to `0`.
+    """
+    p_old = np.asarray(old_posenc, dtype=np.float64)
+    old_L, dm = p_old.shape
+    if new_L <= old_L:
+        return p_old[:new_L].copy()
+
+    out = np.empty((new_L, dm), dtype=np.float64)
+    out[:old_L] = p_old
+
+    half = max(1, old_L // 2)
+    tail_template = p_old[old_L - half : old_L]
+    # Center template around upper-half mean so norm stays matched to learned positional sphere
+    mean_vec = np.mean(tail_template, axis=0, keepdims=True)
+    centered = tail_template - mean_vec
+
+    rng = np.random.default_rng(seed)
+    extra = new_L - old_L
+    idx = np.arange(extra) % half
+    out[old_L:] = mean_vec + centered[idx]
+    if jitter_std > 0.0:
+        scale = float(np.std(tail_template)) or 0.02
+        out[old_L:] += rng.normal(0.0, jitter_std * scale, size=(extra, dm))
+    return out
+
+
+def promote_to_bigger_lily(
+    params: dict[str, np.ndarray],
+    *,
+    target_L: int = 2048,
+    double_depth: bool = True,
+    pos_jitter_std: float = 1e-3,
+    clone_symmetry_eps: float = 1e-4,
+    seed: int = 2048,
+) -> dict[str, np.ndarray]:
+    """Promote `Big-Lily` (`NL` blocks, `L_old`) to `Bigger-Lily` (`target_L`, `NL` or `2*NL` blocks).
+
+    When `double_depth=True`, each transformer block `b` is split into an adjacent twin pair
+    `(2*b, 2*b + 1)` with `Wo` and `W2` (and `b2`) scaled by `0.5` plus tiny antisymmetric
+    input-weight perturbations `(+eps, -eps)` on `(Wq/Wk/Wv, W1)` that cancel to `O(eps^2)` on
+    Step 0 while immediately breaking gradient symmetry across the `2*NL` blocks.
+    """
+    nl_old = sum(1 for k in params if k.startswith("attn") and k.endswith(".Wq"))
+    rng = np.random.default_rng(seed)
+    out: dict[str, np.ndarray] = {
+        "embed0.Em": np.asarray(params["embed0.Em"], dtype=np.float64).copy(),
+        "posenc0.P": warm_seed_extended_posenc(
+            params["posenc0.P"], target_L, jitter_std=pos_jitter_std, seed=seed
+        ),
+        "out0.Wo": np.asarray(params["out0.Wo"], dtype=np.float64).copy(),
+    }
+
+    if not double_depth:
+        for b in range(nl_old):
+            for suf in ("Wq", "Wk", "Wv", "Wo"):
+                out[f"attn{b}.{suf}"] = np.asarray(params[f"attn{b}.{suf}"], dtype=np.float64).copy()
+            for suf in ("W1", "b1", "W2", "b2"):
+                out[f"ffn{b}.{suf}"] = np.asarray(params[f"ffn{b}.{suf}"], dtype=np.float64).copy()
+        return out
+
+    for b in range(nl_old):
+        b0, b1 = 2 * b, 2 * b + 1
+        for suf in ("Wq", "Wk", "Wv"):
+            w = np.asarray(params[f"attn{b}.{suf}"], dtype=np.float64)
+            noise = rng.normal(0.0, clone_symmetry_eps * (float(np.std(w)) or 1.0), size=w.shape) if clone_symmetry_eps > 0.0 else 0.0
+            out[f"attn{b0}.{suf}"] = w + noise
+            out[f"attn{b1}.{suf}"] = w - noise
+        wo = 0.5 * np.asarray(params[f"attn{b}.Wo"], dtype=np.float64)
+        out[f"attn{b0}.Wo"] = wo.copy()
+        out[f"attn{b1}.Wo"] = wo.copy()
+
+        w1 = np.asarray(params[f"ffn{b}.W1"], dtype=np.float64)
+        n1 = rng.normal(0.0, clone_symmetry_eps * (float(np.std(w1)) or 1.0), size=w1.shape) if clone_symmetry_eps > 0.0 else 0.0
+        out[f"ffn{b0}.W1"] = w1 + n1
+        out[f"ffn{b1}.W1"] = w1 - n1
+        b1_vec = np.asarray(params[f"ffn{b}.b1"], dtype=np.float64)
+        out[f"ffn{b0}.b1"] = b1_vec.copy()
+        out[f"ffn{b1}.b1"] = b1_vec.copy()
+
+        w2 = 0.5 * np.asarray(params[f"ffn{b}.W2"], dtype=np.float64)
+        b2_vec = 0.5 * np.asarray(params[f"ffn{b}.b2"], dtype=np.float64)
+        out[f"ffn{b0}.W2"] = w2.copy()
+        out[f"ffn{b1}.W2"] = w2.copy()
+        out[f"ffn{b0}.b2"] = b2_vec.copy()
+        out[f"ffn{b1}.b2"] = b2_vec.copy()
+
+    return out

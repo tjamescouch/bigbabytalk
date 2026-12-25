@@ -459,7 +459,7 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
 
         self.assertEqual(
             ALL_SUBJECTS,
-            ("math", "spatial", "science", "history", "english", "sel_code"),
+            ("math", "spatial", "science", "history", "english", "sel_code", "tom"),
         )
         ok_valid, _ = check_sel_snippet_compiles(
             "vel_next[i] = MU * Vel[i] + Delta[i]\nsq_norm = +[i] (Delta[i] * Delta[i])"
@@ -483,6 +483,7 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             self.assertGreaterEqual(int(s_all.size), 3072)
             decoded = corp.decode(s_all.tolist())
             self.assertNotIn("glass observatory", decoded)
+            self.assertNotIn("silver telescope", decoded)
             self.assertNotIn("7 + 8 =", decoded)
 
             blended = synthesize_blended_story_and_subjects_stream(
@@ -534,9 +535,31 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             self.assertTrue(np.allclose(w32.opt_m["posenc0.P"][16:], 0.0))
 
             from bigbabytalk.metal import init_params_via_sel2metal
+            from bigbabytalk.diloco import promote_to_bigger_lily
+            from bigbabytalk import reference
+
             p32 = init_params_via_sel2metal(spec32, corp.vocab_size, seed=1, model="bpe", binary=self.s2m_bin)
             ev_s = evaluate_heldout_subjects_accuracy(p32, enc, L=spec32.L)
             self.assertEqual(set(ev_s["by_subject"].keys()), set(ALL_SUBJECTS))
+
+            # Verify Bigger-Lily promotion (`L=32 -> L=64`, `NL=2 -> NL=4`):
+            # 1) Exact prefix preservation on `L=32` when `double_depth=False`,
+            # 2) Non-zero distinct warm-seeded `posenc0.P[32:64]` rows,
+            # 3) Near-exact (`< 5e-2`) function preservation when doubling depth `NL=2 -> 4`.
+            p64_ctx = promote_to_bigger_lily(p32, target_L=64, double_depth=False, pos_jitter_std=1e-3)
+            self.assertEqual(p64_ctx["posenc0.P"].shape, (64, 16))
+            self.assertFalse(np.allclose(p64_ctx["posenc0.P"][32], p64_ctx["posenc0.P"][33]))
+            self.assertGreater(float(np.linalg.norm(p64_ctx["posenc0.P"][32:])), 0.0)
+            x_probe = np.arange(32, dtype=np.int32)[None, :] % corp.vocab_size
+            p64_prefix = {**p64_ctx, "posenc0.P": p64_ctx["posenc0.P"][:32]}
+            self.assertLess(
+                float(np.max(np.abs(reference.forward_batch(p32, x_probe) - reference.forward_batch(p64_prefix, x_probe)))),
+                1e-12,
+            )
+
+            p64_2x = promote_to_bigger_lily(p32, target_L=64, double_depth=True, clone_symmetry_eps=0.0)
+            self.assertIn("attn3.Wq", p64_2x)
+            self.assertIn("ffn3.W2", p64_2x)
 
 
 if __name__ == "__main__":

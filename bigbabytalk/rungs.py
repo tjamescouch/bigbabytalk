@@ -282,6 +282,25 @@ LADDER_A: dict[str, RungSpec] = {
         dtype="f32", predicted_nats=0.275,
         gate_rule="104.64M L=1024 Big-Lily mixed-backend DiLoCo rung (Mac Metal + Colab CUDA + Mac CPU, equal GPU batch=8 = 8,192 tok/step)",
     ),
+    # Bigger-Lily L=2048 (Mac Studio Metal + 32-core CPU native DiLoCo, ~8,080 chars/window):
+    # (a) BIGGER_LILY_L2048: 105.56M weights (warm-seeded posenc0.P 1024 -> 2048)
+    # (b) BIGGER_LILY_210M_L2048: 203.63M weights (2x function-preserving HyperClone NL 10 -> 20 + warm-seeded L=2048)
+    "BIGGER_LILY_L2048": RungSpec(
+        name="BIGGER_LILY_L2048", stage="DILOCO",
+        L=2048, DM=896, DK=56, NH=16, DH=3584, NL=10,
+        lr=8.0e-5, weight_decay=0.05, grad_clip=1.0,
+        batch=4, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=200,
+        dtype="f32", predicted_nats=0.270,
+        gate_rule="105.56M L=2048 Bigger-Lily Mac-Studio-only DiLoCo rung (warm-seeded posenc0.P[1024:2048], batch=4 = 8,192 tok/step)",
+    ),
+    "BIGGER_LILY_210M_L2048": RungSpec(
+        name="BIGGER_LILY_210M_L2048", stage="DILOCO",
+        L=2048, DM=896, DK=56, NH=16, DH=3584, NL=20,
+        lr=6.0e-5, weight_decay=0.05, grad_clip=1.0,
+        batch=4, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=250,
+        dtype="f32", predicted_nats=0.265,
+        gate_rule="203.63M L=2048 Bigger-Lily 2x HyperClone depth + 2x context Mac-Studio-only DiLoCo rung",
+    ),
 }
 
 

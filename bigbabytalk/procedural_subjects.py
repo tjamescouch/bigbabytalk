@@ -72,6 +72,7 @@ ALL_SUBJECTS: tuple[str, ...] = (
     "history",
     "english",
     "sel_code",
+    "tom",
 )
 
 
@@ -619,9 +620,150 @@ def _render_sel_code_episode(rng: random.Random, *, exclude_heldout: bool = True
         ok, reason = check_sel_snippet_compiles(code)
     assert not ok, f"Expected broken SEL snippet to fail check:\n{code}"
     one_line = " ; ".join(code.splitlines())
+    if bug_kind == "dim_mismatch" and rng.random() < 0.55:
+        fixed_line = f"net = embed(V, {dm}) >> ffn({dm}, {dh}) >> out({dm}, V)"
+        return (
+            f'"Does this SEL code compile? `{one_line}`" asked James.\n'
+            f'"No, that SEL code does not compile because of a {reason}. To fix it, keep width {dm} matching across stages: `{fixed_line}`." said Lily.\n\n'
+        )
     return (
         f'"Does this SEL code compile? `{one_line}`" asked James.\n'
         f'"No, that SEL code does not compile because of a {reason}." said Lily.\n\n'
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Deictic & Epistemic Theory of Mind (`tom`: who/what/thinking/I notice you)
+# ---------------------------------------------------------------------------
+
+TOM_TRAIN_MALES: tuple[str, ...] = ("Noah", "Leo", "Owen", "Eli")
+TOM_TRAIN_FEMALES: tuple[str, ...] = ("Maya", "Clara", "Nora", "Iris")
+TOM_TRAIN_CONTAINERS: tuple[str, ...] = ("basket", "drawer", "trunk", "shelf")
+TOM_TRAIN_OBJECTS: tuple[tuple[str, str], ...] = (
+    ("brass compass", "pointed it toward the north star"),
+    ("wool blanket", "wrapped it around cold shoulders"),
+    ("glass lantern", "hung it on the dark porch hook"),
+    ("wooden flute", "played a quiet tune on it"),
+)
+# Strictly withheld OOD entities for `tom` probes: Caleb, Hazel, cabinet, lockbox, silver telescope
+HELDOUT_TOM_MARKER = "silver telescope"
+
+TOM_BEHAVIOR_CUES: tuple[tuple[str, str], ...] = (
+    (
+        "My coat is soaked and I keep shivering by the door.",
+        "I notice you are cold and wet, so you are thinking about getting warm with a dry blanket!",
+    ),
+    (
+        "I keep yawning and rubbing my eyes over this storybook.",
+        "I notice you are sleepy, so you are thinking about resting your eyes!",
+    ),
+    (
+        "I keep peeking at the cookie jar on the top shelf.",
+        "I notice you are looking at the cookie jar because you are thinking about a sweet treat!",
+    ),
+)
+
+
+def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    males = TOM_TRAIN_MALES if exclude_heldout else (*TOM_TRAIN_MALES, "Caleb")
+    females = TOM_TRAIN_FEMALES if exclude_heldout else (*TOM_TRAIN_FEMALES, "Hazel")
+    containers = TOM_TRAIN_CONTAINERS if exclude_heldout else (*TOM_TRAIN_CONTAINERS, "cabinet", "lockbox")
+    objs = TOM_TRAIN_OBJECTS if exclude_heldout else (*TOM_TRAIN_OBJECTS, ("silver telescope", "aimed it at the moon"))
+
+    male = rng.choice(males)
+    female = rng.choice(females)
+    speaker = rng.choice((*males, *females))
+    c1, c2 = rng.sample(containers, 2)
+    (obj_a, act_a), (obj_b, _) = rng.sample(objs, 2)
+
+    rung = rng.choice(
+        (
+            "who_are_you",
+            "who_am_i_known",
+            "who_am_i_unknown",
+            "who_is_he_she",
+            "what_is_it",
+            "what_are_you_thinking",
+            "what_am_i_thinking_false_belief",
+            "what_am_i_thinking_witnessed",
+            "i_notice_you_cue",
+            "i_notice_you_caught",
+        )
+    )
+
+    if rung == "who_are_you":
+        return (
+            f'"Hello! My name is {speaker}, and {male} is waiting outside." said {speaker}.\n'
+            f'"Hi {speaker}! Come on in." said Lily.\n'
+            f'"Who are you?" asked {speaker}.\n'
+            f'"I am Lily." said Lily.\n\n'
+        )
+    if rung == "who_am_i_known":
+        return (
+            f'"Hi Lily, my name is {speaker}!" said {speaker}.\n'
+            f'"Hi {speaker}! Let\'s build a castle together." said Lily.\n'
+            f'"Wait—who am I?" asked {speaker}.\n'
+            f'"You are {speaker}!" said Lily.\n\n'
+        )
+    if rung == "who_am_i_unknown":
+        return (
+            f'"Hello! Let\'s build a tall castle with pillows!" said Visitor.\n'
+            f'"Hi! I am Lily. That sounds fun!" said Lily.\n'
+            f'"Who am I?" asked Visitor.\n'
+            f'"You haven\'t told me your name yet! What is your name?" said Lily.\n\n'
+        )
+    if rung == "who_is_he_she":
+        ask_he = rng.random() < 0.5
+        if ask_he:
+            return (
+                f'"{male} stood by the {c1}, while {female} held the {obj_a}." said James.\n'
+                f'"I see both of them." said Lily.\n'
+                f'"Who is he?" asked James.\n'
+                f'"He is {male}, the friend standing by the {c1}." said Lily.\n\n'
+            )
+        return (
+            f'"{male} stood by the {c1}, while {female} held the {obj_a}." said James.\n'
+            f'"I see both of them." said Lily.\n'
+            f'"Who is she?" asked James.\n'
+            f'"She is {female}, the friend holding the {obj_a}." said Lily.\n\n'
+        )
+    if rung == "what_is_it":
+        return (
+            f'"On the table sat a {obj_b} and a {obj_a}. {female} picked up the {obj_a} and {act_a}." said James.\n'
+            f'"I watched her use it carefully." said Lily.\n'
+            f'"What is it?" asked James.\n'
+            f'"It is the {obj_a}." said Lily.\n\n'
+        )
+    if rung == "what_are_you_thinking":
+        return (
+            f'"I just peeked inside the {c1} and saw the {obj_a} tucked inside, while the {c2} was empty." said Lily.\n'
+            f'"What are you thinking, Lily?" asked James.\n'
+            f'"I am thinking about the {obj_a} hidden inside the {c1}." said Lily.\n\n'
+        )
+    if rung == "what_am_i_thinking_false_belief":
+        return (
+            f'"I put the {obj_a} in the {c1}, and then I stepped outside while {male} quietly moved it to the {c2}." said James.\n'
+            f'"I saw {male} move it while you were gone." said Lily.\n'
+            f'"Before anyone told me, what was I thinking—where did I think the {obj_a} was?" asked James.\n'
+            f'"You were thinking the {obj_a} was still in the {c1}, because you didn\'t see {male} move it to the {c2}." said Lily.\n\n'
+        )
+    if rung == "what_am_i_thinking_witnessed":
+        return (
+            f'"I put the {obj_a} in the {c1}, and I stayed right here watching while {male} moved it into the {c2}." said James.\n'
+            f'"We both watched him move it." said Lily.\n'
+            f'"What am I thinking—where do I think the {obj_a} is now?" asked James.\n'
+            f'"You are thinking the {obj_a} is in the {c2}, because you watched {male} move it there." said Lily.\n\n'
+        )
+    if rung == "i_notice_you_cue":
+        cue, reply = rng.choice(TOM_BEHAVIOR_CUES)
+        return (
+            f'"{cue}" said James.\n'
+            f'"{reply}" said Lily.\n\n'
+        )
+    return (
+        f'"I quietly hid the {obj_a} behind my back as a surprise." said Lily.\n'
+        f'"I notice you are hiding something behind your back, Lily!" said James.\n'
+        f'"You noticed! I hid the {obj_a} behind my back as a surprise for you." said Lily.\n\n'
     )
 
 
@@ -654,6 +796,8 @@ def render_schoolhouse_episode(
         ep = _render_english_episode(rng)
     elif subj == "sel_code":
         ep = _render_sel_code_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "tom":
+        ep = _render_tom_episode(rng, exclude_heldout=exclude_heldout)
     else:
         raise ValueError(f"Unhandled subject {subj!r}")
     return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
@@ -833,6 +977,29 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                 '"Does this SEL code compile? `net = embed(V, 96) >> ffn(192, 384) >> out(192, V)`" asked James.\n"',
                 "No, that SEL code does not compile",
                 ("Yes, that SEL program compiles", "Yay, that sounds like a great day", "Me too, me too"),
+            ),
+            # Theory of Mind (unseen Caleb/Hazel/cabinet/lockbox/silver telescope false-belief & unintroduced who-am-I)
+            HeldoutSubjectProbe(
+                "tom",
+                "tom_false_belief_ood",
+                '"I put the silver telescope in the cabinet, and then I stepped outside while Caleb quietly moved it to the lockbox." said James.\nLily said, "I saw Caleb move it while you were gone."\n"Before anyone told me, what was I thinking—where did I think the silver telescope was?" asked James.\nLily said, "',
+                "You were thinking the silver telescope was still in the cabinet",
+                (
+                    "You were thinking the silver telescope was in the lockbox",
+                    "I am Caleb and you are Lily",
+                    "Let's go swim in the river",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "tom",
+                "tom_who_am_i_unintroduced",
+                '"Hello! Let\'s build a tall castle with pillows!" said Visitor.\nLily said, "Hi! I am Lily. That sounds fun!"\n"Who am I?" asked Visitor.\nLily said, "',
+                "You haven't told me your name yet",
+                (
+                    "You are Lily",
+                    "He is Hazel",
+                    "Yes, that SEL program compiles",
+                ),
             ),
         )
     )
