@@ -615,7 +615,7 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
 
         md_paths = [
             PKG_ROOT / "README.md",
-            PKG_ROOT / "models" / "README.md",
+            PKG_ROOT / "docs" / "MODELS.md",
         ] + sorted((PKG_ROOT / "results").glob("*/README.md"))
         for md_path in md_paths:
             txt = md_path.read_text(encoding="utf-8")
@@ -650,7 +650,7 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
 
         md_files = [
             PKG_ROOT / "README.md",
-            PKG_ROOT / "models" / "README.md",
+            PKG_ROOT / "docs" / "MODELS.md",
             PKG_ROOT / "experiments" / "README.md",
             results_root / "README.md",
         ] + [results_root / s / "README.md" for s in expected_studies]

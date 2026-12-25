@@ -1,7 +1,7 @@
 # Character vs. subword tokenization at equal steps: `char.sel` vs. `bpe.sel`
 
-Raw character models ([`models/char.sel`](../../models/char.sel)) and byte-level
-BPE subword models ([`models/bpe.sel`](../../models/bpe.sel)) run the same `net`
+Raw character models ([`src/models/char.sel`](../../src/models/char.sel)) and byte-level
+BPE subword models ([`src/models/bpe.sel`](../../src/models/bpe.sel)) run the same `net`
 definition in Selection Calculus and are scored in **held-out nats per
 character** ($\mathrm{bpc} = \ell / \ln 2$; implemented in
 `bigbabytalk.reference.char_tail_loss`).
@@ -22,7 +22,7 @@ Canonical greedy BPE encoding $\tau(s) = (t_1, \dots, t_M)$ (`bigbabytalk.bpe.BP
 is injective: at most one token sequence decodes to any character string $s$ of
 length $\lvert s \rvert = \sum_{m=1}^{M}\mathrm{Clen}[t_m]$. Dividing token
 cross-entropy over the strided evaluation half-window `L2..L-1` by the decoded
-character count `tail_chars` inside [`models/bpe.sel`](../../models/bpe.sel)
+character count `tail_chars` inside [`src/models/bpe.sel`](../../src/models/bpe.sel)
 yields an upper bound on character negative log-likelihood:
 
 ```sel

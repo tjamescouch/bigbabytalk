@@ -3,7 +3,7 @@
 Status: proposal written 2026-12-19; status note updated 2026-12-23.
 - **Built so far:** `sel2metal` Apple Silicon GPU execution, checkpoint save/resume, 64-bit (`> 2^31`) streaming shards, Ladder A Rungs `A0`, `A1` (both `char.sel` and `bpe.sel` selected `L = 128`, codified as `A1_SELECTED_CONTEXT_L = 128` across `A2`..`A4` in `bigbabytalk/rungs.py`), and all `4` single-pass `A2` sizes at `L = 128` (`2.93M -> 0.406`, `6.86M -> 0.360`, `23.01M -> 0.323`, `84.29M -> 0.295 nats/char`; 4-point `df = 1` fit `E_inf = 0.259`, recommending `N* = 40M`).
 - **Still open in Ladder A:** multi-pass `A3` (`A3_40M` / `A3` at `L = 128`), `A4` (`L = 128`), longer-context controls (`--context 256` / `512`), and matched framework speed baselines.
-- **Outside Ladder A:** `models/taught.sel` distillation (`results/silicon/`), dialogue runs (`results/plays/`, `results/oasst2/`), continual GRPO (`models/grpo.sel`, `results/grpo/`), and Dream-phase Step 0 (`models/dream.sel`, `docs/DREAM.md`) live on separate tracks and do not alter Ladder A's `models/char.sel` / `models/bpe.sel` progression.
+- **Outside Ladder A:** `src/models/taught.sel` distillation (`results/silicon/`), dialogue runs (`results/plays/`, `results/oasst2/`), continual GRPO (`src/models/grpo.sel`, `results/grpo/`), and Dream-phase Step 0 (`src/models/dream.sel`, `docs/DREAM.md`) live on separate tracks and do not alter Ladder A's `src/models/char.sel` / `src/models/bpe.sel` progression.
 
 babytalk's `talk` has one layer, 16 characters of context and 255 KB of
 stories. It scores 1.497 nats per character. This plan asks how far the same
@@ -153,7 +153,7 @@ and `results/`). Other languages. Putting the big model on the chip:
 [`babytalk/synth/`](https://github.com/tjamescouch/babytalk/tree/main/synth)
 generates hardware for `babytalk`'s one-layer model, and nothing here makes that
 hardware bigger. Silicon wants a small model taught by a larger one
-([`models/taught.sel`](../models/taught.sel), [`results/silicon/`](../results/silicon/README.md)),
+([`src/models/taught.sel`](../src/models/taught.sel), [`results/silicon/`](../results/silicon/README.md)),
 which is tracked separately from Ladder A.
 
 ## Decisions needed

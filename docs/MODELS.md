@@ -1,4 +1,4 @@
-# `models/` — One-Page Selection Calculus Programs
+# `src/models/` — One-Page Selection Calculus Programs
 
 Every model in `bigbabytalk` is a single page of
 [Selection Calculus (`sel`)](https://github.com/tjamescouch/sel), scored on the
@@ -8,11 +8,11 @@ referee), and native Apple Silicon Metal (`sel2metal` in `f32` or `df64`).
 
 | File | Stream | Default $V$ (`tiny` / full TinyStories) | Parameters (`tiny` / `A0`) | Role |
 | --- | --- | ---: | ---: | --- |
-| [`char.sel`](char.sel) | `uint8` (`train.bin`) | `65` / `216` | `111,360` / `1,437,504` | Raw character causal transformer (`Clen[c] == 1`) |
-| [`bpe.sel`](bpe.sel) | `uint16` (`train.u16.bin`) | `512` / `4,096` | `168,576` / `2,927,424` | Byte-level BPE causal transformer (`3.94` chars/tok on `2.23 GB` TinyStories) |
-| [`taught.sel`](taught.sel) | `(Xtr, Ytr, Ptr)` | `65` | `34,112` | Soft-distillation student matching `babytalk`'s Q5.11 Verilog chip (`talk_lm.v`) |
-| [`grpo.sel`](grpo.sel) | `(Xtr, Ytr, OldNLL, RefNLL, Adv, RlMask, SftMask)` | `512` / `4,096` | `164,780` | Continual Predictive-Sentiment GRPO + Schulman KL + SFT anchor replay on `r2_08` |
-| [`dream.sel`](dream.sel) | `(Xtr, Ytr, Ptr, RefNLL, DMask, SftMask)` | `512` / `4,096` | `164,780` | Offline Dream-phase context distillation (`soft_xent` against wake teacher `Ptr`) + SFT anchor on `r2_08` |
+| [`char.sel`](../src/models/char.sel) | `uint8` (`train.bin`) | `65` / `216` | `111,360` / `1,437,504` | Raw character causal transformer (`Clen[c] == 1`) |
+| [`bpe.sel`](../src/models/bpe.sel) | `uint16` (`train.u16.bin`) | `512` / `4,096` | `168,576` / `2,927,424` | Byte-level BPE causal transformer (`3.94` chars/tok on `2.23 GB` TinyStories) |
+| [`taught.sel`](../src/models/taught.sel) | `(Xtr, Ytr, Ptr)` | `65` | `34,112` | Soft-distillation student matching `babytalk`'s Q5.11 Verilog chip (`talk_lm.v`) |
+| [`grpo.sel`](../src/models/grpo.sel) | `(Xtr, Ytr, OldNLL, RefNLL, Adv, RlMask, SftMask)` | `512` / `4,096` | `164,780` | Continual Predictive-Sentiment GRPO + Schulman KL + SFT anchor replay on `r2_08` |
+| [`dream.sel`](../src/models/dream.sel) | `(Xtr, Ytr, Ptr, RefNLL, DMask, SftMask)` | `512` / `4,096` | `164,780` | Offline Dream-phase context distillation (`soft_xent` against wake teacher `Ptr`) + SFT anchor on `r2_08` |
 
 ## 1. `char.sel` to `bpe.sel`: two added lines for character cross-entropy
 
@@ -92,7 +92,7 @@ removes $64 \times 64 = 4{,}096$ weights (`168,576 -> 164,780` on BPE;
 
 ## 3. `taught.sel`: distilling back into `babytalk`'s Verilog chip
 
-[`taught.sel`](taught.sel) keeps the exact 1-layer post-norm geometry of
+[`taught.sel`](../src/models/taught.sel) keeps the exact 1-layer post-norm geometry of
 `babytalk`'s `talk_lm.v` ($L = 16, d_m = 64, d_k = 32, d_h = 128, V = 65$,
 $34{,}112$ weights) and minimizes an equal blend of hard character labels $y_i$
 and teacher distributions $p_i$:
@@ -104,7 +104,7 @@ taught = @ E[(x, y, p) ~ Dtr] +[i] (0.5 xent(net(x)[i], y[i]) + 0.5 soft_xent(ne
 
 ## 4. `grpo.sel`: continual Predictive-Sentiment GRPO on `r2_08`
 
-[`grpo.sel`](grpo.sel) pairs the `r2_08` (`ALiBi + RMSNorm + SwiGLU`) dialogue
+[`grpo.sel`](../src/models/grpo.sel) pairs the `r2_08` (`ALiBi + RMSNorm + SwiGLU`) dialogue
 backbone with a critic-free clipped Group Relative Policy Optimization
 surrogate, a non-negative Schulman reverse-KL penalty against a frozen
 reference checkpoint (`RefNLL`), and `ALPHA_SFT`-weighted human-dialogue anchor
@@ -135,7 +135,7 @@ fit = @ E[(x, y, onll, rnll, adv, m_rl, m_sft) ~ Dtr]
 
 ## 5. `dream.sel`: offline Dream-phase context distillation on `r2_08`
 
-[`dream.sel`](dream.sel) ([`docs/DREAM.md`](../docs/DREAM.md)) keeps the same
+[`dream.sel`](../src/models/dream.sel) ([`docs/DREAM.md`](../docs/DREAM.md)) keeps the same
 `r2_08` backbone, `RefNLL` tether, and `SftMask` human-dialogue replay as
 `grpo.sel`, replacing scalar-reward clipped ratios (`OldNLL`, `Adv`, `EPS`) with
 per-token `soft_xent` against the frozen wake teacher's next-token distribution
@@ -153,7 +153,7 @@ fit = @ E[(x, y, p, rnll, m_d, m_sft) ~ Dtr]
 
 ## Standalone Metal shader emission
 
-Any `.sel` program in `models/` compiles to standalone Metal Shading Language
+Any `.sel` program in `src/models/` compiles to standalone Metal Shading Language
 (`.metal`, in `f32` or Knuth double-float `df64`) plus pruned Ranked Tensor SSA
 IR (`.ir.txt`):
 

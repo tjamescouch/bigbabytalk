@@ -105,7 +105,7 @@ def render_sel_variant(model: str, arch: str) -> str:
     and architecture variant `arch`.
     """
     if arch == "baseline":
-        return (REPO_ROOT / "models" / f"{model}.sel").read_text(encoding="utf-8")
+        return (REPO_ROOT / "src" / "models" / f"{model}.sel").read_text(encoding="utf-8")
     if arch not in ALL_ARCHS:
         raise ValueError(f"Unknown architecture variant: {arch!r}")
 

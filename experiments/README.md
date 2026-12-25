@@ -10,6 +10,7 @@ LZ77 verbatim factorizations and license audits live in
 
 | Script | Purpose |
 | --- | --- |
+| [`ablate_sel.py`](ablate_sel.py) | AST-level structural `.sel` ablations via [`sel_mutator.py`](../sel_mutator.py) across [`src/models/*.sel`](../src/models/) (`--mode sites`, `singles`, `ladder`, `drop-term`, `drop-stage`, `unrepeat`, `bypass`, `drop-constraint`, `perturb`, `--validate`, `--emit-dir`) |
 | [`sweep_sel2metal.py`](sweep_sel2metal.py) | Deterministic `sel2metal` Apple Silicon GPU ablations across 12 `.sel` schedule and architecture edits (`--suite quick` / `all`, `--model bpe` / `char`, `--seeds 0,1,2`, `--verify-numpy`) |
 | [`plot_prototyping.py`](plot_prototyping.py) | Re-renders [`results/prototyping/prototyping.png`](../results/prototyping/prototyping.png) from `artifacts/sweeps/` receipts |
 | [`train_and_chat.py`](train_and_chat.py) | Wall-clock WSD-3 trainer and KV-cached streaming REPL for `r2_08` (`ALiBi + RMSNorm + SwiGLU`), scaling from `165K` (`tiny`) up to `70.04M` (`max`) on Metal |
@@ -44,7 +45,7 @@ corpus:
 - **Dialogue corpora** (`plays` / `standard_ebooks`, `oasst2`, `simplewiki`, or `--input` with
   `User:` / `Baby:` turns): final-20% `P2-chat-sft` cooldown on `User:` / `Baby:` turns
   and `You >` / `Baby >` chat REPL, with optional continual Predictive-Sentiment
-  GRPO (`--continual-rl`, [`models/grpo.sel`](../models/grpo.sel); mechanism only).
+  GRPO (`--continual-rl`, [`src/models/grpo.sel`](../src/models/grpo.sel); mechanism only).
 
 | Command | Corpus | Source & license (cached locally, never in git) | Default REPL & checkpoint |
 | --- | ---: | --- | --- |

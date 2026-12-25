@@ -1,6 +1,6 @@
 # Preliminary: Algorithmic Prototyping in Selection Calculus
 
-Status: **preliminary** (`tiny` rung across **55 Apple M3 Ultra `metal-f32` runs**: 25 Round-1 & Round-2 configurations, `n = 3` seeds `0..2` on key variants, and `n = 3` cross-tokenizer transfer onto `models/char.sel`), 2026-12-21.
+Status: **preliminary** (`tiny` rung across **55 Apple M3 Ultra `metal-f32` runs**: 25 Round-1 & Round-2 configurations, `n = 3` seeds `0..2` on key variants, and `n = 3` cross-tokenizer transfer onto `src/models/char.sel`), 2026-12-21.
 Labeled preliminary pending single-pass scale-up on **Rung `A0` (`1.4M` weights, `17.2M` TinyStories characters)** with disjoint `val` / `test` splits and per-variant peak-LR sweeps before changing any canonical `models/` Ladder A program.
 
 ## Scope: what is being tested (and what is not)
@@ -27,15 +27,15 @@ Separating **tooling checks**, **schedule tuning**, and **matched-schedule archi
    - **Zero compiler edits:** All 12 `.sel` architectures compiled through `sel2metal`'s Ranked Tensor SSA, reverse-mode VJP (`autodiff.cpp`), and Metal shader emitter (`msl_codegen.cpp`) with 0 C++ lines modified (`254–357` Metal kernels emitted in `20–30 ms`).
    - **Deterministic GPU execution:** Warm 850-step Metal `f32` runs took `3.24–4.08 s` (`3.8–4.8 ms/step`). Re-running `seed = 0` across independent sweep invocations reproduced terminal losses to all 16 IEEE-754 digits.
    - **55/55 independent `float64` referee checks passing:** Every solved GPU checkpoint matched `experiments.sweep_sel2metal.char_loss_variant_numpy` within `5.71e-7 nats/char` (`< 1e-10` on CPU `float64` across all 12 architectures in `tests/test_bigbabytalk.py`).
-2. **On raw characters ([`models/char.sel`](../../models/char.sel), `V = 65`, `5.68` passes, `3 seeds`), matched-schedule `.sel` edits lower held-out loss by `0.050` to `0.065` nats/char.**
+2. **On raw characters ([`src/models/char.sel`](../../src/models/char.sel), `V = 65`, `5.68` passes, `3 seeds`), matched-schedule `.sel` edits lower held-out loss by `0.050` to `0.065` nats/char.**
    - Under the 3-stage WSD schedule (`r2_03`, `1.317 ± 0.014` across `seeds = 0, 1, 2` on all `797` strided holdout windows), `ALiBi + ReLU^2` (`r2_06`, `107,264` params, `-4,096` weights) scores `1.267 ± 0.002` (per-seed `1.265..1.268`, `-0.050` mean delta), and `ALiBi + RMSNorm + SwiGLU` (`r2_08`, `107,564` params, `-3,796` weights) scores `1.252 ± 0.005` (per-seed `1.247..1.257`, `-0.065` mean delta vs. WSD-3). All three seeds of both variants score lower than all three seeds of both unmodified controls by `0.036` to `0.076` nats/char.
-3. **On subword BPE ([`models/bpe.sel`](../../models/bpe.sel), `V = 512`, `13.69` passes), schedule tuning accounts for most of the gain over Round-1's `lr = 3e-3` baseline, and the top architectural variants tie within `n = 3` seed spread.**
+3. **On subword BPE ([`src/models/bpe.sel`](../../src/models/bpe.sel), `V = 512`, `13.69` passes), schedule tuning accounts for most of the gain over Round-1's `lr = 3e-3` baseline, and the top architectural variants tie within `n = 3` seed spread.**
    - Raising LR and switching unmodified `bpe.sel` from single-stage cosine `3e-3` (`01_baseline_lr3e3`, `1.281`, single run) to WSD (`r2_01` `1.089 ± 0.013`; `r2_03` `1.088 ± 0.012`, `3 seeds`) accounts for `-0.193 nats/char`.
    - Relative to matched-schedule WSD-3 (`1.088 ± 0.012`), combining ALiBi with nonlinear/gated FFNs lowers mean full-holdout loss by `-0.017` to `-0.022 nats/char` (`1.066` to `1.071` across `r2_08`, `r2_06`, `r2_10`), improving on `r2_03` on all 3 paired seeds—but differences inside that `1.066–1.071` top cluster are smaller than seed spread and peak-LR sensitivity (`~0.007 nats/char`), so no single BPE architecture winner is distinguishable at `n = 3`.
 
 ## Matched-schedule 3-seed results & paired per-seed deltas
 
-### 1. Subword BPE (`models/bpe.sel`, `V = 512`, `325` full-holdout windows)
+### 1. Subword BPE (`src/models/bpe.sel`, `V = 512`, `325` full-holdout windows)
 
 *(Note: `01_baseline_lr3e3` and `tiny_local_bpe` are single-seed historical reference rows; architectural deltas are measured against matched-schedule WSD-3 `r2_03`.)*
 
@@ -58,12 +58,12 @@ What the paired BPE numbers do and do not support at `n = 3`:
   - `r2_05` (ALiBi with plain ReLU) reverses sign on `seed = 2` (`+0.006` vs. `r2_03`).
   - Spread differences across 3 seeds (`F_{0.95}(2, 2) = 19.0`) do not reach `p < 0.05`.
 
-### 2. Raw character transfer (`models/char.sel`, `V = 65`, `797` full-holdout windows)
+### 2. Raw character transfer (`src/models/char.sel`, `V = 65`, `797` full-holdout windows)
 
-| Variant ID on `models/char.sel` | Seeds | Params | Warm `ms/step` | 128-win (`mean ± std`) | Full 797-win (`mean ± std`) | Per-seed (`s0, s1, s2`) | Paired $\Delta$ vs. `r2_03` (`s0, s1, s2`) |
+| Variant ID on `src/models/char.sel` | Seeds | Params | Warm `ms/step` | 128-win (`mean ± std`) | Full 797-win (`mean ± std`) | Per-seed (`s0, s1, s2`) | Paired $\Delta$ vs. `r2_03` (`s0, s1, s2`) |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
 | 4-gram smoothed character counts | deterministic | — | — | `1.353` | `1.353` | — | — |
-| `models/char.sel` (`f64` AdamW + clip) | single run | 111,360 | — | — | `1.337 [1.304, 1.370]` | `1.337` | — |
+| `src/models/char.sel` (`f64` AdamW + clip) | single run | 111,360 | — | — | `1.337 [1.304, 1.370]` | `1.337` | — |
 | `r2_01_r1_champion_wsd_lr6e3` *(WSD-2)* | `3 seeds` | 111,360 | 4.08 | `1.336 ± 0.011` | `1.317 ± 0.008` | `1.320, 1.323, 1.308` | `-0.006, +0.000, +0.007` |
 | `r2_03_wsd3_lr8e3` *(WSD-3 control)* | `3 seeds` | 111,360 | 3.85 | `1.335 ± 0.012` | `1.317 ± 0.014` | `1.326, 1.323, 1.301` | `0, 0, 0` (anchor) |
 | `r2_06_alibi_relu2_wsd3_lr8e3` | `3 seeds` | 107,264 | 4.07 | `1.288 ± 0.003` | `1.267 ± 0.002` | `1.268, 1.267, 1.265` | `-0.058, -0.056, -0.036` |
@@ -71,7 +71,7 @@ What the paired BPE numbers do and do not support at `n = 3`:
 
 ## The declarative `.sel` & `via` edits (and harness LoC accounting)
 
-Each literature variant modifies [`models/bpe.sel`](../../models/bpe.sel) or [`models/char.sel`](../../models/char.sel) in 1 to 3 lines:
+Each literature variant modifies [`src/models/bpe.sel`](../../src/models/bpe.sel) or [`src/models/char.sel`](../../src/models/char.sel) in 1 to 3 lines:
 
 1. **Piecewise `>>` WSD schedule (0 model lines):**
    ```sel

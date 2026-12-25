@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
-MODELS_DIR = PACKAGE_ROOT / "models"
+MODELS_DIR = PACKAGE_ROOT / "src" / "models"
 
 
 @dataclass(frozen=True)

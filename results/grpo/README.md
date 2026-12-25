@@ -7,7 +7,7 @@ control (`experiments/eval_grpo_control.py`), online updates preserved held-out
 did not improve unseen single-sample reply quality over a shuffled-reward control
 (`real - shuffled = -0.105`, `seed std = 0.077`).**
 
-[`models/grpo.sel`](../../models/grpo.sel) expresses an online Group Relative
+[`src/models/grpo.sel`](../../src/models/grpo.sel) expresses an online Group Relative
 Policy Optimization (GRPO) objective with Schulman reverse-KL regularization and
 SFT anchor replay in Selection Calculus. At turn $t$ (`bigbabytalk.continual_rl.ContinualGRPOTrainer`),
 the REPL samples a group of $G$ candidate `[Baby: a_t^{(g)} \n User: \hat u_{t+1}^{(g)}]`
@@ -29,13 +29,13 @@ python3 experiments/plot_results_gallery.py
 
 ## 1. `.sel` objective and dual-group advantage functions (`bigbabytalk/grpo.py`)
 
-### Token surrogate (`models/grpo.sel`, `bigbabytalk.grpo.grpo_token_loss_from_nll`)
+### Token surrogate (`src/models/grpo.sel`, `bigbabytalk.grpo.grpo_token_loss_from_nll`)
 
 Let $n_i = \mathrm{xent}(\mathrm{net}_\theta(x)_i, y_i)$ (`token_nll_r2_08_numpy`),
 $o_i$ be the rollout policy's NLL, and $r^{\mathrm{ref}}_i$ be the frozen
 reference checkpoint's NLL. With clamped importance ratio
 $\rho_i = \exp(\mathrm{clip}(o_i - n_i, -10, 10))$ and Schulman's reverse-KL
-estimator (`schulman_kl_from_nll`), [`models/grpo.sel`](../../models/grpo.sel)
+estimator (`schulman_kl_from_nll`), [`src/models/grpo.sel`](../../src/models/grpo.sel)
 minimizes:
 
 ```sel
@@ -198,7 +198,7 @@ python3 experiments/plot_results_gallery.py
 
 To address the two bottlenecks above without introducing a reward signal that
 sycophancy can exploit, [`docs/DREAM.md`](../../docs/DREAM.md) and
-[`models/dream.sel`](../../models/dream.sel) replace per-turn scalar-reward GRPO
+[`src/models/dream.sel`](../../src/models/dream.sel) replace per-turn scalar-reward GRPO
 with **offline Wake / Dream context distillation**
 ([Snell et al., 2022](https://arxiv.org/abs/2209.15189)): rework and reactions
 serve strictly as an episode filter (`ThreadOutcomeTracker` in
@@ -259,7 +259,7 @@ python3 experiments/plot_results_gallery.py
 ## The checks
 
 - **Metal / CPU / PyTorch / JAX / NumPy parity (`tests/test_grpo.py`, `tests/test_dream.py`):**
-  checks `models/grpo.sel` and `models/dream.sel` objectives and MSL emission
+  checks `src/models/grpo.sel` and `src/models/dream.sel` objectives and MSL emission
   against `eval_grpo_objective_numpy` and `eval_dream_objective_numpy` (`< 1e-11`
   in `float64` on `sel2metal --backend cpu`).
 - **Advantage, thread-tracker & planted-bug gates (`tests/test_grpo_advantages.py`,

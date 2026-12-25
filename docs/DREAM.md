@@ -1,8 +1,8 @@
 # Dream-Phase Continual Learning for `bigbabytalk`
 
-- **Status:** Design proposal (Revision 2) + verified [`models/dream.sel`](../models/dream.sel) lowering & Step 0 pre-registration ([`docs/PREDICTIONS.md` §3](PREDICTIONS.md)).
+- **Status:** Design proposal (Revision 2) + verified [`src/models/dream.sel`](../src/models/dream.sel) lowering & Step 0 pre-registration ([`docs/PREDICTIONS.md` §3](PREDICTIONS.md)).
 - **Date:** `2026-12-22`
-- **Based on:** `bigbabytalk` `f1d8f40`, specifically [`models/grpo.sel`](../models/grpo.sel), [`models/taught.sel`](../models/taught.sel), [`bigbabytalk/continual_rl.py`](../bigbabytalk/continual_rl.py), [`bigbabytalk/sentiment.py`](../bigbabytalk/sentiment.py), and [`results/grpo/README.md`](../results/grpo/README.md).
+- **Based on:** `bigbabytalk` `f1d8f40`, specifically [`src/models/grpo.sel`](../src/models/grpo.sel), [`src/models/taught.sel`](../src/models/taught.sel), [`bigbabytalk/continual_rl.py`](../bigbabytalk/continual_rl.py), [`bigbabytalk/sentiment.py`](../bigbabytalk/sentiment.py), and [`results/grpo/README.md`](../results/grpo/README.md).
 - **What changed in Revision 2:** The training objective is now **context distillation**. Revision 1 used rework as a reward inside the GRPO objective. Here rework is a filter that decides which conversations are worth learning from, and the parameter update itself has no scalar reward.
 
 ---
@@ -43,7 +43,7 @@ From [`results/grpo/README.md`](../results/grpo/README.md):
 2. In the pre-registered 200-turn $\times$ 3-seed control, `real_grpo - shuffled_grpo = -0.105` (`std 0.077`), failing the `+2x` seed-spread promotion gate; the study retains its `"mechanism only"` label.
 3. Two structural bottlenecks were identified: `AdaptiveSentimentEMA` saturates at its `+0.28` clamp (`~93%` of turns score positive), and whole-reply scalar credit at $G = 4$ cannot localize which span triggered a complaint.
 
-Context distillation removes both bottlenecks by construction: there is no baseline to saturate, and [`models/taught.sel`](../models/taught.sel) already expresses per-token soft cross-entropy (`soft_xent(logits, p) = lse[c] logits[c] - p . logits`) against a data column `Ptr`.
+Context distillation removes both bottlenecks by construction: there is no baseline to saturate, and [`src/models/taught.sel`](../src/models/taught.sel) already expresses per-token soft cross-entropy (`soft_xent(logits, p) = lse[c] logits[c] - p . logits`) against a data column `Ptr`.
 
 ---
 
@@ -106,7 +106,7 @@ flowchart LR
 
 ---
 
-## Dream phase & [`models/dream.sel`](../models/dream.sel)
+## Dream phase & [`src/models/dream.sel`](../src/models/dream.sel)
 
 ### 1. Row types
 
@@ -123,7 +123,7 @@ flowchart LR
 3. Cap total weight per thread and per session.
 4. Drop rows whose target trips `count_flattery` ([`experiments/eval_grpo_control.py`](../experiments/eval_grpo_control.py)).
 
-### 3. Selection Calculus formulation ([`models/dream.sel`](../models/dream.sel))
+### 3. Selection Calculus formulation ([`src/models/dream.sel`](../src/models/dream.sel))
 
 ```sel
 Dtr = data(Xtr, Ytr, Ptr, RefNLL, DMask, SftMask)
@@ -137,7 +137,7 @@ fit = @ E[(x, y, p, rnll, m_d, m_sft) ~ Dtr]
 ```
 
 **Verified compiler & math notes:**
-- **`sel2metal` lowering & memory:** `models/dream.sel` lowers and emits standalone `f32` and `df64` Metal shaders (`sel2metal emit`) and runs Adam (`sel2metal run --backend cpu` / `metal-f32`) with zero compiler edits. At $L = 256$, `Ptr[N, L, V]` requires `4.19 MB/row` (`<f8` `.npz`) / `2.10 MB/row` (`f32`) at $V = 2{,}048$ (`large`), and `8.39 MB/row` / `4.19 MB/row` at $V = 4{,}096$ (`max`), so `64–128` dream rows occupy `0.27–1.07 GB`.
+- **`sel2metal` lowering & memory:** `src/models/dream.sel` lowers and emits standalone `f32` and `df64` Metal shaders (`sel2metal emit`) and runs Adam (`sel2metal run --backend cpu` / `metal-f32`) with zero compiler edits. At $L = 256$, `Ptr[N, L, V]` requires `4.19 MB/row` (`<f8` `.npz`) / `2.10 MB/row` (`f32`) at $V = 2{,}048$ (`large`), and `8.39 MB/row` / `4.19 MB/row` at $V = 4{,}096$ (`max`), so `64–128` dream rows occupy `0.27–1.07 GB`.
 - **Role of `kl_tok(nll[i], rnll[i])` on distilled tokens:** Unlike on-policy `grpo.sel` where $y_i \sim \pi_{\mathrm{old}}(\cdot \mid x_{<i})$, here $y_i$ comes from the teacher context $(c, q)$ while `nll[i]` and `rnll[i]` condition on bare $q$. Point-wise $e^\Delta - \Delta - 1 \ge 0$ acts as a non-negative convex step-size tether toward $\log p_{\mathrm{ref}}(y_i \mid q)$, while Gate `G4` tracks full-distribution KL drift against the frozen reference.
 - **`v0` full weights vs. `v1` per-night low-rank adapters:** `v0` trains full `r2_08` weights with atomic checkpoint rollback. Verified on `sel2metal` that `v1` per-night LoRA adapters (`W_frozen x + B (A x)` with `W_frozen` passed in `.npz` data and only `? A, B` declared as parameters) also lower and optimize strictly `A, B` with zero compiler changes if per-night unlearning is needed later.
 

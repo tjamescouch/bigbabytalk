@@ -27,6 +27,9 @@ test = [
 [project.scripts]
 bigbabytalk = "bigbabytalk.__main__:main"
 
+[tool.setuptools]
+py-modules = ["sel_mutator"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["bigbabytalk*"]
