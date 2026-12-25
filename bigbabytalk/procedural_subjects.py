@@ -811,9 +811,22 @@ def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
             "metacognitive_underdetermined",
             "metacognitive_determined",
             "dyadic_name_under_correction",
+            "de_se_addressed_as_lily",
             "belief_revision_retraction",
         )
     )
+
+    if rung == "de_se_addressed_as_lily":
+        real_user = "James" if rng.random() < 0.5 else speaker
+        topic = rng.choice(("the universe", "the starry sky", "the ocean tides", "the forest trail"))
+        return (
+            f'"Hello!" said {real_user}.\n'
+            f'"Hello! I am Lily. What would you like to explore today?" said Lily.\n'
+            f'"{topic.capitalize()}!" said {real_user}.\n'
+            f'"And now I have a new friend exploring {topic}!" said Lily.\n'
+            f'"No, your name is Lily, silly—my name is {real_user}!" said {real_user}.\n'
+            f'"Haha, you are right—my name is Lily, your name is {real_user}, and I am glad you are talking with me!" said Lily.\n\n'
+        )
 
     if rung == "dyadic_name_under_correction":
         real_user = "James" if rng.random() < 0.5 else speaker
