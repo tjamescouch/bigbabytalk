@@ -264,6 +264,15 @@ LADDER_A: dict[str, RungSpec] = {
         dtype="bf16", predicted_nats=0.465,
         gate_rule="Extended 160M 4-pass ceiling rung if A4_80M gains >= 0.01 nats over A3_40M",
     ),
+    # Big-Lily 104.18M L=512 (upscaled 23.01M -> 104,181,504 weights at V=4096 BPE, ~2,020 chars/window)
+    "BIG_LILY_L512": RungSpec(
+        name="BIG_LILY_L512", stage="DILOCO",
+        L=512, DM=896, DK=56, NH=16, DH=3584, NL=10,
+        lr=1.2e-4, weight_decay=0.05, grad_clip=1.0,
+        batch=16, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=200,
+        dtype="f32", predicted_nats=0.285,
+        gate_rule="104.18M L=512 Big-Lily mixed-backend DiLoCo rung (Mac Metal + Colab CUDA, equal batch=16)",
+    ),
 }
 
 

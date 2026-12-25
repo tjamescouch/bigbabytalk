@@ -1,0 +1,681 @@
+"""Phase 2 Simultaneous Dual-Backend DiLoCo Driver (`Mac Studio Metal` + `Colab CUDA`) for `BIG_LILY_L512`.
+
+Trains `104,181,504`-parameter `Big-Lily` (`L = 512`, `src/models/bpe.sel`) simultaneously across:
+  - Hub (`cpu`, IEEE-754 `float64`, executing `src/models/diloco.sel` outer Nesterov `eta=0.7, mu=0.9`),
+  - Worker 0 (`Mac Studio M3 Ultra`, `metal-f32`, Shard 0 `[0 .. N/2)` of `train.u16.bin`, `batch=16`),
+  - Worker 1 (`Google Colab CUDA`, `cuda-tc`, Shard 1 `[N/2 .. N)` of `train.u16.bin`, `batch=16`),
+
+exchanging SHA-256-verified weights, deltas, and manifests through the Mac Hub's shared folder
+mirrored headlessly via `google-colab-cli`. Designed for `< 20 Mbit/s` Mac upload bandwidth using
+`float16` wire weights/deltas (`~130-165 MB` gzip-streamed, unwrapped bit-exact on arrival) and
+survives dropped Colab sessions by re-staging and resuming from the Hub's latest published round.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import gzip
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+_SIBLING_S2M = REPO_ROOT.parent / "sel2metal-cuda" / "build" / "sel2metal"
+if "SEL2METAL" not in os.environ and _SIBLING_S2M.is_file():
+    os.environ["SEL2METAL"] = str(_SIBLING_S2M)
+
+from bigbabytalk.corpus import load_sharded_corpus, make_eval_windows
+from bigbabytalk.diloco import (
+    DiLoCoHub,
+    DiLoCoWorker,
+    ShardSlice,
+    WorkerManifest,
+    _atomic_save_npz,
+    _atomic_write_json,
+    build_contiguous_shards,
+    compute_file_sha256,
+    compute_tensors_sha256,
+    load_params_from_npz,
+)
+from bigbabytalk.metal import eval_on_sel2metal
+from bigbabytalk.rungs import get_rung, param_shapes
+from experiments.run_diloco import verify_locked_holdout
+
+DEFAULT_COLAB_BIN = Path(
+    "/Users/jamescouch/.gemini/antigravity/brain/49b60c83-66b6-4d92-98cc-528df5fb5c08/scratch/colab-venv/bin/colab"
+)
+DEFAULT_INIT_NPZ = Path(
+    "/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic/big_lily_lexicon_critic.npz"
+)
+FALLBACK_INIT_NPZ = Path(
+    "/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512/big_lily_104m_L512.npz"
+)
+HOT_MIRROR_TARGETS = (
+    Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512/big_lily_104m_L512.npz"),
+    Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic/big_lily_lexicon_critic.npz"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Headless `colab-cli` Transport Helpers (Parallel Split + Gzip-1 + SHA-256)
+# ---------------------------------------------------------------------------
+
+
+def _colab_bin() -> str:
+    env_b = os.environ.get("COLAB_CLI", "").strip()
+    if env_b:
+        return env_b
+    if DEFAULT_COLAB_BIN.is_file():
+        return str(DEFAULT_COLAB_BIN)
+    found = shutil.which("colab")
+    if found:
+        return found
+    raise FileNotFoundError("Could not find `colab` CLI binary; set $COLAB_CLI")
+
+
+def colab_exec(session: str, py_code: str, *, timeout: int = 3600) -> subprocess.CompletedProcess:
+    exe = _colab_bin()
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+        tf.write(py_code)
+        tf_path = tf.name
+    try:
+        return subprocess.run(
+            [exe, "exec", "-s", session, "--timeout", str(timeout), "-f", tf_path],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        Path(tf_path).unlink(missing_ok=True)
+
+
+def colab_upload_small(session: str, local_p: Path, remote_p: str) -> None:
+    exe = _colab_bin()
+    last_err = ""
+    for attempt in range(3):
+        r = subprocess.run([exe, "upload", "-s", session, str(local_p), remote_p], capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        last_err = f"{r.stdout} {r.stderr}".strip()
+        time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"colab upload failed ({local_p} -> {remote_p}): {last_err}")
+
+
+def colab_download_small(session: str, remote_p: str, local_p: Path) -> None:
+    exe = _colab_bin()
+    local_p.parent.mkdir(parents=True, exist_ok=True)
+    last_err = ""
+    for attempt in range(3):
+        r = subprocess.run([exe, "download", "-s", session, remote_p, str(local_p)], capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        last_err = f"{r.stdout} {r.stderr}".strip()
+        time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"colab download failed ({remote_p} -> {local_p}): {last_err}")
+
+
+def colab_upload_large_verified(session: str, local_file: Path, remote_dest: str, tag: str) -> tuple[float, int]:
+    """Gzip-1 stream + 20MB 4-way parallel chunk upload with exact unwrapped SHA-256 verification on Colab."""
+    t0 = time.perf_counter()
+    raw_sha = compute_file_sha256(local_file)
+    tmp_d = Path(tempfile.mkdtemp(prefix=f"diloco_up_{tag}_"))
+    wire_bytes = 0
+    try:
+        gz_path = tmp_d / "payload.gz"
+        with open(local_file, "rb") as f_in, gzip.open(gz_path, "wb", compresslevel=1) as f_out:
+            shutil.copyfileobj(f_in, f_out, length=4 * 1024 * 1024)
+        wire_bytes = int(gz_path.stat().st_size)
+        subprocess.run(["split", "-b", "20m", str(gz_path), str(tmp_d / "part_")], check=True)
+        gz_path.unlink(missing_ok=True)
+        parts = sorted(tmp_d.glob("part_*"))
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(colab_upload_small, session, p, f"/content/.{tag}_{p.name}") for p in parts]
+            for f in as_completed(futs):
+                f.result()
+    finally:
+        shutil.rmtree(tmp_d, ignore_errors=True)
+
+    reassemble = f"""
+import glob, gzip, hashlib, os, shutil
+from pathlib import Path
+dest = Path({remote_dest!r})
+dest.parent.mkdir(parents=True, exist_ok=True)
+parts = sorted(glob.glob("/content/.{tag}_part_*"))
+gz_tmp = dest.parent / f".{{dest.name}}.tmp.gz"
+raw_tmp = dest.parent / f".{{dest.name}}.tmp"
+with open(gz_tmp, "wb") as out_gz:
+    for p in parts:
+        with open(p, "rb") as in_p:
+            shutil.copyfileobj(in_p, out_gz, length=4 * 1024 * 1024)
+        os.remove(p)
+h = hashlib.sha256()
+with gzip.open(gz_tmp, "rb") as f_in, open(raw_tmp, "wb") as f_out:
+    while True:
+        b = f_in.read(4 * 1024 * 1024)
+        if not b:
+            break
+        h.update(b)
+        f_out.write(b)
+gz_tmp.unlink(missing_ok=True)
+assert h.hexdigest() == {raw_sha!r}, f"Remote SHA-256 mismatch: {{h.hexdigest()}} != {raw_sha!r}"
+os.replace(raw_tmp, dest)
+print("UPLOAD_VERIFIED", dest.stat().st_size)
+"""
+    rv = colab_exec(session, reassemble, timeout=300)
+    if rv.returncode != 0:
+        raise RuntimeError(f"Remote unpack/verify failed for {remote_dest}: {rv.stdout} {rv.stderr}")
+    return time.perf_counter() - t0, wire_bytes
+
+
+def colab_download_large_verified(session: str, remote_src: str, local_dest: Path, tag: str) -> tuple[float, int]:
+    """Gzip-1 compress + 20MB 4-way parallel chunk download with exact unwrapped SHA-256 verification on Mac."""
+    t0 = time.perf_counter()
+    prep = f"""
+import glob, gzip, hashlib, json, os, shutil, subprocess
+from pathlib import Path
+src = Path({remote_src!r})
+assert src.is_file(), f"Missing remote file {{src}}"
+for old in glob.glob("/content/.dl_{tag}_part_*"):
+    os.remove(old)
+h = hashlib.sha256()
+gz_p = Path("/content/.dl_{tag}.gz")
+with open(src, "rb") as f_in, gzip.open(gz_p, "wb", compresslevel=1) as f_out:
+    while True:
+        b = f_in.read(4 * 1024 * 1024)
+        if not b:
+            break
+        h.update(b)
+        f_out.write(b)
+wire_sz = gz_p.stat().st_size
+subprocess.run(["split", "-b", "20m", str(gz_p), "/content/.dl_{tag}_part_"], check=True)
+gz_p.unlink(missing_ok=True)
+parts = sorted(os.path.basename(p) for p in glob.glob("/content/.dl_{tag}_part_*"))
+print("DL_READY::" + json.dumps({{"raw_sha256": h.hexdigest(), "wire_bytes": wire_sz, "parts": parts}}))
+"""
+    rv = colab_exec(session, prep, timeout=300)
+    if rv.returncode != 0 or "DL_READY::" not in rv.stdout:
+        raise RuntimeError(f"Remote download prep failed for {remote_src}: {rv.stdout} {rv.stderr}")
+    info = json.loads(rv.stdout.split("DL_READY::", 1)[1].splitlines()[0])
+    parts: list[str] = info["parts"]
+    expected_sha: str = info["raw_sha256"]
+    wire_bytes = int(info["wire_bytes"])
+
+    tmp_d = Path(tempfile.mkdtemp(prefix=f"diloco_dl_{tag}_"))
+    try:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(colab_download_small, session, f"/content/{p}", tmp_d / p) for p in parts]
+            for f in as_completed(futs):
+                f.result()
+        gz_local = tmp_d / "payload.gz"
+        with open(gz_local, "wb") as out_gz:
+            for p in parts:
+                with open(tmp_d / p, "rb") as in_p:
+                    shutil.copyfileobj(in_p, out_gz, length=4 * 1024 * 1024)
+        local_dest.parent.mkdir(parents=True, exist_ok=True)
+        raw_tmp = local_dest.parent / f".{local_dest.name}.dl.tmp"
+        h = hashlib.sha256()
+        with gzip.open(gz_local, "rb") as f_in, open(raw_tmp, "wb") as f_out:
+            while True:
+                b = f_in.read(4 * 1024 * 1024)
+                if not b:
+                    break
+                h.update(b)
+                f_out.write(b)
+        if h.hexdigest() != expected_sha:
+            raw_tmp.unlink(missing_ok=True)
+            raise ValueError(f"Downloaded SHA-256 mismatch on {local_dest}: {h.hexdigest()} != {expected_sha}")
+        os.replace(raw_tmp, local_dest)
+    finally:
+        shutil.rmtree(tmp_d, ignore_errors=True)
+        colab_exec(
+            session,
+            f'import glob, os\nfor p in glob.glob("/content/.dl_{tag}_part_*"): os.remove(p)\n',
+            timeout=60,
+        )
+    return time.perf_counter() - t0, wire_bytes
+
+
+# ---------------------------------------------------------------------------
+# Colab Worker VM Staging & Crash-Resilient Provisioning
+# ---------------------------------------------------------------------------
+
+
+def ensure_and_stage_colab_worker(
+    session: str,
+    *,
+    shards_dir: Path,
+    shard1_slice: ShardSlice,
+    try_upgrade_gpu: bool = False,
+) -> str:
+    """Ensure Colab session is active, build `sel2metal` (`CUDA=1`) if missing, and stage Shard 1."""
+    exe = _colab_bin()
+    sess_proc = subprocess.run([exe, "sessions"], capture_output=True, text=True)
+    active_sessions = sess_proc.stdout if sess_proc.returncode == 0 else ""
+
+    if f"[{session}]" not in active_sessions:
+        # Per Phase 0 A3 rule: try A100 -> L4 -> T4 (single clean attempt each, zero retry storms!)
+        allocated = False
+        candidates = (
+            (["A100"], ["L4"], ["H100"], ["T4", "--high-mem"])
+            if try_upgrade_gpu
+            else (["A100"], ["L4"], ["T4", "--high-mem"])
+        )
+        for flags in candidates:
+            cmd = [exe, "new", "-s", session, "-a", flags[0], *flags[1:]]
+            print(f"[colab-stage] Requesting Colab session {session!r} ({' '.join(flags)})...", flush=True)
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode == 0:
+                allocated = True
+                break
+            print(f"[colab-stage] {flags[0]} unavailable ({(r.stderr or r.stdout).strip()[:120]})", flush=True)
+            time.sleep(3.0)
+        if not allocated:
+            raise RuntimeError(f"Could not allocate Colab GPU session {session!r}")
+
+    # Verify or compile `sel2metal` (`CUDA=1`) on the Colab VM
+    check_build = """
+import os, subprocess
+from pathlib import Path
+Path("/content/bbt_diloco/src/models").mkdir(parents=True, exist_ok=True)
+Path("/content/bbt_diloco/bigbabytalk").mkdir(parents=True, exist_ok=True)
+Path("/content/diloco_shards_s1").mkdir(parents=True, exist_ok=True)
+Path("/content/diloco_worker/rounds").mkdir(parents=True, exist_ok=True)
+s2m = Path("/content/sel2metal/build-cuda/sel2metal")
+if not s2m.is_file():
+    subprocess.run(["sudo", "apt-get", "update", "-qq"], check=True)
+    subprocess.run(["sudo", "apt-get", "install", "-y", "-qq", "libopenblas-dev", "liblapack-dev", "zlib1g-dev"], check=True)
+    if not Path("/content/sel2metal").is_dir():
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/tjamescouch/sel2metal.git", "/content/sel2metal"], check=True)
+    if not Path("/content/sel").is_dir():
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/tjamescouch/sel.git", "/content/sel"], check=True)
+    subprocess.run(["make", "-C", "/content/sel2metal", "CUDA=1", "-j4", "build-cuda/sel2metal"], check=True)
+info = subprocess.run([str(s2m), "info"], capture_output=True, text=True, check=True).stdout
+has_shard1 = Path("/content/diloco_shards_s1/train.u16.bin").is_file()
+print("COLAB_INFO::" + json.dumps({"info": info, "has_shard1": has_shard1}))
+"""
+    rv = colab_exec(session, "import json\n" + check_build, timeout=900)
+    if rv.returncode != 0 or "COLAB_INFO::" not in rv.stdout:
+        raise RuntimeError(f"Colab VM init failed: {rv.stdout} {rv.stderr}")
+    vm_info = json.loads(rv.stdout.split("COLAB_INFO::", 1)[1].splitlines()[0])
+    gpu_line = next(
+        (ln.strip() for ln in vm_info["info"].splitlines() if "cuda gpu" in ln.lower()),
+        "CUDA GPU",
+    )
+
+    # Sync `bigbabytalk` pure-SEL models + Python package modules onto Colab
+    for sel_f in sorted((REPO_ROOT / "src" / "models").glob("*.sel")):
+        colab_upload_small(session, sel_f, f"/content/bbt_diloco/src/models/{sel_f.name}")
+    for py_f in (
+        "__init__.py",
+        "bpe.py",
+        "checkpoint.py",
+        "corpus.py",
+        "diloco.py",
+        "engine.py",
+        "memorization.py",
+        "metal.py",
+        "models.py",
+        "reference.py",
+        "rungs.py",
+        "scaling.py",
+    ):
+        colab_upload_small(session, REPO_ROOT / "bigbabytalk" / py_f, f"/content/bbt_diloco/bigbabytalk/{py_f}")
+
+    # Stage disjoint Shard 1 (`second half` of TinyStories `train.u16.bin`, 32M tokens = 64 MB) if not yet present
+    if not vm_info["has_shard1"]:
+        print("[colab-stage] Uploading disjoint Shard 1 slice (32M tokens from 2nd half of TinyStories)...", flush=True)
+        mm = np.memmap(shards_dir / "train.u16.bin", dtype=np.uint16, mode="r")
+        s_tok = int(shard1_slice.start_token)
+        e_tok = min(int(shard1_slice.end_token), s_tok + 32_000_000)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            s1_bin = td_p / "train.u16.bin"
+            np.asarray(mm[s_tok:e_tok], dtype=np.uint16).tofile(s1_bin)
+            colab_upload_large_verified(session, s1_bin, "/content/diloco_shards_s1/train.u16.bin", "shard1_u16")
+            meta = json.loads((shards_dir / "corpus.meta.json").read_text(encoding="utf-8"))
+            meta["train_tokens"] = int(e_tok - s_tok)
+            s1_meta = td_p / "corpus.meta.json"
+            s1_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            colab_upload_small(session, s1_meta, "/content/diloco_shards_s1/corpus.meta.json")
+        colab_upload_small(session, shards_dir / "hold.u16.bin", "/content/diloco_shards_s1/hold.u16.bin")
+        colab_upload_small(session, shards_dir / "bpe.json", "/content/diloco_shards_s1/bpe.json")
+
+    return gpu_line
+
+
+def execute_remote_colab_worker_round(
+    session: str,
+    *,
+    local_round_dir: Path,
+    rung_name: str,
+    wire_dtype: str,
+    cuda_backend: str,
+    worker_seed: int,
+    shards_dir: Path,
+    shard1_slice: ShardSlice,
+) -> dict[str, Any]:
+    """Sync Round `t` weights Mac -> Colab, run `H` steps on `cuda-tc`, sync delta + manifest Colab -> Mac."""
+    spec_obj = json.loads((local_round_dir / "round_spec.json").read_text(encoding="utf-8"))
+    r_num = int(spec_obj["round"])
+    remote_rdir = f"/content/diloco_worker/rounds/round_{r_num:06d}"
+
+    for attempt in range(2):
+        try:
+            colab_exec(
+                session,
+                f'from pathlib import Path\nPath({remote_rdir + "/inbox"!r}).mkdir(parents=True, exist_ok=True)\n',
+                timeout=60,
+            )
+            colab_upload_small(session, local_round_dir / "round_spec.json", f"{remote_rdir}/round_spec.json")
+            ul_to_colab_s, ul_wire_bytes = colab_upload_large_verified(
+                session,
+                local_round_dir / str(spec_obj["shared_weights_file"]),
+                f"{remote_rdir}/{spec_obj['shared_weights_file']}",
+                f"r{r_num:04d}_w",
+            )
+
+            remote_run = f"""
+import json, os, sys
+from pathlib import Path
+os.environ["SEL2METAL"] = "/content/sel2metal/build-cuda/sel2metal"
+sys.path.insert(0, "/content/bbt_diloco")
+from bigbabytalk.corpus import load_sharded_corpus
+from bigbabytalk.diloco import DiLoCoWorker
+from bigbabytalk.rungs import get_rung
+
+corp = load_sharded_corpus(Path("/content/diloco_shards_s1"))
+spec = get_rung({rung_name!r})
+w = DiLoCoWorker(
+    "worker_01",
+    worker_dir=Path("/content/diloco_worker/state"),
+    spec=spec,
+    corpus=corp,
+    shard_stream=corp.open_train(),
+    shard_id=1,
+    backend={cuda_backend!r},
+    model_name="bpe",
+    wire_dtype={wire_dtype!r},
+    seed={int(worker_seed)},
+    binary="/content/sel2metal/build-cuda/sel2metal",
+)
+wm = w.execute_round(Path({remote_rdir!r}))
+print("WORKER01_DONE::" + json.dumps(wm.to_dict()))
+"""
+            rv = colab_exec(session, remote_run, timeout=3600)
+            if rv.returncode != 0 or "WORKER01_DONE::" not in rv.stdout:
+                raise RuntimeError(f"Remote CUDA worker_01 failed: {rv.stdout}\n{rv.stderr}")
+
+            wm_dict = json.loads(rv.stdout.split("WORKER01_DONE::", 1)[1].splitlines()[0])
+            local_inbox = local_round_dir / "inbox"
+            local_inbox.mkdir(parents=True, exist_ok=True)
+            dl_from_colab_s, dl_wire_bytes = colab_download_large_verified(
+                session,
+                f"{remote_rdir}/inbox/{wm_dict['delta_file']}",
+                local_inbox / str(wm_dict["delta_file"]),
+                f"r{r_num:04d}_d1",
+            )
+
+            # Record real network download/upload seconds & compressed wire bytes in worker_01's manifest!
+            wm_dict["download_s"] = round(float(ul_to_colab_s), 3)
+            wm_dict["upload_s"] = round(float(dl_from_colab_s), 3)
+            wm_dict["bytes_downloaded"] = int(ul_wire_bytes)
+            wm_dict["bytes_uploaded"] = int(dl_wire_bytes)
+            _atomic_write_json(local_inbox / "manifest_worker_01.json", wm_dict)
+
+            # Clean remote previous round weights so `/content` disk stays O(1)
+            colab_exec(
+                session,
+                f'import shutil\nshutil.rmtree({remote_rdir!r}, ignore_errors=True)\n',
+                timeout=60,
+            )
+            return wm_dict
+        except Exception as exc:
+            if attempt == 0:
+                print(
+                    f"[colab-recover] Round {r_num} Colab worker hit error ({exc}); re-staging session {session!r} and retrying...",
+                    flush=True,
+                )
+                ensure_and_stage_colab_worker(session, shards_dir=shards_dir, shard1_slice=shard1_slice)
+            else:
+                raise
+    raise RuntimeError("Unreachable")
+
+
+def hot_mirror_big_lily_checkpoint(theta_f64: dict[str, np.ndarray]) -> None:
+    """Atomically mirror the Hub's latest `Big-Lily` weights (`float32` `p::*`) so `chat_big_kid.py` hot-reloads live."""
+    arrays = {f"p::{k}": np.ascontiguousarray(v, dtype=np.float32) for k, v in sorted(theta_f64.items())}
+    for target in HOT_MIRROR_TARGETS:
+        if target.parent.is_dir():
+            _atomic_save_npz(target, arrays, compressed=False)
+
+
+# ---------------------------------------------------------------------------
+# Main Simultaneous Dual-Hardware DiLoCo Orchestrator
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Simultaneous Mac Metal + Colab CUDA DiLoCo on L=512 Big-Lily")
+    ap.add_argument("--session", default="big-lily-uni")
+    ap.add_argument("--shards", default="/Users/jamescouch/dev/bigbabytalk/artifacts/ts_bpe_full")
+    ap.add_argument("--lock", default=str(REPO_ROOT / "configs" / "diloco_lock.json"))
+    ap.add_argument(
+        "--work-dir",
+        default="/Users/jamescouch/dev/bigbabytalk/checkpoints/diloco_big_lily_L512_mixed",
+    )
+    ap.add_argument("--rung", default="BIG_LILY_L512")
+    ap.add_argument("--init-npz", default=str(DEFAULT_INIT_NPZ))
+    ap.add_argument("--H", type=int, default=150, help="Inner AdamW steps per worker per DiLoCo sync round")
+    ap.add_argument("--rounds", type=int, default=24, help="Total outer DiLoCo Nesterov sync rounds to run")
+    ap.add_argument("--eta", type=float, default=0.7)
+    ap.add_argument("--mu", type=float, default=0.9)
+    ap.add_argument("--wire-dtype", default="float16", choices=["float16", "float32"])
+    ap.add_argument("--mac-backend", default="metal-f32")
+    ap.add_argument("--cuda-backend", default="cuda-tc")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--try-upgrade-gpu", action="store_true")
+    args = ap.parse_args(argv)
+
+    shards_dir = Path(args.shards)
+    corp = load_sharded_corpus(shards_dir)
+    verify_locked_holdout(corp, shards_dir, Path(args.lock))
+
+    spec = get_rung(args.rung)
+    Xte, Yte = make_eval_windows(corp.open_hold(), spec.L, max_windows=None, stride=spec.L2)
+    clen = corp.clen_vector
+    dims = spec.sel_data_dims(corp.vocab_size)
+    shapes = param_shapes(**{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
+
+    init_npz = Path(args.init_npz)
+    if not init_npz.is_file() and FALLBACK_INIT_NPZ.is_file():
+        init_npz = FALLBACK_INIT_NPZ
+    print(f"[diloco-L512] Loading warm 104.18M L=512 Big-Lily checkpoint from {init_npz}...", flush=True)
+    init_params = load_params_from_npz(init_npz, shapes)
+
+    train_mm = corp.open_train()
+    shards = build_contiguous_shards(int(train_mm.shape[0]), 2, min_context_L=spec.L)
+    work_dir = Path(args.work_dir)
+    hub_dir = work_dir / "hub"
+    total_steps_per_worker = int(args.rounds) * int(args.H)
+
+    hub = DiLoCoHub(
+        hub_dir,
+        spec=spec,
+        vocab_size=corp.vocab_size,
+        model_name="bpe",
+        num_workers=2,
+        inner_steps_H=args.H,
+        total_steps_per_worker=total_steps_per_worker,
+        eta=args.eta,
+        mu=args.mu,
+        wire_dtype=args.wire_dtype,
+        shards=shards,
+        init_params=init_params,
+        seed=args.seed,
+    )
+    if hub.total_steps_per_worker < total_steps_per_worker:
+        hub.total_steps_per_worker = total_steps_per_worker
+        hub.save_hub_checkpoint()
+
+    mac_worker = DiLoCoWorker(
+        "worker_00",
+        worker_dir=work_dir / "workers" / "worker_00",
+        spec=spec,
+        corpus=corp,
+        shard_stream=train_mm[shards[0].start_token : shards[0].end_token],
+        shard_id=0,
+        backend=args.mac_backend,
+        model_name="bpe",
+        wire_dtype=args.wire_dtype,
+        seed=args.seed,
+        Xte_eval=Xte,
+        Yte_eval=Yte,
+    )
+
+    gpu_desc = ensure_and_stage_colab_worker(
+        args.session,
+        shards_dir=shards_dir,
+        shard1_slice=shards[1],
+        try_upgrade_gpu=args.try_upgrade_gpu,
+    )
+    print(f"[diloco-L512] Colab CUDA Worker 1 ready: {gpu_desc}", flush=True)
+
+    # Measure Round-0 initial holdout nats/char on L=512 (`519` strided windows)
+    ev0 = eval_on_sel2metal(
+        model="bpe",
+        spec=spec,
+        params=hub.theta,
+        Xte=Xte,
+        Yte=Yte,
+        vocab_size=corp.vocab_size,
+        clen=clen,
+        sel2metal_backend=args.mac_backend,
+    )
+    print(
+        f"[diloco-L512 | start round={hub.round}] L=512 holdout full={ev0['loss']:.5f} | "
+        f"strided_tail={ev0['tail_loss']:.5f} nats/char (tok_tail={ev0['tok_tail_loss']:.4f} nats/tok)",
+        flush=True,
+    )
+
+    progress_path = work_dir / "diloco_big_lily_progress.json"
+    progress: dict[str, Any] = (
+        json.loads(progress_path.read_text(encoding="utf-8"))
+        if progress_path.is_file()
+        else {
+            "rung": args.rung,
+            "params": hub.param_count,
+            "context_L": spec.L,
+            "batch_per_worker": spec.batch,
+            "inner_steps_H": args.H,
+            "wire_dtype": args.wire_dtype,
+            "eta": args.eta,
+            "mu": args.mu,
+            "mac_backend": args.mac_backend,
+            "cuda_backend": args.cuda_backend,
+            "cuda_gpu": gpu_desc,
+            "start_full_nats_per_char": ev0["loss"],
+            "start_tail_nats_per_char": ev0["tail_loss"],
+            "rounds": [],
+        }
+    )
+    _atomic_write_json(progress_path, progress)
+
+    t_run0 = time.perf_counter()
+    while hub.round < args.rounds:
+        r_num = hub.round
+        rdir = hub.round_dir(r_num)
+        if not (rdir / "round_spec.json").is_file():
+            hub.publish_round()
+
+        print(
+            f"\n=== [DiLoCo D2-mixed L=512 | Round {r_num + 1}/{args.rounds}] "
+            f"Mac ({args.mac_backend}, Shard 0) || Colab ({args.cuda_backend}, Shard 1), H={args.H} ===",
+            flush=True,
+        )
+        t_round0 = time.perf_counter()
+
+        # Run Worker 0 (Mac Studio Metal) and Worker 1 (Colab CUDA) SIMULTANEOUSLY!
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_mac = pool.submit(mac_worker.execute_round, rdir)
+            fut_cuda = pool.submit(
+                execute_remote_colab_worker_round,
+                args.session,
+                local_round_dir=rdir,
+                rung_name=args.rung,
+                wire_dtype=args.wire_dtype,
+                cuda_backend=args.cuda_backend,
+                worker_seed=args.seed + 10_007,
+                shards_dir=shards_dir,
+                shard1_slice=shards[1],
+            )
+            wm_mac: WorkerManifest = fut_mac.result()
+            wm_cuda: dict[str, Any] = fut_cuda.result()
+
+        # Outer Nesterov step on Hub (`src/models/diloco.sel` on `--backend cpu` in IEEE-754 float64)
+        entry = hub.close_round(preserve_deltas_for_replay=True)
+        hot_mirror_big_lily_checkpoint(hub.theta)
+
+        ev = eval_on_sel2metal(
+            model="bpe",
+            spec=spec,
+            params=hub.theta,
+            Xte=Xte,
+            Yte=Yte,
+            vocab_size=corp.vocab_size,
+            clen=clen,
+            sel2metal_backend=args.mac_backend,
+        )
+        round_wall_s = time.perf_counter() - t_round0
+        cos_val = entry["pairwise_delta_cosines"].get("worker_00_vs_worker_01", 0.0)
+        chars_seen = int(round(hub.total_tokens_seen * corp.chars_per_token))
+
+        rec = {
+            "round": hub.round,
+            "tokens_seen": hub.total_tokens_seen,
+            "chars_seen": chars_seen,
+            "full_nats_per_char": ev["loss"],
+            "strided_tail_nats_per_char": ev["tail_loss"],
+            "tok_tail_nats_per_tok": ev["tok_tail_loss"],
+            "cos_metal_vs_cuda": cos_val,
+            "delta_norm_metal": entry["worker_delta_l2_norms"].get("worker_00", 0.0),
+            "delta_norm_cuda": entry["worker_delta_l2_norms"].get("worker_01", 0.0),
+            "averaged_delta_norm": entry["averaged_delta_l2_norm"],
+            "outer_vel_norm": entry["outer_vel_l2_norm"],
+            "mac_train_s": round(wm_mac.train_s, 2),
+            "cuda_train_s": round(float(wm_cuda["train_s"]), 2),
+            "mac_to_colab_upload_s": round(float(wm_cuda["download_s"]), 2),
+            "colab_to_mac_download_s": round(float(wm_cuda["upload_s"]), 2),
+            "hub_outer_sel_s": round(entry["timing"]["hub_step_s"], 3),
+            "round_wall_s": round(round_wall_s, 2),
+            "wire_bytes_round": int(wm_cuda["bytes_downloaded"] + wm_cuda["bytes_uploaded"]),
+            "cumulative_wall_min": round((time.perf_counter() - t_run0) / 60.0, 2),
+            "theta_f64_sha256": entry["theta_next_f64_sha256"],
+        }
+        progress["rounds"].append(rec)
+        _atomic_write_json(progress_path, progress)
+
+        print(
+            f"[DiLoCo L=512 Round {hub.round}/{args.rounds} DONE in {round_wall_s:.1f}s] "
+            f"+{chars_seen:,} chars | tail={ev['tail_loss']:.5f} nats/char (tok_tail={ev['tok_tail_loss']:.4f}) | "
+            f"cos(Metal,CUDA)={cos_val:.4f} | Mac train={wm_mac.train_s:.1f}s, CUDA train={float(wm_cuda['train_s']):.1f}s, "
+            f"up={float(wm_cuda['download_s']):.1f}s, down={float(wm_cuda['upload_s']):.1f}s "
+            f"({rec['wire_bytes_round']/1e6:.1f} MB wire) | hot-mirrored to chat_big_kid.py!",
+            flush=True,
+        )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

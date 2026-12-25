@@ -85,7 +85,7 @@ class TestSelMutatorAndPureSelLayout(unittest.TestCase):
         src_dir = REPO_ROOT / "src"
         self.assertTrue((src_dir / "models").is_dir())
         files = [p for p in src_dir.rglob("*") if p.is_file() and p.name != ".DS_Store"]
-        self.assertEqual(len(files), 5)
+        self.assertEqual(len(files), 6)
         non_sel = [str(p.relative_to(REPO_ROOT)) for p in files if p.suffix != ".sel"]
         self.assertEqual(non_sel, [], f"Non-.sel files forbidden in src/: {non_sel}")
 
