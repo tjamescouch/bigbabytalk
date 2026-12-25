@@ -25,6 +25,7 @@ import re
 import tempfile
 import time
 from typing import Any, Literal
+import zipfile
 
 import numpy as np
 
@@ -109,9 +110,15 @@ def _atomic_write_json(path: Path, obj: Any) -> None:
 def _atomic_save_npz(path: Path, arrays: dict[str, np.ndarray], *, compressed: bool = False) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.npz"
-    saver = np.savez_compressed if compressed else np.savez
+    comp = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
     with open(tmp, "wb") as fh:
-        saver(fh, **arrays)
+        with zipfile.ZipFile(fh, mode="w", compression=comp, allowZip64=True) as zf:
+            for key, arr in arrays.items():
+                arr_np = np.asarray(arr)
+                contig = arr_np if arr_np.ndim == 0 else np.ascontiguousarray(arr_np)
+                need_z64 = contig.nbytes >= (1 << 31)
+                with zf.open(f"{key}.npy", mode="w", force_zip64=need_z64) as entry:
+                    np.lib.format.write_array(entry, contig)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)

@@ -319,3 +319,89 @@ class BPETokenizer:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         merges = [(int(a), int(b), int(nid)) for a, b, nid in payload["merges"]]
         return cls(vocab_size=int(payload["vocab_size"]), merges=merges)
+
+    def word_start_and_alpha_masks(self) -> tuple[np.ndarray, np.ndarray]:
+        """Classify every BPE token id into `(starts_new_word_or_punct, is_alphabetic_word_piece)`.
+
+        Used by `apply_whole_word_input_dropout` so word dropout ALWAYS masks all contiguous BPE
+        subwords of a dropped English word together (never half a word!) while preserving spaces,
+        newlines, quotes, and target labels `Y` untouched.
+        """
+        starts = np.ones((self.vocab_size,), dtype=bool)
+        is_alpha = np.zeros((self.vocab_size,), dtype=bool)
+        for tid, tb in enumerate(self.token_bytes):
+            s = tb.decode("utf-8", errors="ignore")
+            if not s:
+                continue
+            stripped = s.lstrip(" ")
+            has_lead_space = s.startswith(" ")
+            pure_letters = bool(stripped) and stripped.isalpha()
+            if pure_letters:
+                is_alpha[tid] = True
+                # A pure-letter token WITHOUT a leading space is a mid-word continuation subword!
+                starts[tid] = has_lead_space
+            else:
+                starts[tid] = True
+        return starts, is_alpha
+
+
+def apply_whole_word_input_dropout(
+    X: np.ndarray,
+    token_bytes: list[bytes] | tuple[bytes, ...],
+    *,
+    drop_p: float = 0.08,
+    replacement_token_id: int = 32,  # ASCII `' '` (byte 32) in byte-level BPE
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Asymmetric Whole-Word Input Dropout on `X` (`[batch, L]` or `[T]`), leaving targets `Y` untouched.
+
+    Unlike subword BPE-Dropout (which changes segmentation) or uniform token dropout (which can
+    drop half of a multi-token word and leak the suffix!), this groups contiguous alphabetic BPE
+    subwords into complete words and masks **entire words** in `X` with probability `drop_p` while
+    leaving `Y` 100% clean. Forces attention heads to integrate context across the full sentence
+    rather than memorizing local bigram/trigram transitions.
+    """
+    arr = np.asarray(X)
+    p = float(drop_p)
+    if p <= 0.0 or arr.size == 0:
+        return arr.copy()
+    p = min(0.5, p)
+    gen = rng if rng is not None else np.random.default_rng()
+    v_sz = len(token_bytes)
+
+    is_alpha = np.zeros((v_sz,), dtype=bool)
+    is_cont = np.zeros((v_sz,), dtype=bool)
+    for tid, tb in enumerate(token_bytes):
+        s = tb.decode("utf-8", errors="ignore")
+        if not s:
+            continue
+        stripped = s.lstrip(" ")
+        if stripped and stripped.isalpha():
+            is_alpha[tid] = True
+            if not s.startswith(" "):
+                is_cont[tid] = True
+
+    out = arr.copy()
+    flat_rows = out.reshape(-1, out.shape[-1]) if out.ndim >= 2 else out.reshape(1, -1)
+    rep_id = int(replacement_token_id)
+
+    for row in flat_rows:
+        n = int(row.shape[0])
+        i = 0
+        while i < n:
+            tid = int(row[i])
+            if 0 <= tid < v_sz and is_alpha[tid]:
+                # Span the full multi-token word `[i .. j)`
+                j = i + 1
+                while j < n:
+                    nt = int(row[j])
+                    if 0 <= nt < v_sz and is_cont[nt]:
+                        j += 1
+                    else:
+                        break
+                if gen.random() < p:
+                    row[i:j] = rep_id
+                i = j
+            else:
+                i += 1
+    return out

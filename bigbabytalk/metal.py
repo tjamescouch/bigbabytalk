@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import zipfile
 
 import numpy as np
 
@@ -672,10 +673,14 @@ def build_sel2metal_data(
 
 def _save_npz(path: Path, payload: dict[str, np.ndarray], *, compressed: bool = False) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if compressed:
-        np.savez_compressed(path, **payload)
-    else:
-        np.savez(path, **payload)
+    comp = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
+    with zipfile.ZipFile(path, mode="w", compression=comp, allowZip64=True) as zf:
+        for key, arr in payload.items():
+            arr_np = np.asarray(arr)
+            contig = arr_np if arr_np.ndim == 0 else np.ascontiguousarray(arr_np)
+            need_z64 = contig.nbytes >= (1 << 31)
+            with zf.open(f"{key}.npy", mode="w", force_zip64=need_z64) as entry:
+                np.lib.format.write_array(entry, contig)
     return path
 
 

@@ -65,6 +65,7 @@ from bigbabytalk.procedural_subjects import (
     synthesize_schoolhouse_token_stream,
 )
 from bigbabytalk.rungs import get_rung, param_shapes
+from bigbabytalk.template_grammar import configure_default_grammar_vocab
 from experiments.run_diloco import verify_locked_holdout
 
 DEFAULT_COLAB_BIN = Path(
@@ -573,6 +574,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Lossless Provilkov et al. BPE-Dropout merge-skip rate (e.g. 0.06) during procedural/play encoding (0.0 disables)",
     )
     ap.add_argument(
+        "--word-dropout",
+        type=float,
+        default=0.0,
+        help="Asymmetric whole-word input dropout rate on X (e.g. 0.08) masking full multi-subword words while keeping Y pristine",
+    )
+    ap.add_argument(
+        "--thesaurus-vocab-limit",
+        default="auto",
+        help="Thesaurus dictionary vocabulary budget: 'auto' (scales with --rung brain size), 'full' (all WordNet synsets), integer word cap (e.g. 40), or fraction (e.g. 0.30)",
+    )
+    ap.add_argument(
         "--cuda-round-timeout",
         type=float,
         default=480.0,
@@ -600,6 +612,16 @@ def main(argv: list[str] | None = None) -> int:
     verify_locked_holdout(corp, shards_dir, Path(args.lock))
 
     spec = get_rung(args.rung)
+    vocab_budget = configure_default_grammar_vocab(
+        args.thesaurus_vocab_limit,
+        param_count=spec.param_count(corp.vocab_size),
+    )
+    print(
+        f"[diloco-L{spec.L}] Thesaurus vocabulary budget: mode={vocab_budget.mode} | "
+        f"active={vocab_budget.active_unique_words}/{vocab_budget.full_unique_words} synset words "
+        f"(max_per_synset={vocab_budget.max_per_synset or 'full'})",
+        flush=True,
+    )
     max_ev_win = 8 if spec.L >= 2048 else None
     Xte, Yte = make_eval_windows(corp.open_hold(), spec.L, max_windows=max_ev_win, stride=spec.L2)
     clen = corp.clen_vector
