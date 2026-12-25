@@ -2,7 +2,7 @@
 
 Can heterogeneous machines running completely different [`sel2metal`](https://github.com/tjamescouch/sel2metal) hardware backends—Apple Silicon Metal (`metal-f32`), NVIDIA Tensor Core CUDA (`cuda-tc`), and multi-core macOS Accelerate (`cpu` `float64`)—train **one shared pure-SEL language model**, exchanging weights every $H$ local AdamW steps instead of every step?
 
-This folder reports Phase 0 (cryptographic lock and OpenDiLoCo audit, [`docs/DILOCO.md`](../../docs/DILOCO.md) & [`configs/diloco_lock.json`](../../configs/diloco_lock.json)), Phase 1 (pure-SEL outer Nesterov hardware gate on `A2_1M4`), and Phase 2 (live simultaneous three-backend DiLoCo scaling `104.18M` `Big-Lily` at $L = 512$ and `104.64M` at $L = 1024$ across an M3 Ultra Mac Studio GPU, a remote Google Colab Tesla T4 GPU, and a concurrent 32-core Mac CPU procedural schoolhouse worker).
+This folder reports Phase 0 (cryptographic lock and OpenDiLoCo audit, [`docs/DILOCO.md`](../../docs/DILOCO.md) & [`configs/diloco_lock.json`](../../configs/diloco_lock.json)), Phase 1 (pure-SEL outer Nesterov hardware gate on `A2_1M4`), Phase 2 (live simultaneous three-backend DiLoCo scaling `104.18M` `Big-Lily` at $L = 512$ and `104.64M` at $L = 1024$ across an M3 Ultra Mac Studio GPU, a remote Google Colab Tesla T4 GPU, and a concurrent 32-core Mac CPU procedural schoolhouse worker), and **Phase 3 (promoting `Big-Lily` into `201.94M` `Bigger-Lily` at $NL = 20, L = 2048$ across 24 Mac Studio DiLoCo rounds with damped outer Nesterov momentum, PKWARE `ZIP64` native archives, `43` modern CC0 prose plays, and the 12-subject zero-distillation `TemplateGrammar` schoolhouse)**.
 
 ```math
 \bar{\Delta}^{(t)} \;=\; \sum_{i=1}^{K} w_i \left(\theta^{(t)} - \theta_i^{(t, H_i)}\right),
@@ -82,7 +82,35 @@ Chatting directly with the hot-mirrored checkpoints (zero system prompt) surface
    You (to Big-Lily [Mac-High 104.6M L=1024]) > any time!
    Big-Lily [Mac-High L=1024] > Goodbye, Lily and Tom! See you soon!
    ```
-   Because `"said Lily."` appears *after* the closing quote in storybook prose, a bare opening `"` on Turn 2 leaves the next speaker unconstrained once `Lily` has already spoken on Turn 1, letting TinyStories' `"Lily and Tom"` ensemble prior introduce `Tom` and a third narrator. Moving speaker attribution *before* the utterance in dramatic play format (`James: ...\nMe:` in [`bigbabytalk/procedural_subjects.py`](../../bigbabytalk/procedural_subjects.py)) locks every turn to first-person `Me:` without leaking `"Lily"` into the prompt.
+   Because `"said Lily."` appears *after* the closing quote in storybook prose, a bare opening `"` on Turn 2 leaves the next speaker unconstrained once `Lily` has already spoken on Turn 1, letting TinyStories' `"Lily and Tom"` ensemble prior introduce `Tom` and a third narrator. Moving speaker attribution *before* the utterance on Turn 2+ via native-BPE `Lily said, "` (while keeping Turn 1 a bare opening `"`) locks every turn to first-person `Lily` without untrained colon tokens.
+
+---
+
+## 4. Phase 3: Scaling to `201.94M` `Bigger-Lily` ($NL = 20, L = 2048$), Single-Worker Outer-Nesterov Damping, and 12-Subject Zero-Distillation `TemplateGrammar`
+
+To push past the `15 GB` remote T4 memory ceiling and double both circuit depth and context horizon, [`bigbabytalk/rungs.py`](../../bigbabytalk/rungs.py) and [`bigbabytalk/diloco.py`](../../bigbabytalk/diloco.py) promoted banked Round-14 `Big-Lily` (`104.64M`, $NL = 10, L = 1024$) into **`BIGGER_LILY_210M_L2048` (`201,940,480` exact parameters, $NL = 20, DM = 896, NH = 16, DH = 3584, L = 2048$)** via zero-output interleaved residual blocks (`Wo = 0, W2 = 0, b2 = 0`) and warm-seeded upper positional rows (`P[1024:2048]`), supported by native PKWARE `ZIP64` archive loading in `sel2metal` (`3.23 GB` `float64` hub state) and `8`-window chunked Metal evaluation.
+
+### Single-GPU Outer-Nesterov Gain Overshoot & 24-Round Mac Studio Convergence
+
+Running `--mac-studio-only` (`Worker 0` M3 Ultra Metal GPU + `Worker 1` 32-core Accelerate `float64` CPU specialist, $H = 24$) uncovered a sharp optimizer-regime distinction: canonical DiLoCo outer Nesterov ($\mu = 0.90, \eta = 0.70$) carries a $1/(1 - \mu) = 10\times$ velocity accumulation ($7\times$ steady-state step gain) designed to offset $1/\sqrt{K}$ variance averaging across $K = 8..64$ GPUs, which on a single GPU drove `outer_vel_norm` from `0.713 -> 6.470` by Round 5. Pulling back the `4x` weight overshoot via WiSE-FT interpolation and damping `--mac-studio-only` outer momentum to **$\mu = 0.25, \eta = 0.80$** (`~1.07x` steady-state gain) yielded monotonic loss reduction down to **`0.36856` strided tail nats/char (`0.36263` full-window nats/char)** at Round 24:
+
+| `BIGGER_LILY_210M_L2048` round | New chars seen | Full $L = 2048$ (`nats/c`) | Strided tail $L = 2048$ (`nats/c`) | Outer `\|\|v\|\|` | Held-out OOD subjects (`25.0%` floor) | Per-subject OOD highlights (`float64` length-normalized) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **Start (`Round 0`)** | `0` | `0.70240` | `1.00809` | `0.000` | `55.6%` | `100%` English, Spatial, ToM *(Step-0 parity preserved)* |
+| **Round 1** ($\mu=0.90$) | `0.82M` | `0.56885` | `0.72874` | `0.713` | `50.0%` | Upper `1024..2047` tail cools `-0.279` nats/c in 1 round |
+| **Round 5** *(pre-damp)* | `4.08M` | `0.40755` | `0.42363` | `6.470` | `50.0%` | `7x` single-GPU Nesterov gain buildup detected |
+| **Round 9** ($\mu=0.25, \eta=0.80$) | `7.34M` | `0.39918` | `0.41500` | `1.012` | `53.8%` | WiSE-FT pullback + damped outer velocity |
+| **Round 14** | `11.42M` | `0.37412` | `0.38126` | `0.918` | `57.7%` | Modern CC0 plays (`43` non-archaic prose dramas) blended |
+| **Round 19** | `15.49M` | `0.36592` | `0.37202` | `0.860` | `53.8%` | Smooth decay across all 20 layers |
+| **Round 23** | `18.76M` | `0.36302` | `0.36879` | `0.555` | `57.7%` | `morphosyntax` climbs `0% -> 25% -> 50%` |
+| **Round 24 (`FINAL`)** | **`19.57M`** | **`0.36263`** | **`0.36856`** | **`0.477`** | **`61.5%`** | **`100%` English, Spatial, ToM (`4/4`), Mental Stack (`2/2`); `75%` Morphosyntax (`3/4`); `50%` Clue, Science, SEL** |
+
+### Twelve-Subject Zero-Distillation `TemplateGrammar`, Modern CC0 Plays, & Lossless BPE-Dropout
+
+To guarantee zero synthetic/LLM distillation while preventing template memorization and extending `Bigger-Lily`'s effective context horizon:
+1. **[`bigbabytalk/template_grammar.py`](../../bigbabytalk/template_grammar.py) (`audit_zero_distillation_grammar`)**: Enforces in CI that every utterance non-terminal across all **12 procedural subjects** (`math, spatial, science, history, english, sel_code, tom, morphosyntax, clue, mental_stack, courtroom, charades_nav`) has `>= 4` slot-parameterized syntactic variants (`<= 68`-char max static span, `> 10^{19}` combinations), backed strictly by symbolic Python/`.sel` solvers, `Faker` gender-agreed proper nouns ([`bigbabytalk/faker_entities.py`](../../bigbabytalk/faker_entities.py)), and `4,000+` pre-LLM Princeton WordNet 3.1 synsets.
+2. **Modern-only CC0 play scenes (`10`-turn + unchunked `40`-turn long-horizon windows)**: `is_modern_conversational_play` filters `train`-split Standard Ebooks CC0 drama strictly to `43` modern prose plays (`0` Shakespeare/Restoration/verse/archaic diction), eliminating pre-quote schoolhouse prefix bias (`"No, that SEL..."`) and spanning `~1,100–1,700` contiguous tokens for full-window $L = 2048$ coreference.
+3. **Lossless Provilkov et al. BPE-Dropout (`--bpe-dropout 0.06` in [`bigbabytalk/bpe.py`](../../bigbabytalk/bpe.py))**: Randomly skips BPE merge steps during input encoding while guaranteeing `decode(encode(text, dropout_p=p)) == text` bit-for-bit (zero target misspellings), regularizing subword compositionality.
 
 ## Reproduce
 

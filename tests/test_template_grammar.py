@@ -1,6 +1,7 @@
 import random
 import unittest
 
+from bigbabytalk.bpe import BPETokenizer
 from bigbabytalk.procedural_subjects import (
     ALL_SUBJECTS,
     render_schoolhouse_episode,
@@ -18,8 +19,8 @@ class TestZeroDistillationTemplateGrammar(unittest.TestCase):
         self.assertGreaterEqual(int(report["utterance_rules"]), 32)
         self.assertGreater(float(report["log10_template_combinations"]), 18.0)
 
-    def test_randomized_surface_diversity_and_gender_agreement_across_all_eleven_subjects(self) -> None:
-        self.assertEqual(len(ALL_SUBJECTS), 11)
+    def test_randomized_surface_diversity_and_gender_agreement_across_all_twelve_subjects(self) -> None:
+        self.assertEqual(len(ALL_SUBJECTS), 12)
         rng = random.Random(20261225)
         for subj in ALL_SUBJECTS:
             openings = set()
@@ -37,6 +38,20 @@ class TestZeroDistillationTemplateGrammar(unittest.TestCase):
             # No single static sentence prefix dominates any subject
             self.assertGreaterEqual(len(openings), 6, f"Low question diversity for {subj}: {openings}")
             self.assertGreaterEqual(len(replies), 6, f"Low answer diversity for {subj}: {replies}")
+
+    def test_lossless_bpe_dropout_roundtrip_and_subword_diversity(self) -> None:
+        tok = BPETokenizer.train(
+            "The lantern shone brightly beside the observatory dome in the garden. " * 45,
+            vocab_size=310,
+        )
+        sample = "The lantern shone brightly beside the observatory dome in the garden."
+        variants = {
+            tuple(tok.encode(sample, dropout_p=0.12, rng=random.Random(seed)).tolist())
+            for seed in range(16)
+        }
+        for ids in variants:
+            self.assertEqual(tok.decode(ids), sample)
+        self.assertGreaterEqual(len(variants), 3)
 
 
 if __name__ == "__main__":

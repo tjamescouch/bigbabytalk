@@ -471,6 +471,7 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
                 "clue",
                 "mental_stack",
                 "courtroom",
+                "charades_nav",
             ),
         )
         ok_valid, _ = check_sel_snippet_compiles(
