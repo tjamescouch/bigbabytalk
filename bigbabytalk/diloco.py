@@ -15,6 +15,7 @@ Implements the locked Phase 0-2 DiLoCo architecture (`docs/DILOCO.md`, `configs/
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import gc
 import hashlib
 import json
 import math
@@ -210,6 +211,16 @@ def run_diloco_outer_step_sel(
     vel_vec = flatten_params_f64(vel_f64, shapes)
 
     t0 = time.perf_counter()
+    total_n = int(theta_vec.size)
+    # Chunk into <=64M float64 elements (3 * 64M * 8B = 1.536 GB < Python's 2.0 GiB ZIP64 threshold)
+    # so `src/models/diloco.sel` executes in exact IEEE-754 float64 up to 1B+ parameters.
+    chunk_n = 64_000_000
+    theta_next_vec = np.empty(total_n, dtype=np.float64)
+    vel_next_vec = np.empty(total_n, dtype=np.float64)
+    d_sq_tot = 0.0
+    v_sq_tot = 0.0
+    s_sq_tot = 0.0
+
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         sel_file = DILOCO_SEL_PATH
@@ -217,42 +228,46 @@ def run_diloco_outer_step_sel(
             sel_file = td_p / "diloco_mutant.sel"
             sel_file.write_text(sel_source + "\n", encoding="utf-8")
 
-        in_npz = td_p / "outer_in.npz"
-        out_npz = td_p / "outer_out.npz"
-        _save_npz(
-            in_npz,
-            {
-                "Theta": theta_vec,
-                "Delta": delta_vec,
-                "Vel": vel_vec,
-                "ETA": np.asarray(float(eta), dtype=np.float64),
-                "MU": np.asarray(float(mu), dtype=np.float64),
-            },
-        )
-        _run_sel2metal(
-            [
-                "run",
-                str(sel_file),
-                "theta_next",
-                "vel_next",
-                "delta_sq_norm",
-                "vel_sq_norm",
-                "step_sq_norm",
-                "--data",
-                str(in_npz),
-                "--backend",
-                "cpu",
-                "--out",
-                str(out_npz),
-            ],
-            binary=exe,
-        )
-        with np.load(out_npz, allow_pickle=False) as z:
-            theta_next_vec = np.asarray(z["theta_next"], dtype=np.float64).reshape(-1)
-            vel_next_vec = np.asarray(z["vel_next"], dtype=np.float64).reshape(-1)
-            d_sq = float(np.asarray(z["delta_sq_norm"]).reshape(-1)[0])
-            v_sq = float(np.asarray(z["vel_sq_norm"]).reshape(-1)[0])
-            s_sq = float(np.asarray(z["step_sq_norm"]).reshape(-1)[0])
+        for off in range(0, total_n, chunk_n):
+            end = min(total_n, off + chunk_n)
+            in_npz = td_p / "outer_in.npz"
+            out_npz = td_p / "outer_out.npz"
+            _save_npz(
+                in_npz,
+                {
+                    "Theta": theta_vec[off:end],
+                    "Delta": delta_vec[off:end],
+                    "Vel": vel_vec[off:end],
+                    "ETA": np.asarray(float(eta), dtype=np.float64),
+                    "MU": np.asarray(float(mu), dtype=np.float64),
+                },
+            )
+            _run_sel2metal(
+                [
+                    "run",
+                    str(sel_file),
+                    "theta_next",
+                    "vel_next",
+                    "delta_sq_norm",
+                    "vel_sq_norm",
+                    "step_sq_norm",
+                    "--data",
+                    str(in_npz),
+                    "--backend",
+                    "cpu",
+                    "--out",
+                    str(out_npz),
+                ],
+                binary=exe,
+            )
+            with np.load(out_npz, allow_pickle=False) as z:
+                theta_next_vec[off:end] = np.asarray(z["theta_next"], dtype=np.float64).reshape(-1)
+                vel_next_vec[off:end] = np.asarray(z["vel_next"], dtype=np.float64).reshape(-1)
+                d_sq_tot += float(np.asarray(z["delta_sq_norm"]).reshape(-1)[0])
+                v_sq_tot += float(np.asarray(z["vel_sq_norm"]).reshape(-1)[0])
+                s_sq_tot += float(np.asarray(z["step_sq_norm"]).reshape(-1)[0])
+            in_npz.unlink(missing_ok=True)
+            out_npz.unlink(missing_ok=True)
 
     dt = time.perf_counter() - t0
     theta_next = unflatten_params_f64(theta_next_vec, shapes)
@@ -261,9 +276,9 @@ def run_diloco_outer_step_sel(
         theta_next,
         vel_next,
         OuterStepTelemetry(
-            delta_l2_norm=math.sqrt(max(0.0, d_sq)),
-            vel_l2_norm=math.sqrt(max(0.0, v_sq)),
-            step_l2_norm=math.sqrt(max(0.0, s_sq)),
+            delta_l2_norm=math.sqrt(max(0.0, d_sq_tot)),
+            vel_l2_norm=math.sqrt(max(0.0, v_sq_tot)),
+            step_l2_norm=math.sqrt(max(0.0, s_sq_tot)),
             elapsed_s=dt,
         ),
     )
@@ -379,6 +394,9 @@ class DiLoCoHub:
         init_params: dict[str, np.ndarray] | None = None,
         seed: int = 0,
         max_delta_l2_norm: float | None = None,
+        worker_overrides: dict[str, dict[str, int]] | None = None,
+        aggregation_mode: Literal["token_weighted", "fednova", "norm_bounded_mix"] = "token_weighted",
+        worker_mix_weights: dict[str, float] | None = None,
         sel_outer_source: str | None = None,
         binary: str | Path | None = None,
     ) -> None:
@@ -394,6 +412,9 @@ class DiLoCoHub:
         self.wire_dtype, self._wire_np_dtype = resolve_wire_dtype(wire_dtype)
         self.seed = int(seed)
         self.max_delta_l2_norm = max_delta_l2_norm
+        self.worker_overrides = dict(worker_overrides or {})
+        self.aggregation_mode = aggregation_mode
+        self.worker_mix_weights = dict(worker_mix_weights or {})
         self.sel_outer_source = sel_outer_source
         self.binary = binary
 
@@ -539,16 +560,21 @@ class DiLoCoHub:
         for k in range(self.num_workers):
             wid = f"worker_{k:02d}"
             sh = self.shards[k % len(self.shards)]
+            ov = self.worker_overrides.get(wid, {})
+            w_H = int(ov.get("steps", step_budget))
+            w_batch = int(ov.get("batch_size", self.spec.batch))
+            w_done = self.round * w_H
+            w_horizon = int(ov.get("horizon_steps", max(self.total_steps_per_worker, w_done + w_H)))
             assignments[wid] = {
                 "worker_id": wid,
                 "shard_id": sh.shard_id,
                 "shard_start_token": sh.start_token,
                 "shard_end_token": sh.end_token,
                 "seed": self.seed + k * 10_007,
-                "steps": step_budget,
-                "batch_size": self.spec.batch,
-                "local_step_start": done_steps_per_worker,
-                "horizon_steps": self.total_steps_per_worker,
+                "steps": w_H,
+                "batch_size": w_batch,
+                "local_step_start": w_done,
+                "horizon_steps": w_horizon,
                 "warmup_steps": warmup_per_worker,
             }
 
@@ -665,7 +691,32 @@ class DiLoCoHub:
 
         t_hub0 = time.perf_counter()
         total_round_tokens = sum(wm.tokens for wm, _ in accepted)
-        weights = [float(wm.tokens) / float(total_round_tokens) for wm, _ in accepted]
+        if self.aggregation_mode == "norm_bounded_mix":
+            # Direct convex specialist mixing without FedNova 1/H_i AdamW amplification:
+            # caps any specialist worker's weighted displacement norm to its target share `p_i`
+            # so a narrow synthetic task never hijacks conversational register!
+            raw_p = [
+                float(self.worker_mix_weights.get(wm.worker_id, 1.0 / float(len(accepted))))
+                for wm, _ in accepted
+            ]
+            p_sum = max(1e-12, sum(raw_p))
+            weights = [x / p_sum for x in raw_p]
+        elif self.aggregation_mode == "fednova":
+            # FedNova (Wang et al., NeurIPS 2020) heterogeneous-step normalization:
+            #   delta_bar = tau_eff * sum_i p_i * (delta_i / H_i),  tau_eff = sum_i p_i * H_i
+            raw_p = [
+                float(self.worker_mix_weights.get(wm.worker_id, 1.0 / float(len(accepted))))
+                for wm, _ in accepted
+            ]
+            p_sum = max(1e-12, sum(raw_p))
+            p_norm = [x / p_sum for x in raw_p]
+            tau_eff = sum(p_i * float(wm.steps) for p_i, (wm, _) in zip(p_norm, accepted))
+            weights = [
+                tau_eff * p_i / float(max(1, wm.steps))
+                for p_i, (wm, _) in zip(p_norm, accepted)
+            ]
+        else:
+            weights = [float(wm.tokens) / float(total_round_tokens) for wm, _ in accepted]
 
         # Compute per-worker delta norms and pairwise cosines in float64
         flat_deltas = [flatten_params_f64(df64, self.shapes) for _, df64 in accepted]
@@ -848,8 +899,16 @@ class DiLoCoWorker:
 
         dims = spec.sel_data_dims(corpus.vocab_size)
         self.shapes = param_shapes(**{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
-        self.opt_m: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=np.float64) for k, sh in self.shapes.items()}
-        self.opt_v: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=np.float64) for k, sh in self.shapes.items()}
+        self.param_count = int(sum(math.prod(sh) for sh in self.shapes.values()))
+        # Keep Python np.savez staging archives strictly under Python's 2.0 GiB ZIP64 threshold
+        # (`3 * 104.18M * 4B = 1.25 GB << 2.0 GiB`), while keeping float64 for <=80M f64 parity tests.
+        self._staging_dtype = (
+            np.float32
+            if (self.s2m_backend in ("metal-f32", "cuda-f32", "cuda-tc") or self.param_count > 80_000_000)
+            else np.float64
+        )
+        self.opt_m: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
+        self.opt_v: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
         self.local_step: int = 0
 
         if Xte_eval is not None and Yte_eval is not None:
@@ -872,18 +931,24 @@ class DiLoCoWorker:
             "local_step": np.asarray([self.local_step], dtype=np.int64),
         }
         for k in sorted(self.shapes):
-            arrays[f"m::{k}"] = np.ascontiguousarray(self.opt_m[k], dtype=np.float64)
-            arrays[f"v::{k}"] = np.ascontiguousarray(self.opt_v[k], dtype=np.float64)
+            arrays[f"m::{k}"] = np.ascontiguousarray(self.opt_m[k], dtype=self._staging_dtype)
+            arrays[f"v::{k}"] = np.ascontiguousarray(self.opt_v[k], dtype=self._staging_dtype)
         _atomic_save_npz(self.local_state_path, arrays, compressed=False)
 
     def _load_local_state(self) -> None:
         with np.load(self.local_state_path, allow_pickle=False) as z:
             self.local_step = int(np.asarray(z["local_step"]).reshape(-1)[0])
             for k, sh in self.shapes.items():
-                self.opt_m[k] = np.array(z[f"m::{k}"], dtype=np.float64, copy=True).reshape(sh)
-                self.opt_v[k] = np.array(z[f"v::{k}"], dtype=np.float64, copy=True).reshape(sh)
+                self.opt_m[k] = np.array(z[f"m::{k}"], dtype=self._staging_dtype, copy=True).reshape(sh)
+                self.opt_v[k] = np.array(z[f"v::{k}"], dtype=self._staging_dtype, copy=True).reshape(sh)
 
-    def execute_round(self, round_dir: Path, *, min_lr_ratio: float = 0.1) -> WorkerManifest:
+    def execute_round(
+        self,
+        round_dir: Path,
+        *,
+        min_lr_ratio: float = 0.1,
+        shard_stream_override: np.ndarray | None = None,
+    ) -> WorkerManifest:
         """Download round weights, verify SHA-256, run `H` inner steps on `sel2metal`, upload delta + manifest."""
         round_dir = Path(round_dir)
         t_dl0 = time.perf_counter()
@@ -920,26 +985,30 @@ class DiLoCoWorker:
         worker_seed = int(assign["seed"])
         step_start = self.local_step
 
-        # Slice a 16M-token window from this worker's shard (matching engine.py's O(1)-RAM stream windowing)
+        # Slice a stream window from this worker's shard (cap to 2M tokens at L>=512 to bound host RAM)
         t_tr0 = time.perf_counter()
-        window_cap = 16_000_000
-        n_shard = int(self.shard_stream.shape[0])
+        active_stream = self.shard_stream if shard_stream_override is None else shard_stream_override
+        window_cap = 2_000_000 if self.spec.L >= 512 else 16_000_000
+        n_shard = int(active_stream.shape[0])
         if n_shard > window_cap:
-            stride = 12_000_000
+            stride = max(500_000, (window_cap * 3) // 4)
             max_start = n_shard - window_cap
             n_windows = max(1, (max_start // stride) + 1)
             win_start = min(max_start, ((round_num % n_windows) * stride))
-            stream_slice = np.asarray(self.shard_stream[win_start : win_start + window_cap])
+            stream_slice = np.asarray(active_stream[win_start : win_start + window_cap])
             # Match engine.py chunk_seed rule (`seed` on initial chunk 0, `(seed * 100_003) + slice_idx` after)
             chunk_seed = worker_seed if round_num == 0 else ((worker_seed * 100_003) + round_num)
+        elif shard_stream_override is not None:
+            stream_slice = np.asarray(active_stream)
+            chunk_seed = (worker_seed * 100_003) + round_num
         else:
-            stream_slice = np.asarray(self.shard_stream)
+            stream_slice = np.asarray(active_stream)
             # Note: when stream_slice is unwindowed, sel2metal fast-forwards its minibatch RNG by
             # `opt_step` (`src/solvers.cpp:1428`), so keeping `chunk_seed = worker_seed` guarantees
             # `B1` draws the EXACT same minibatch sequence as unchunked `B0`!
             chunk_seed = worker_seed
 
-        start_f64 = {k: np.asarray(v, dtype=np.float64) for k, v in start_wire_params.items()}
+        start_staged = {k: np.asarray(v, dtype=self._staging_dtype) for k, v in start_wire_params.items()}
         worker_spec = replace(self.spec, batch=batch_size, warmup_steps=warmup_steps)
         via_clause = build_via_clause(
             worker_spec,
@@ -958,7 +1027,7 @@ class DiLoCoWorker:
             Xte=self.Xte_small,
             Yte=self.Yte_small,
             clen=self.corpus.clen_vector,
-            params=start_f64,
+            params=start_staged,
             opt_m=self.opt_m,
             opt_v=self.opt_v,
             opt_step=step_start,
@@ -971,10 +1040,18 @@ class DiLoCoWorker:
         )
 
         first_pname = next(iter(self.shapes))
-        with tempfile.TemporaryDirectory() as td:
+        tmp_parent = self.worker_dir / "staging"
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(tmp_parent)) as td:
             td_p = Path(td)
             in_npz = _save_npz(td_p / "worker_in.npz", payload)
             out_npz = td_p / "worker_out.npz"
+            # Free multi-GB Python staging dictionaries before spawning sel2metal subprocess
+            del payload, start_staged
+            if self.param_count > 80_000_000:
+                self.opt_m.clear()
+                self.opt_v.clear()
+                gc.collect()
             proc = _run_sel2metal(
                 [
                     "run",
@@ -1002,11 +1079,11 @@ class DiLoCoWorker:
                 }
                 if f"fit.opt_m.{first_pname}" in z.files:
                     self.opt_m = {
-                        pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=np.float64).reshape(pshape)
+                        pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=self._staging_dtype).reshape(pshape)
                         for pname, pshape in self.shapes.items()
                     }
                     self.opt_v = {
-                        pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=np.float64).reshape(pshape)
+                        pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=self._staging_dtype).reshape(pshape)
                         for pname, pshape in self.shapes.items()
                     }
 
