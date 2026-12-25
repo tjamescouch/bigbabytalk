@@ -15,11 +15,11 @@ class TestZeroDistillationTemplateGrammar(unittest.TestCase):
     def test_static_zero_distillation_grammar_invariants(self) -> None:
         report = audit_zero_distillation_grammar(DEFAULT_GRAMMAR)
         self.assertTrue(report["ok"], report["violations"])
-        self.assertGreaterEqual(int(report["utterance_rules"]), 30)
-        self.assertGreater(float(report["log10_template_combinations"]), 17.0)
+        self.assertGreaterEqual(int(report["utterance_rules"]), 32)
+        self.assertGreater(float(report["log10_template_combinations"]), 18.0)
 
-    def test_randomized_surface_diversity_and_gender_agreement_across_all_ten_subjects(self) -> None:
-        self.assertEqual(len(ALL_SUBJECTS), 10)
+    def test_randomized_surface_diversity_and_gender_agreement_across_all_eleven_subjects(self) -> None:
+        self.assertEqual(len(ALL_SUBJECTS), 11)
         rng = random.Random(20261225)
         for subj in ALL_SUBJECTS:
             openings = set()

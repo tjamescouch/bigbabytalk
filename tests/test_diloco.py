@@ -470,6 +470,7 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
                 "morphosyntax",
                 "clue",
                 "mental_stack",
+                "courtroom",
             ),
         )
         ok_valid, _ = check_sel_snippet_compiles(
@@ -499,6 +500,7 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             self.assertNotIn("sweeten", decoded)
             self.assertNotIn("Inspector Grey", decoded)
             self.assertNotIn("charting the reef", decoded)
+            self.assertNotIn("conservatory skylight", decoded)
             self.assertNotIn("7 + 8 =", decoded)
 
             blended = synthesize_blended_story_and_subjects_stream(

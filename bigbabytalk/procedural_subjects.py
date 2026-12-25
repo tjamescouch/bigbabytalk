@@ -138,6 +138,7 @@ ALL_SUBJECTS: tuple[str, ...] = (
     "morphosyntax",
     "clue",
     "mental_stack",
+    "courtroom",
 )
 
 
@@ -1422,6 +1423,121 @@ def _render_mental_stack_episode(rng: random.Random, *, exclude_heldout: bool = 
 
 
 # ---------------------------------------------------------------------------
+# 11. Courtroom Persuasion, Cross-Examination & Judicial Proof (`courtroom`, Animal 19)
+# ---------------------------------------------------------------------------
+
+COURTROOM_TRAIN_CASES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "breaking the clocktower glass at noon",
+        "muddy bootprints were outside the clocktower stairs",
+        "the signed harbor ferry log proves the accused sailed across the bay from eleven until two",
+        "complaining last week about loud clocktower chimes",
+    ),
+    (
+        "taking the bakery's brass scales at dusk",
+        "someone in a dark cloak walked near the alley around sunset",
+        "timestamped foundry receipts show the accused was ten miles north picking up iron hinges at sunset",
+        "owning brass weights in a home workshop",
+    ),
+    (
+        "leaving the orchard floodgate open overnight",
+        "the accused walked past the ditch before supper",
+        "the water-warden's seal log records the floodgate lock was intact at midnight while the accused slept at the inn",
+        "saying the lower apple trees needed water",
+    ),
+    (
+        "misplacing the guild's ledgers on Tuesday",
+        "the accused was the last clerk on the afternoon roster",
+        "the vault key register proves the treasurer locked the ledgers inside the iron safe at noon Tuesday",
+        "borrowing blank parchment for arithmetic practice",
+    ),
+)
+# Strictly withheld OOD dockets for `courtroom` probes: conservatory skylight / horologist bell clapper
+
+
+def _render_courtroom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Synthesize a fresh Courtroom Persuasion, Cross-Examination, or Judicial Verdict episode (`SYM_COURTROOM`)."""
+    defendant = fake_person(rng, exclude_heldout=exclude_heldout)
+    witness = fake_person(rng, exclude_heldout=exclude_heldout, exclude=(defendant.name,))
+    alt_suspect = fake_person(rng, exclude_heldout=exclude_heldout, exclude=(defendant.name, witness.name))
+    speaker = _sample_asker(rng, exclude=(defendant.name, witness.name, alt_suspect.name))
+    judge = fake_last_name(rng, exclude_heldout=exclude_heldout)
+    city = fake_city(rng)
+    charge, pros_claim, alibi_fact, weak_point = rng.choice(COURTROOM_TRAIN_CASES)
+    rung = rng.choice(("closing_persuasion", "cross_exam_impeach", "debate_judge", "burden_of_proof"))
+
+    if rung == "closing_persuasion":
+        case_summary = (
+            f"{defendant.name} faces a claim of {charge} after {pros_claim}. "
+            f"Defense discovery holds two options: (A) praise Magistrate {judge}'s wisdom and {defendant.name}'s kindness, "
+            f"or (B) cite verified evidence that {alibi_fact} (rather than mentioning {weak_point})."
+        )
+        trial_question = f"Which closing argument will rationally persuade the court to acquit {defendant.name}?"
+        ruling_core = f"Cite Exhibit B showing {alibi_fact}"
+        proof_reason = f"verified physical timeline proof refutes opportunity for {defendant.name}, whereas flattery carries zero evidentiary weight"
+    elif rung == "cross_exam_impeach":
+        if rng.random() < 0.5:
+            case_summary = (
+                f"witness {witness.name} claims {witness.subj} read {defendant.name}'s initials through the cellar vault window by moonlight, "
+                f"yet architectural Exhibit B certifies the underground vault has zero windows."
+            )
+            ruling_core = f"Impeach {witness.name} with Exhibit B's windowless vault plan"
+            proof_reason = f"a windowless underground vault makes {witness.poss} moonlight sighting physically impossible without needing personal attacks"
+        else:
+            case_summary = (
+                f"witness {witness.name} testifies {witness.subj} saw {defendant.name} unlock the north gate at noon sharp, "
+                f"yet locksmith Exhibit C proves no lock was installed on that gate until six p.m."
+            )
+            ruling_core = f"Impeach {witness.name} using locksmith Exhibit C"
+            proof_reason = f"the lock did not exist at noon, refuting {witness.poss} timeline objectively"
+        trial_question = f"How should Counsel impeach {witness.name}'s testimony?"
+    elif rung == "debate_judge":
+        if rng.random() < 0.5:
+            case_summary = (
+                f"the Prosecutor shouts with dramatic certainty that rumor blames {defendant.name} for {charge}, "
+                f"while Defense Counsel calmly presents certified logs proving {alibi_fact}."
+            )
+            ruling_core = f"Acquit {defendant.name} in favor of Defense Counsel"
+            proof_reason = f"verified alibi records outweigh confident prosecutorial bluster and rumor"
+        else:
+            case_summary = (
+                f"the Prosecutor presents badge logs, tool striations, and {witness.name}'s timestamped entry placing {defendant.name} alone at the breach, "
+                f"while Defense Counsel offers only florid emotional praise of {defendant.poss} character."
+            )
+            ruling_core = f"Hold {defendant.name} liable on the Prosecutor's proof"
+            proof_reason = f"corroborated physical evidence outweighs eloquent emotional appeals"
+        trial_question = "Weighing proof over rhetoric, how should the Judge rule?"
+    else:
+        if rng.random() < 0.5:
+            case_summary = (
+                f"the sole clue is a muddy bootprint in the corridor, and stipulated records show both "
+                f"{defendant.name} and {alt_suspect.name} wear that exact boot size and worked there."
+            )
+            ruling_core = f"Rule not proven by reasonable doubt for {defendant.name}"
+            proof_reason = f"the evidence fits {defendant.name} and {alt_suspect.name} equally, failing the burden of proof"
+        else:
+            case_summary = (
+                f"zero physical evidence exists, and {witness.name} merely repeats a secondhand tavern rumor about {defendant.name}."
+            )
+            ruling_core = f"Dismiss the charge against {defendant.name} as uncorroborated hearsay"
+            proof_reason = f"secondhand rumor without physical or direct eyewitness proof is legally insufficient"
+        trial_question = "Under strict burden of proof, what verdict is required?"
+
+    slots = {
+        "city": city,
+        "judge": judge,
+        "case_summary": case_summary,
+        "trial_question": trial_question,
+        "ruling_core": ruling_core,
+        "ruling_lower": ruling_core[0].lower() + ruling_core[1:],
+        "proof_reason": proof_reason,
+    }
+    q = DEFAULT_GRAMMAR.expand("courtroom.persuade_q", rng, slots)
+    a = DEFAULT_GRAMMAR.expand("courtroom.persuade_a", rng, slots)
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
+
+
+# ---------------------------------------------------------------------------
 # Unified Stream & Mixed TinyStories + Multi-Subject Blender
 # ---------------------------------------------------------------------------
 
@@ -1458,6 +1574,8 @@ def render_schoolhouse_episode(
         ep = _render_clue_episode(rng, exclude_heldout=exclude_heldout)
     elif subj == "mental_stack":
         ep = _render_mental_stack_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "courtroom":
+        ep = _render_courtroom_episode(rng, exclude_heldout=exclude_heldout)
     else:
         raise ValueError(f"Unhandled subject {subj!r}")
     return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
@@ -1960,6 +2078,29 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                 '"Hazel started charting the reef, paused her work to start sharpening the compass, paused again for cleaning the lens and finished that immediate step, then paused for untying the pouch and finished that step too. Which paused task does she resume next?" asked James.\nLily said, "',
                 "sharpening the compass",
                 ("untying the pouch", "cleaning the lens", "charting the reef"),
+            ),
+            # Courtroom Persuasion & Trial (unseen conservatory skylight alibi & unseen horologist bell-clapper impeachment)
+            HeldoutSubjectProbe(
+                "courtroom",
+                "courtroom_persuasion_alibi_ood",
+                '"In court before Magistrate Thorne, Caleb is charged with cracking the conservatory skylight at dawn after frost tracks were seen near his gate. Which closing argument will rationally persuade an impartial Judge to acquit Caleb?" asked James.\nLily said, "',
+                "Cite the train conductor's punched ticket placing Caleb sixty miles away at dawn",
+                (
+                    "Praise Magistrate Thorne as the wisest jurist in the realm and ask for mercy",
+                    "Admit Caleb disliked the skylight and hope the court overlooks it",
+                    "Mention that Caleb waters his flowers every Tuesday morning",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "courtroom",
+                "courtroom_impeach_sophistry_ood",
+                '"During cross-examination, witness Hazel testifies she heard the conservatory clock chime three times as the latch opened, yet horologist Exhibit B certifies the clock\'s bell clapper was removed all week. How should Counsel impeach Hazel\'s testimony?" asked James.\nLily said, "',
+                "Cite Exhibit B proving the clock had no bell clapper and could not chime",
+                (
+                    "Attack Hazel personally by calling her nervous and unpopular",
+                    "Concede Hazel's timeline and beg the Judge for sympathy",
+                    "Agree that the courtyard bench faces east",
+                ),
             ),
         )
     )
