@@ -1056,7 +1056,8 @@ def eval_on_sel2metal(
 
     # Chunk large long-context evaluation sets (e.g. L=2048, NL=20) so a single Metal dispatch never
     # allocates [N_eval, NH, L, L] across hundreds/thousands of windows at once.
-    chunk_cap = max(2, min(64, (1 << 23) // max(1, L * L)))
+    seq_L = int(spec.L) if spec is not None else int(Xte.shape[1])
+    chunk_cap = max(2, min(64, (1 << 23) // max(1, seq_L * seq_L)))
     if variant.name == "bpe" and len(Xte) > chunk_cap and Xtr is None:
         chunk_tgts = tuple(dict.fromkeys((*eval_tgts, "full_chars", "tail_chars")))
         tot_w = 0.0
