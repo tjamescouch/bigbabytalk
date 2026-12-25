@@ -379,6 +379,9 @@ class DiLoCoHub:
         init_params: dict[str, np.ndarray] | None = None,
         seed: int = 0,
         max_delta_l2_norm: float | None = None,
+        worker_overrides: dict[str, dict[str, int]] | None = None,
+        aggregation_mode: Literal["token_weighted", "fednova"] = "token_weighted",
+        worker_mix_weights: dict[str, float] | None = None,
         sel_outer_source: str | None = None,
         binary: str | Path | None = None,
     ) -> None:
@@ -394,6 +397,9 @@ class DiLoCoHub:
         self.wire_dtype, self._wire_np_dtype = resolve_wire_dtype(wire_dtype)
         self.seed = int(seed)
         self.max_delta_l2_norm = max_delta_l2_norm
+        self.worker_overrides = dict(worker_overrides or {})
+        self.aggregation_mode = aggregation_mode
+        self.worker_mix_weights = dict(worker_mix_weights or {})
         self.sel_outer_source = sel_outer_source
         self.binary = binary
 
@@ -539,16 +545,21 @@ class DiLoCoHub:
         for k in range(self.num_workers):
             wid = f"worker_{k:02d}"
             sh = self.shards[k % len(self.shards)]
+            ov = self.worker_overrides.get(wid, {})
+            w_H = int(ov.get("steps", step_budget))
+            w_batch = int(ov.get("batch_size", self.spec.batch))
+            w_done = self.round * w_H
+            w_horizon = int(ov.get("horizon_steps", max(self.total_steps_per_worker, w_done + w_H)))
             assignments[wid] = {
                 "worker_id": wid,
                 "shard_id": sh.shard_id,
                 "shard_start_token": sh.start_token,
                 "shard_end_token": sh.end_token,
                 "seed": self.seed + k * 10_007,
-                "steps": step_budget,
-                "batch_size": self.spec.batch,
-                "local_step_start": done_steps_per_worker,
-                "horizon_steps": self.total_steps_per_worker,
+                "steps": w_H,
+                "batch_size": w_batch,
+                "local_step_start": w_done,
+                "horizon_steps": w_horizon,
                 "warmup_steps": warmup_per_worker,
             }
 
@@ -665,7 +676,22 @@ class DiLoCoHub:
 
         t_hub0 = time.perf_counter()
         total_round_tokens = sum(wm.tokens for wm, _ in accepted)
-        weights = [float(wm.tokens) / float(total_round_tokens) for wm, _ in accepted]
+        if self.aggregation_mode == "fednova":
+            # FedNova (Wang et al., NeurIPS 2020) heterogeneous-step normalization:
+            #   delta_bar = tau_eff * sum_i p_i * (delta_i / H_i),  tau_eff = sum_i p_i * H_i
+            raw_p = [
+                float(self.worker_mix_weights.get(wm.worker_id, 1.0 / float(len(accepted))))
+                for wm, _ in accepted
+            ]
+            p_sum = max(1e-12, sum(raw_p))
+            p_norm = [x / p_sum for x in raw_p]
+            tau_eff = sum(p_i * float(wm.steps) for p_i, (wm, _) in zip(p_norm, accepted))
+            weights = [
+                tau_eff * p_i / float(max(1, wm.steps))
+                for p_i, (wm, _) in zip(p_norm, accepted)
+            ]
+        else:
+            weights = [float(wm.tokens) / float(total_round_tokens) for wm, _ in accepted]
 
         # Compute per-worker delta norms and pairwise cosines in float64
         flat_deltas = [flatten_params_f64(df64, self.shapes) for _, df64 in accepted]
@@ -883,7 +909,13 @@ class DiLoCoWorker:
                 self.opt_m[k] = np.array(z[f"m::{k}"], dtype=np.float64, copy=True).reshape(sh)
                 self.opt_v[k] = np.array(z[f"v::{k}"], dtype=np.float64, copy=True).reshape(sh)
 
-    def execute_round(self, round_dir: Path, *, min_lr_ratio: float = 0.1) -> WorkerManifest:
+    def execute_round(
+        self,
+        round_dir: Path,
+        *,
+        min_lr_ratio: float = 0.1,
+        shard_stream_override: np.ndarray | None = None,
+    ) -> WorkerManifest:
         """Download round weights, verify SHA-256, run `H` inner steps on `sel2metal`, upload delta + manifest."""
         round_dir = Path(round_dir)
         t_dl0 = time.perf_counter()
@@ -920,20 +952,24 @@ class DiLoCoWorker:
         worker_seed = int(assign["seed"])
         step_start = self.local_step
 
-        # Slice a 16M-token window from this worker's shard (matching engine.py's O(1)-RAM stream windowing)
+        # Slice a 16M-token window from this worker's shard (or use an on-the-fly procedural stream!)
         t_tr0 = time.perf_counter()
+        active_stream = self.shard_stream if shard_stream_override is None else shard_stream_override
         window_cap = 16_000_000
-        n_shard = int(self.shard_stream.shape[0])
+        n_shard = int(active_stream.shape[0])
         if n_shard > window_cap:
             stride = 12_000_000
             max_start = n_shard - window_cap
             n_windows = max(1, (max_start // stride) + 1)
             win_start = min(max_start, ((round_num % n_windows) * stride))
-            stream_slice = np.asarray(self.shard_stream[win_start : win_start + window_cap])
+            stream_slice = np.asarray(active_stream[win_start : win_start + window_cap])
             # Match engine.py chunk_seed rule (`seed` on initial chunk 0, `(seed * 100_003) + slice_idx` after)
             chunk_seed = worker_seed if round_num == 0 else ((worker_seed * 100_003) + round_num)
+        elif shard_stream_override is not None:
+            stream_slice = np.asarray(active_stream)
+            chunk_seed = (worker_seed * 100_003) + round_num
         else:
-            stream_slice = np.asarray(self.shard_stream)
+            stream_slice = np.asarray(active_stream)
             # Note: when stream_slice is unwindowed, sel2metal fast-forwards its minibatch RNG by
             # `opt_step` (`src/solvers.cpp:1428`), so keeping `chunk_seed = worker_seed` guarantees
             # `B1` draws the EXACT same minibatch sequence as unchunked `B0`!

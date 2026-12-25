@@ -384,6 +384,67 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             self.assertEqual(entry["accepted_workers"][0]["worker_id"], "worker_00")
             self.assertEqual(len(entry["rejected_workers"]), 1)
 
+    def test_on_the_fly_procedural_math_and_fednova_heterogeneous_worker(self) -> None:
+        from bigbabytalk.procedural_math import (
+            HELDOUT_ARITHMETIC_TRIPLES,
+            evaluate_heldout_arithmetic_accuracy,
+            synthesize_arithmetic_token_stream,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            corp = self._make_tiny_bpe_corpus(td_path)
+            enc = lambda s: corp.encode(s, fallback=" ")
+            s_a = synthesize_arithmetic_token_stream(enc, seed=101, min_tokens=2048, exclude_heldout=True)
+            s_b = synthesize_arithmetic_token_stream(enc, seed=102, min_tokens=2048, exclude_heldout=True)
+            self.assertGreaterEqual(int(s_a.size), 2048)
+            self.assertFalse(np.array_equal(s_a[:256], s_b[:256]))
+            # Verify strictly withheld arithmetic triples never appear verbatim in training text!
+            decoded = corp.decode(s_a.tolist())
+            self.assertNotIn("7 + 8 =", decoded)
+            self.assertNotIn("15 - 8 =", decoded)
+            self.assertGreater(len(HELDOUT_ARITHMETIC_TRIPLES), 10)
+
+            spec = replace(
+                get_rung("tiny"),
+                L=16, DM=16, DK=4, NH=4, DH=32, NL=2, batch=4, warmup_steps=2, target_chars=4096,
+            )
+            shards = build_contiguous_shards(int(corp.open_train().shape[0]), 2, min_context_L=spec.L)
+            hub = DiLoCoHub(
+                td_path / "hub_tri",
+                spec=spec,
+                vocab_size=corp.vocab_size,
+                num_workers=3,
+                inner_steps_H=4,
+                total_steps_per_worker=8,
+                shards=(*shards, shards[0]),
+                seed=5,
+                worker_overrides={"worker_02": {"steps": 2, "batch_size": 2, "horizon_steps": 4}},
+                aggregation_mode="fednova",
+                worker_mix_weights={"worker_00": 0.4, "worker_01": 0.4, "worker_02": 0.2},
+                binary=self.s2m_bin,
+            )
+            train_mm = corp.open_train()
+            w0 = DiLoCoWorker("worker_00", worker_dir=td_path / "w0", spec=spec, corpus=corp, shard_stream=train_mm[shards[0].start_token:shards[0].end_token], shard_id=0, backend="cpu", seed=5, binary=self.s2m_bin)
+            w1 = DiLoCoWorker("worker_01", worker_dir=td_path / "w1", spec=spec, corpus=corp, shard_stream=train_mm[shards[1].start_token:shards[1].end_token], shard_id=1, backend="cpu", seed=10012, binary=self.s2m_bin)
+            w2 = DiLoCoWorker("worker_02", worker_dir=td_path / "w2", spec=spec, corpus=corp, shard_stream=s_a, shard_id=2, backend="cpu", seed=20019, binary=self.s2m_bin)
+
+            rdir = hub.round_dir(0)
+            wm0 = w0.execute_round(rdir)
+            wm1 = w1.execute_round(rdir)
+            wm2 = w2.execute_round(rdir, shard_stream_override=s_b)
+            self.assertEqual(wm0.steps, 4)
+            self.assertEqual(wm1.steps, 4)
+            self.assertEqual(wm2.steps, 2)
+            entry = hub.close_round()
+            self.assertEqual(len(entry["accepted_workers"]), 3)
+            # FedNova tau_eff = 0.4*4 + 0.4*4 + 0.2*2 = 3.6 -> w_2 = 3.6 * 0.2 / 2 = 0.36
+            self.assertAlmostEqual(entry["token_weights"]["worker_02"], 0.36, places=6)
+
+            ev_m = evaluate_heldout_arithmetic_accuracy(hub.theta, enc, L=spec.L)
+            self.assertGreaterEqual(ev_m["accuracy"], 0.0)
+            self.assertLessEqual(ev_m["accuracy"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
