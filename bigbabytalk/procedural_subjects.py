@@ -29,6 +29,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import random
+import re
 import sys
 from typing import Callable
 
@@ -88,34 +89,92 @@ def parse_subjects_arg(raw: str) -> tuple[str, ...]:
 # 1. Grounded Multi-Turn Introductions & Conversational Follow-Ups
 # ---------------------------------------------------------------------------
 
+_PROSE_TURN_RE = re.compile(r'^"(.+?)"\s+(said|asked)\s+([A-Za-z]+)\.\s*$')
+_PLAY_COLON_RE = re.compile(r"^([A-Za-z]+):\s+(.+)$")
+
+
+def format_episode_play_style(prose_episode: str) -> str:
+    """Convert post-quote prose into native-BPE pre-quote speaker attribution (`Lily said, "..."`).
+
+    Keeps Turn-1 user prompts in `"..." asked James.` form (so zero persona name leaks on Turn 1),
+    while moving `Lily said, "` *before* Lily's quote on multi-turn responses—aligning with native
+    TinyStories BPE tokens (`[(664, 'Lily'), (324, ' said'), (44, ','), (314, ' "')]`) and avoiding
+    untrained `Me:` colon tokens that trigger `"SEL..."` / `"Sun..."` completions.
+    """
+    out_lines: list[str] = []
+    lily_turns_seen = 0
+    for raw_ln in prose_episode.strip().splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        m = _PROSE_TURN_RE.match(ln)
+        if m:
+            utterance, verb, speaker = m.group(1), m.group(2), m.group(3)
+            if speaker == "Lily":
+                if lily_turns_seen == 0:
+                    out_lines.append(f'"{utterance}" said Lily.')
+                else:
+                    out_lines.append(f'Lily said, "{utterance}"')
+                lily_turns_seen += 1
+            else:
+                out_lines.append(f'"{utterance}" {verb} {speaker}.')
+            continue
+        mc = _PLAY_COLON_RE.match(ln)
+        if mc:
+            speaker, utterance = mc.group(1), mc.group(2)
+            if speaker in ("Me", "Lily"):
+                if lily_turns_seen == 0:
+                    out_lines.append(f'"{utterance}" said Lily.')
+                else:
+                    out_lines.append(f'Lily said, "{utterance}"')
+                lily_turns_seen += 1
+            else:
+                v = "asked" if utterance.endswith("?") else "said"
+                out_lines.append(f'"{utterance}" {v} {speaker}.')
+            continue
+        out_lines.append(ln)
+    return "\n".join(out_lines) + "\n\n"
+
+
 def _render_grounded_intro_episode(rng: random.Random) -> str:
     speaker = rng.choice(("James", "James", "James", "Clara", "Owen", "Maya", "Leo", "Sam"))
-    if rng.random() < 0.45:
-        # Explicit speaker-vs-self identity & multi-turn `"Do you know my name?" -> "What is it?"` binding
-        pattern = rng.randint(0, 2)
+    if rng.random() < 0.60:
+        # Multi-turn 1-on-1 dyadic play-style persistence (prevents Turn 2+ Tom / 3rd-party narrator drift!)
+        pattern = rng.randint(0, 3)
         if pattern == 0:
             return (
-                f'"Hi Lily!" said {speaker}.\n'
-                f'"Hi! My name is Lily." said Lily.\n'
-                f'"Do you know my name?" asked {speaker}.\n'
-                f'"Yes! Your name is {speaker}, and my name is Lily." said Lily.\n'
-                f'"What is it?" asked {speaker}.\n'
-                f'"Your name is {speaker}!" said Lily.\n\n'
+                f"{speaker}: Hello?\n"
+                f"Me: Hello! I am Lily.\n"
+                f"{speaker}: Hello Lily!\n"
+                f"Me: Hi {speaker}! I am right here with you. What would you like to explore today?\n"
+                f"{speaker}: I thought you were Tom!\n"
+                f"Me: No, Tom is not here—I am Lily, and you are {speaker}!\n"
+                f"{speaker}: Any time!\n"
+                f"Me: Let's try a science puzzle, a map question, or a math riddle next.\n\n"
             )
         if pattern == 1:
             return (
-                f'"My name is {speaker}" said {speaker}.\n'
-                f'"Nice to meet you, {speaker}! My name is Lily." said Lily.\n'
-                f'"You are Lily" said {speaker}.\n'
-                f'"Yes, I am Lily, and you are {speaker}!" said Lily.\n'
-                f'"What is my name?" asked {speaker}.\n'
-                f'"Your name is {speaker}." said Lily.\n\n'
+                f"{speaker}: Hi Lily!\n"
+                f"Me: Hi! My name is Lily.\n"
+                f"{speaker}: Do you know my name?\n"
+                f"Me: Yes! Your name is {speaker}, and my name is Lily.\n"
+                f"{speaker}: What is it?\n"
+                f"Me: Your name is {speaker}!\n\n"
+            )
+        if pattern == 2:
+            return (
+                f"{speaker}: My name is {speaker}\n"
+                f"Me: Nice to meet you, {speaker}! My name is Lily.\n"
+                f"{speaker}: You are Lily\n"
+                f"Me: Yes, I am Lily, and you are {speaker}!\n"
+                f"{speaker}: Who else is in the room with us?\n"
+                f"Me: Nobody else—it is just you and me chatting together.\n\n"
             )
         return (
-            f'"I am {speaker}" said {speaker}.\n'
-            f'"Hello {speaker}! I am Lily. What should we talk about today?" said Lily.\n'
-            f'"Are you {speaker}?" asked {speaker}.\n'
-            f'"No, you are {speaker}, and I am Lily!" said Lily.\n\n'
+            f"{speaker}: I am {speaker}\n"
+            f"Me: Hello {speaker}! I am Lily. What should we talk about today?\n"
+            f"{speaker}: Are you {speaker}?\n"
+            f"Me: No, you are {speaker}, and I am Lily!\n\n"
         )
 
     topic = rng.choice(
@@ -575,25 +634,29 @@ def render_schoolhouse_episode(
     *,
     subjects: tuple[str, ...] = ALL_SUBJECTS,
     exclude_heldout: bool = True,
+    play_style_prob: float = 0.85,
 ) -> str:
-    # 18% grounded multi-turn intro + follow-up Q&A so `"My name is James"` / `"where is ...?"` stay natural
-    if rng.random() < 0.18:
-        return _render_grounded_intro_episode(rng)
+    # 24% grounded multi-turn 1-on-1 dyadic intro + follow-up Q&A so Turn 2+ never spawns Tom/narrator
+    if rng.random() < 0.24:
+        ep = _render_grounded_intro_episode(rng)
+        return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
 
     subj = rng.choice(subjects)
     if subj == "math":
-        return _render_math_or_anchor_episode(rng, exclude_heldout=exclude_heldout)
-    if subj == "spatial":
-        return _render_spatial_episode(rng)
-    if subj == "science":
-        return _render_science_episode(rng, exclude_heldout=exclude_heldout)
-    if subj == "history":
-        return _render_history_episode(rng, exclude_heldout=exclude_heldout)
-    if subj == "english":
-        return _render_english_episode(rng)
-    if subj == "sel_code":
-        return _render_sel_code_episode(rng, exclude_heldout=exclude_heldout)
-    raise ValueError(f"Unhandled subject {subj!r}")
+        ep = _render_math_or_anchor_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "spatial":
+        ep = _render_spatial_episode(rng)
+    elif subj == "science":
+        ep = _render_science_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "history":
+        ep = _render_history_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "english":
+        ep = _render_english_episode(rng)
+    elif subj == "sel_code":
+        ep = _render_sel_code_episode(rng, exclude_heldout=exclude_heldout)
+    else:
+        raise ValueError(f"Unhandled subject {subj!r}")
+    return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
 
 
 def synthesize_schoolhouse_token_stream(

@@ -51,6 +51,39 @@ In [`experiments/run_diloco_big_lily_mixed.py`](../../experiments/run_diloco_big
 
 An important negative finding emerged when combining heterogeneous step budgets ($H_{\text{story}} = 150$ vs. $H_{\text{specialist}} = 24$) under inner AdamW: standard FedNova $1 / H_i$ scaling assumes SGD-like displacement growth ($\|\Delta_i\| \propto H_i$), whereas AdamW normalizes per-step update norms rapidly—so multiplying a narrow specialist worker's delta by $\tau_{\text{eff}} / H_2 \approx 3.2\times$ gave repetitive templates `~46%` of the outer weight step and caused casual greetings to drift into jargon. Switching to **`norm_bounded_mix`** (`8%–10%` CPU specialist share + conversational anchors across six diverse subjects) preserved natural child dialogue while slotting orthogonal subject circuits (`cos = +0.0275`) cleanly into the shared weights, and losslessly extending `posenc0.P` from `(512, 896)` to **`(1024, 896)` (`BIG_LILY_L1024`, `batch = 8` on `15 GB` T4)** immediately began cooling the newly opened `512..1023` tail (`1.90701 -> 1.79853` nats/char in Round 1) with automatic persisted AdamW prefix-moment upgrading across workers.
 
+---
+
+## 3. Verbatim Live REPL Excerpts Across DiLoCo Syncs
+
+Chatting directly with the hot-mirrored checkpoints (zero system prompt) surfaced two concrete behavioral transitions:
+
+1. **Post-Round-1 Tri-Backend Sync (`104.18M`, $L = 512$, `0.4885 -> 0.3708` nats/char — zero repetition loop, zero math-jargon bleed):**
+   ```text
+   You (to Big-Lily [Mac-High 104M]) > Hello
+   Big-Lily [Mac-High] > Hi! I'm Lily. Do you want to play?
+
+   You (to Big-Lily [Mac-High 104M]) > Yes!
+   Big-Lily [Mac-High] > OK, let's go!
+
+   You (to Big-Lily [Mac-High 104M]) > play play play!
+   Big-Lily [Mac-High] > Let's make a big tower with blocks and sticks.
+
+   You (to Big-Lily [Mac-High 104M]) > ok tower!
+   Big-Lily [Mac-High] > No way! That is not fair! You have to share and be nice.
+   ```
+2. **Why Post-Quote Storybook Prose (`"..." said Lily.`) Spawned `Tom` on Turn 2 at $L = 1024$ (`Round 2`) $\rightarrow$ Dramatic Play Format (`James: / Me:`):**
+   ```text
+   You (to Big-Lily [Mac-High 104.6M L=1024]) > Hello?
+   Big-Lily [Mac-High L=1024] > Hello! I am Lily.
+
+   You (to Big-Lily [Mac-High 104.6M L=1024]) > Hello Lily!
+   Big-Lily [Mac-High L=1024] > Hi, I'm Tom and this is my friend.
+
+   You (to Big-Lily [Mac-High 104.6M L=1024]) > any time!
+   Big-Lily [Mac-High L=1024] > Goodbye, Lily and Tom! See you soon!
+   ```
+   Because `"said Lily."` appears *after* the closing quote in storybook prose, a bare opening `"` on Turn 2 leaves the next speaker unconstrained once `Lily` has already spoken on Turn 1, letting TinyStories' `"Lily and Tom"` ensemble prior introduce `Tom` and a third narrator. Moving speaker attribution *before* the utterance in dramatic play format (`James: ...\nMe:` in [`bigbabytalk/procedural_subjects.py`](../../bigbabytalk/procedural_subjects.py)) locks every turn to first-person `Me:` without leaking `"Lily"` into the prompt.
+
 ## Reproduce
 
 ```sh
