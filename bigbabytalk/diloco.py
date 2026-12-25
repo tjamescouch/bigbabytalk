@@ -874,8 +874,16 @@ class DiLoCoWorker:
 
         dims = spec.sel_data_dims(corpus.vocab_size)
         self.shapes = param_shapes(**{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
-        self.opt_m: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=np.float64) for k, sh in self.shapes.items()}
-        self.opt_v: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=np.float64) for k, sh in self.shapes.items()}
+        self.param_count = int(sum(math.prod(sh) for sh in self.shapes.values()))
+        # Keep Python np.savez staging archives strictly under Python's 2.0 GiB ZIP64 threshold
+        # (`3 * 104.18M * 4B = 1.25 GB << 2.0 GiB`), while keeping float64 for <=80M f64 parity tests.
+        self._staging_dtype = (
+            np.float32
+            if (self.s2m_backend in ("metal-f32", "cuda-f32", "cuda-tc") or self.param_count > 80_000_000)
+            else np.float64
+        )
+        self.opt_m: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
+        self.opt_v: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
         self.local_step: int = 0
 
         if Xte_eval is not None and Yte_eval is not None:
@@ -898,16 +906,16 @@ class DiLoCoWorker:
             "local_step": np.asarray([self.local_step], dtype=np.int64),
         }
         for k in sorted(self.shapes):
-            arrays[f"m::{k}"] = np.ascontiguousarray(self.opt_m[k], dtype=np.float64)
-            arrays[f"v::{k}"] = np.ascontiguousarray(self.opt_v[k], dtype=np.float64)
+            arrays[f"m::{k}"] = np.ascontiguousarray(self.opt_m[k], dtype=self._staging_dtype)
+            arrays[f"v::{k}"] = np.ascontiguousarray(self.opt_v[k], dtype=self._staging_dtype)
         _atomic_save_npz(self.local_state_path, arrays, compressed=False)
 
     def _load_local_state(self) -> None:
         with np.load(self.local_state_path, allow_pickle=False) as z:
             self.local_step = int(np.asarray(z["local_step"]).reshape(-1)[0])
             for k, sh in self.shapes.items():
-                self.opt_m[k] = np.array(z[f"m::{k}"], dtype=np.float64, copy=True).reshape(sh)
-                self.opt_v[k] = np.array(z[f"v::{k}"], dtype=np.float64, copy=True).reshape(sh)
+                self.opt_m[k] = np.array(z[f"m::{k}"], dtype=self._staging_dtype, copy=True).reshape(sh)
+                self.opt_v[k] = np.array(z[f"v::{k}"], dtype=self._staging_dtype, copy=True).reshape(sh)
 
     def execute_round(
         self,
@@ -975,7 +983,7 @@ class DiLoCoWorker:
             # `B1` draws the EXACT same minibatch sequence as unchunked `B0`!
             chunk_seed = worker_seed
 
-        start_f64 = {k: np.asarray(v, dtype=np.float64) for k, v in start_wire_params.items()}
+        start_staged = {k: np.asarray(v, dtype=self._staging_dtype) for k, v in start_wire_params.items()}
         worker_spec = replace(self.spec, batch=batch_size, warmup_steps=warmup_steps)
         via_clause = build_via_clause(
             worker_spec,
@@ -994,7 +1002,7 @@ class DiLoCoWorker:
             Xte=self.Xte_small,
             Yte=self.Yte_small,
             clen=self.corpus.clen_vector,
-            params=start_f64,
+            params=start_staged,
             opt_m=self.opt_m,
             opt_v=self.opt_v,
             opt_step=step_start,
@@ -1038,11 +1046,11 @@ class DiLoCoWorker:
                 }
                 if f"fit.opt_m.{first_pname}" in z.files:
                     self.opt_m = {
-                        pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=np.float64).reshape(pshape)
+                        pname: np.asarray(z[f"fit.opt_m.{pname}"], dtype=self._staging_dtype).reshape(pshape)
                         for pname, pshape in self.shapes.items()
                     }
                     self.opt_v = {
-                        pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=np.float64).reshape(pshape)
+                        pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=self._staging_dtype).reshape(pshape)
                         for pname, pshape in self.shapes.items()
                     }
 
