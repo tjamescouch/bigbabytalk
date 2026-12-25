@@ -395,6 +395,8 @@ import json, os, sys
 from pathlib import Path
 os.environ["SEL2METAL"] = "/content/sel2metal/build-cuda/sel2metal"
 sys.path.insert(0, "/content/bbt_diloco")
+for _mod in [k for k in list(sys.modules) if k == "bigbabytalk" or k.startswith("bigbabytalk.")]:
+    sys.modules.pop(_mod, None)
 from bigbabytalk.corpus import load_sharded_corpus
 from bigbabytalk.diloco import DiLoCoWorker
 from bigbabytalk.rungs import get_rung
@@ -516,9 +518,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Run a concurrent 3rd DiLoCo worker on Mac Studio Accelerate CPU (`float64`) learning on-the-fly procedural arithmetic",
     )
     ap.add_argument("--no-cpu-math-worker", dest="enable_cpu_math_worker", action="store_false")
-    ap.add_argument("--cpu-math-H", type=int, default=36, help="Inner steps per round for the Mac CPU procedural arithmetic worker")
+    ap.add_argument("--cpu-math-H", type=int, default=24, help="Inner steps per round for the Mac CPU procedural arithmetic worker")
     ap.add_argument("--cpu-math-batch", type=int, default=4, help="Batch size for the Mac CPU procedural arithmetic worker")
-    ap.add_argument("--cpu-math-mix", type=float, default=0.18, help="FedNova mix share for the Mac CPU procedural arithmetic worker")
+    ap.add_argument("--cpu-math-mix", type=float, default=0.08, help="Convex mix share for the Mac CPU procedural arithmetic worker")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--try-upgrade-gpu", action="store_true")
     args = ap.parse_args(argv)
@@ -555,8 +557,8 @@ def main(argv: list[str] | None = None) -> int:
     worker_mix: dict[str, float] = {}
     agg_mode = "token_weighted"
     if args.enable_cpu_math_worker:
-        agg_mode = "fednova"
-        m_share = min(0.5, max(0.02, float(args.cpu_math_mix)))
+        agg_mode = "norm_bounded_mix"
+        m_share = min(0.25, max(0.02, float(args.cpu_math_mix)))
         story_share = 0.5 * (1.0 - m_share)
         worker_mix = {"worker_00": story_share, "worker_01": story_share, "worker_02": m_share}
         worker_overrides["worker_02"] = {

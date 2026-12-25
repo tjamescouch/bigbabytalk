@@ -87,7 +87,28 @@ def _fmt_n(n: int, use_words: bool) -> str:
     return str(n)
 
 
+CASUAL_CHAT_ANCHORS: tuple[tuple[str, str], ...] = (
+    ("Hi!", "Hi! My name is Lily. Do you want to play outside?"),
+    ("Hello Lily", "Hello! I am happy to see you today. What should we build?"),
+    ("How are you?", "I am doing great! Sam and I were just looking for shiny pebbles by the stream."),
+    ("What is your name?", "My name is Lily."),
+    ("Let's build a fort!", "That sounds fun! We can use pillows and blankets to make a cozy roof."),
+    ("What is in your backpack?", "I packed a lantern, a red apple, and a ball of string for our adventure."),
+    ("Do you want to go to the park?", "Yes! Let's run to the swings and watch the birds in the tall trees."),
+    ("Look at that puppy!", "Aw, the puppy is wagging its tail! Let's be gentle so we don't scare it."),
+    ("Tell me a short story.", "Once upon a time, a brave little squirrel built a tiny boat out of bark and sailed across a quiet pond to share acorns with her friends."),
+    ("Who are your friends?", "Sam is my best friend, and we also play with Maya and Leo in the village."),
+)
+
+
 def _render_one_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    # Keep 55% natural non-math dialogue & mini-stories so `" asked James.\n"` never collapses into
+    # answering casual greetings with math jargon!
+    if rng.random() < 0.55:
+        u_msg, l_msg = rng.choice(CASUAL_CHAT_ANCHORS)
+        verb = rng.choice(("said", "asked")) if u_msg.endswith("?") else "said"
+        return f'"{u_msg}" {verb} James.\n"{l_msg}" said Lily.\n\n'
+
     kind = rng.choice(("add", "add", "sub", "sub", "mul", "div", "compare", "twostep"))
     use_words = rng.random() < 0.42
     item = rng.choice(ITEMS)

@@ -395,7 +395,7 @@ class DiLoCoHub:
         seed: int = 0,
         max_delta_l2_norm: float | None = None,
         worker_overrides: dict[str, dict[str, int]] | None = None,
-        aggregation_mode: Literal["token_weighted", "fednova"] = "token_weighted",
+        aggregation_mode: Literal["token_weighted", "fednova", "norm_bounded_mix"] = "token_weighted",
         worker_mix_weights: dict[str, float] | None = None,
         sel_outer_source: str | None = None,
         binary: str | Path | None = None,
@@ -691,7 +691,17 @@ class DiLoCoHub:
 
         t_hub0 = time.perf_counter()
         total_round_tokens = sum(wm.tokens for wm, _ in accepted)
-        if self.aggregation_mode == "fednova":
+        if self.aggregation_mode == "norm_bounded_mix":
+            # Direct convex specialist mixing without FedNova 1/H_i AdamW amplification:
+            # caps any specialist worker's weighted displacement norm to its target share `p_i`
+            # so a narrow synthetic task never hijacks conversational register!
+            raw_p = [
+                float(self.worker_mix_weights.get(wm.worker_id, 1.0 / float(len(accepted))))
+                for wm, _ in accepted
+            ]
+            p_sum = max(1e-12, sum(raw_p))
+            weights = [x / p_sum for x in raw_p]
+        elif self.aggregation_mode == "fednova":
             # FedNova (Wang et al., NeurIPS 2020) heterogeneous-step normalization:
             #   delta_bar = tau_eff * sum_i p_i * (delta_i / H_i),  tau_eff = sum_i p_i * H_i
             raw_p = [
