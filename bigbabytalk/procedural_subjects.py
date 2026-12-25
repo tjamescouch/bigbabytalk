@@ -784,25 +784,32 @@ def evaluate_heldout_subjects_accuracy(
 ) -> dict[str, object]:
     """Score 4-choice sequence log-likelihood across all 6 unseen subject probes (`25.0%` chance floor)."""
     probes = build_heldout_subject_probes()
-    rows: list[list[int]] = []
-    meta_slices: list[tuple[int, list[int]]] = []
+    raw_seqs: list[tuple[list[int], int, list[int]]] = []
     probe_offsets: list[tuple[int, int]] = []
+    max_needed = 16
 
     for pr in probes:
         p_ids = [int(x) for x in encode_fn(pr.prompt)]
         cands = (pr.correct_continuation, *pr.distractors)
-        start_row = len(rows)
+        start_row = len(raw_seqs)
         for c in cands:
             c_toks = [int(x) for x in encode_fn(c)]
-            seq = (p_ids + c_toks)[-L - 1 :]
-            pad_len = max(0, (L + 1) - len(seq))
-            padded = ([0] * pad_len) + seq
-            rows.append(padded[:L])
-            meta_slices.append((L - len(c_toks), c_toks))
-        probe_offsets.append((start_row, len(rows)))
+            seq = (p_ids + c_toks)[-(L + 1) :]
+            c_eff = c_toks[-max(1, len(seq) - 1) :]
+            start_pos = len(seq) - 1 - len(c_eff)
+            raw_seqs.append((seq[:-1], start_pos, c_eff))
+            max_needed = max(max_needed, len(seq) - 1)
+        probe_offsets.append((start_row, len(raw_seqs)))
+
+    L_eval = min(L, max_needed)
+    rows = [inp[:L_eval] + ([0] * max(0, L_eval - len(inp))) for inp, _, _ in raw_seqs]
+    meta_slices = [(sp, ct) for _, sp, ct in raw_seqs]
+    eval_params = dict(params)
+    if "posenc0.P" in eval_params and eval_params["posenc0.P"].shape[0] > L_eval:
+        eval_params["posenc0.P"] = eval_params["posenc0.P"][:L_eval]
 
     X = np.asarray(rows, dtype=np.int32)
-    all_logits = reference.forward_batch(params, X)  # [N, L, V]
+    all_logits = reference.forward_batch(eval_params, X)  # [N, L_eval, V]
 
     scores: list[float] = []
     for row_idx, (start_pos, c_toks) in enumerate(meta_slices):
