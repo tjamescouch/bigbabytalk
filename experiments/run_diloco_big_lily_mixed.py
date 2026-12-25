@@ -749,17 +749,23 @@ def main(argv: list[str] | None = None) -> int:
                 else None
             )
             wm_mac: WorkerManifest = cached_mac if cached_mac is not None else fut_mac.result()  # type: ignore[union-attr]
-            wm_cuda: dict[str, Any] = (
-                cached_cuda.to_dict() if cached_cuda is not None else fut_cuda.result()  # type: ignore[union-attr]
-            )
             wm_cpu: WorkerManifest | None = (
                 cached_cpu
                 if cached_cpu is not None
                 else (fut_cpu.result() if fut_cpu is not None else None)
             )
+            wm_cuda: dict[str, Any] | None = None
+            if cached_cuda is not None:
+                wm_cuda = cached_cuda.to_dict()
+            elif fut_cuda is not None:
+                try:
+                    wm_cuda = fut_cuda.result()
+                except Exception as cuda_exc:
+                    print(f"[diloco-quorum] Colab worker_01 missed round {r_num} ({cuda_exc}); closing on Mac GPU+CPU quorum!", flush=True)
 
         # Outer Nesterov step on Hub (`src/models/diloco.sel` on `--backend cpu` in IEEE-754 float64)
-        entry = hub.close_round(preserve_deltas_for_replay=True)
+        min_quorum = 2 if cpu_math_worker is not None else 1
+        entry = hub.close_round(quorum=min_quorum, preserve_deltas_for_replay=True)
         hot_mirror_big_lily_checkpoint(hub.theta)
 
         ev = eval_on_sel2metal(
@@ -797,13 +803,13 @@ def main(argv: list[str] | None = None) -> int:
             "averaged_delta_norm": entry["averaged_delta_l2_norm"],
             "outer_vel_norm": entry["outer_vel_l2_norm"],
             "mac_train_s": round(wm_mac.train_s, 2),
-            "cuda_train_s": round(float(wm_cuda["train_s"]), 2),
+            "cuda_train_s": round(float(wm_cuda["train_s"]), 2) if wm_cuda is not None else 0.0,
             "cpu_math_train_s": round(wm_cpu.train_s, 2) if wm_cpu is not None else 0.0,
-            "mac_to_colab_upload_s": round(float(wm_cuda["download_s"]), 2),
-            "colab_to_mac_download_s": round(float(wm_cuda["upload_s"]), 2),
+            "mac_to_colab_upload_s": round(float(wm_cuda["download_s"]), 2) if wm_cuda is not None else 0.0,
+            "colab_to_mac_download_s": round(float(wm_cuda["upload_s"]), 2) if wm_cuda is not None else 0.0,
             "hub_outer_sel_s": round(entry["timing"]["hub_step_s"], 3),
             "round_wall_s": round(round_wall_s, 2),
-            "wire_bytes_round": int(wm_cuda["bytes_downloaded"] + wm_cuda["bytes_uploaded"]),
+            "wire_bytes_round": int(wm_cuda["bytes_downloaded"] + wm_cuda["bytes_uploaded"]) if wm_cuda is not None else 0,
             "cumulative_wall_min": round((time.perf_counter() - t_run0) / 60.0, 2),
             "theta_f64_sha256": entry["theta_next_f64_sha256"],
         }
@@ -811,11 +817,15 @@ def main(argv: list[str] | None = None) -> int:
         _atomic_write_json(progress_path, progress)
 
         cpu_str = f", CPU-Math={wm_cpu.train_s:.1f}s" if wm_cpu is not None else ""
+        cuda_str = (
+            f"CUDA={float(wm_cuda['train_s']):.1f}s, up={float(wm_cuda['download_s']):.1f}s, down={float(wm_cuda['upload_s']):.1f}s"
+            if wm_cuda is not None
+            else "CUDA=quorum-skipped"
+        )
         print(
             f"[DiLoCo L=512 Round {hub.round}/{args.rounds} DONE in {round_wall_s:.1f}s] "
             f"+{chars_seen:,} chars | tail={ev['tail_loss']:.5f} nats/char | OOD_math={math_ev['accuracy']*100:.1f}% | "
-            f"cos(M,C)={cos_mc:.4f} cos(M,Math)={cos_mm:.4f} | MacGPU={wm_mac.train_s:.1f}s, CUDA={float(wm_cuda['train_s']):.1f}s{cpu_str}, "
-            f"up={float(wm_cuda['download_s']):.1f}s, down={float(wm_cuda['upload_s']):.1f}s "
+            f"cos(M,C)={cos_mc:.4f} cos(M,Math)={cos_mm:.4f} | MacGPU={wm_mac.train_s:.1f}s{cpu_str}, {cuda_str} "
             f"({rec['wire_bytes_round']/1e6:.1f} MB wire) | hot-mirrored to chat_big_kid.py!",
             flush=True,
         )
