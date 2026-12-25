@@ -211,6 +211,16 @@ def run_diloco_outer_step_sel(
     vel_vec = flatten_params_f64(vel_f64, shapes)
 
     t0 = time.perf_counter()
+    total_n = int(theta_vec.size)
+    # Chunk into <=64M float64 elements (3 * 64M * 8B = 1.536 GB < Python's 2.0 GiB ZIP64 threshold)
+    # so `src/models/diloco.sel` executes in exact IEEE-754 float64 up to 1B+ parameters.
+    chunk_n = 64_000_000
+    theta_next_vec = np.empty(total_n, dtype=np.float64)
+    vel_next_vec = np.empty(total_n, dtype=np.float64)
+    d_sq_tot = 0.0
+    v_sq_tot = 0.0
+    s_sq_tot = 0.0
+
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         sel_file = DILOCO_SEL_PATH
@@ -218,42 +228,46 @@ def run_diloco_outer_step_sel(
             sel_file = td_p / "diloco_mutant.sel"
             sel_file.write_text(sel_source + "\n", encoding="utf-8")
 
-        in_npz = td_p / "outer_in.npz"
-        out_npz = td_p / "outer_out.npz"
-        _save_npz(
-            in_npz,
-            {
-                "Theta": theta_vec,
-                "Delta": delta_vec,
-                "Vel": vel_vec,
-                "ETA": np.asarray(float(eta), dtype=np.float64),
-                "MU": np.asarray(float(mu), dtype=np.float64),
-            },
-        )
-        _run_sel2metal(
-            [
-                "run",
-                str(sel_file),
-                "theta_next",
-                "vel_next",
-                "delta_sq_norm",
-                "vel_sq_norm",
-                "step_sq_norm",
-                "--data",
-                str(in_npz),
-                "--backend",
-                "cpu",
-                "--out",
-                str(out_npz),
-            ],
-            binary=exe,
-        )
-        with np.load(out_npz, allow_pickle=False) as z:
-            theta_next_vec = np.asarray(z["theta_next"], dtype=np.float64).reshape(-1)
-            vel_next_vec = np.asarray(z["vel_next"], dtype=np.float64).reshape(-1)
-            d_sq = float(np.asarray(z["delta_sq_norm"]).reshape(-1)[0])
-            v_sq = float(np.asarray(z["vel_sq_norm"]).reshape(-1)[0])
-            s_sq = float(np.asarray(z["step_sq_norm"]).reshape(-1)[0])
+        for off in range(0, total_n, chunk_n):
+            end = min(total_n, off + chunk_n)
+            in_npz = td_p / "outer_in.npz"
+            out_npz = td_p / "outer_out.npz"
+            _save_npz(
+                in_npz,
+                {
+                    "Theta": theta_vec[off:end],
+                    "Delta": delta_vec[off:end],
+                    "Vel": vel_vec[off:end],
+                    "ETA": np.asarray(float(eta), dtype=np.float64),
+                    "MU": np.asarray(float(mu), dtype=np.float64),
+                },
+            )
+            _run_sel2metal(
+                [
+                    "run",
+                    str(sel_file),
+                    "theta_next",
+                    "vel_next",
+                    "delta_sq_norm",
+                    "vel_sq_norm",
+                    "step_sq_norm",
+                    "--data",
+                    str(in_npz),
+                    "--backend",
+                    "cpu",
+                    "--out",
+                    str(out_npz),
+                ],
+                binary=exe,
+            )
+            with np.load(out_npz, allow_pickle=False) as z:
+                theta_next_vec[off:end] = np.asarray(z["theta_next"], dtype=np.float64).reshape(-1)
+                vel_next_vec[off:end] = np.asarray(z["vel_next"], dtype=np.float64).reshape(-1)
+                d_sq_tot += float(np.asarray(z["delta_sq_norm"]).reshape(-1)[0])
+                v_sq_tot += float(np.asarray(z["vel_sq_norm"]).reshape(-1)[0])
+                s_sq_tot += float(np.asarray(z["step_sq_norm"]).reshape(-1)[0])
+            in_npz.unlink(missing_ok=True)
+            out_npz.unlink(missing_ok=True)
 
     dt = time.perf_counter() - t0
     theta_next = unflatten_params_f64(theta_next_vec, shapes)
@@ -262,9 +276,9 @@ def run_diloco_outer_step_sel(
         theta_next,
         vel_next,
         OuterStepTelemetry(
-            delta_l2_norm=math.sqrt(max(0.0, d_sq)),
-            vel_l2_norm=math.sqrt(max(0.0, v_sq)),
-            step_l2_norm=math.sqrt(max(0.0, s_sq)),
+            delta_l2_norm=math.sqrt(max(0.0, d_sq_tot)),
+            vel_l2_norm=math.sqrt(max(0.0, v_sq_tot)),
+            step_l2_norm=math.sqrt(max(0.0, s_sq_tot)),
             elapsed_s=dt,
         ),
     )
