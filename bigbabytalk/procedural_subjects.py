@@ -904,8 +904,82 @@ def synthesize_schoolhouse_token_stream(
 
 _CACHED_CC0_PLAY_BLOCKS: dict[str, tuple[str, ...]] = {}
 _ARCHAIC_PLAY_WORDS = frozenset(
-    {"thou", "thee", "thy", "thine", "hath", "doth", "art", "hast", "shalt", "wilt", "dost"}
+    {
+        "thou",
+        "thee",
+        "thy",
+        "thine",
+        "hath",
+        "doth",
+        "art",
+        "hast",
+        "shalt",
+        "wilt",
+        "dost",
+        "wherefore",
+        "methinks",
+        "prithee",
+        "forsooth",
+        "nay",
+        "ere",
+    }
 )
+_EXCLUDED_PREMODERN_PLAY_PREFIXES = (
+    "william-shakespeare_",
+    "christopher-marlowe_",
+    "ben-jonson_",
+    "john-webster_",
+    "john-ford_",
+    "thomas-middleton_",
+    "philip-massinger_",
+    "francis-beaumont_",
+    "john-fletcher_",
+    "roswitha-of-gandersheim_",
+    "zeami-motokiyo_",
+    "aeschylus_",
+    "sophocles_",
+    "euripides_",
+    "aristophanes_",
+    "moliere_",
+    "william-wycherley_",
+    "william-congreve_",
+    "john-gay_",
+    "richard-steele_",
+    "oliver-goldsmith_",
+    "richard-brinsley-sheridan_",
+    "samuel-taylor-coleridge_",
+    "philip-james-bailey_",
+    "george-macdonald_",
+    "henry-van-dyke-jr_",
+)
+
+
+def is_modern_conversational_play(rec) -> bool:
+    """Return True iff `rec` is a modern prose drama (no Shakespeare, classical, or archaic diction)."""
+    slug = getattr(rec, "slug", "") or ""
+    if slug.startswith(_EXCLUDED_PREMODERN_PLAY_PREFIXES):
+        return False
+    total_words = 0
+    archaic_hits = 0
+    verse_turns = 0
+    total_turns = 0
+    for sc in getattr(rec, "scenes", ()):
+        for t in getattr(sc, "turns", ()):
+            total_turns += 1
+            if getattr(t, "is_verse", False):
+                verse_turns += 1
+            for raw_w in t.text.lower().split():
+                total_words += 1
+                if raw_w.strip(".,;:!?\"'()—-") in _ARCHAIC_PLAY_WORDS:
+                    archaic_hits += 1
+    if total_turns == 0 or total_words == 0:
+        return False
+    # Reject plays that are predominantly verse or use Early Modern / archaic pronouns at the play level.
+    if verse_turns / total_turns > 0.15:
+        return False
+    if archaic_hits / total_words > 0.001:
+        return False
+    return True
 
 
 def load_cc0_train_play_blocks(
@@ -913,12 +987,11 @@ def load_cc0_train_play_blocks(
     *,
     split_seed: int = 0,
 ) -> tuple[str, ...]:
-    """Load strictly the `train`-split CC0 Standard Ebooks prose play scenes formatted in native-BPE turns.
+    """Load strictly the `train`-split modern CC0 Standard Ebooks prose play scenes in native-BPE turns.
 
-    - Respects `bigbabytalk.chat._stratified_train_val_test_split` (`seed = 0`) so zero `val` or
-      `test` plays ever enter training.
-    - Filters out `is_verse` speeches and archaic (`thou`/`thee`/`hath`) turns so modern conversational
-      register stays clean.
+    - Respects `bigbabytalk.chat._stratified_train_val_test_split` (`seed = 0`) on the full corpus first
+      so zero `val` or `test` plays ever enter training, then drops Shakespeare, Ancient/Medieval/Restoration/
+      18th-century drama, verse plays, and any play with archaic (`thou`/`thee`/`hath`) diction.
     - Renders Turn 1 with post-quote `"..." said <Speaker>.` and Turn 2+ with pre-quote
       `<Speaker> said, "..."` (`Lily` substituted for Speaker B in 35% of 2-speaker scenes),
       aligning 1-to-1 with `chat_big_kid.py`'s native-BPE multi-turn prompt format.
@@ -957,10 +1030,11 @@ def load_cc0_train_play_blocks(
         return (era, total_c)
 
     tr_plays, _, _ = _stratified_train_val_test_split(usable, _strat_key, n_hold, n_hold, rng_np)
+    modern_tr_plays = [rec for rec in tr_plays if is_modern_conversational_play(rec)]
 
     det_rng = random.Random(f"cc0_plays_native_bpe:{int(split_seed)}")
     rendered: list[str] = []
-    for rec in tr_plays:
+    for rec in modern_tr_plays:
         for sc in rec.scenes:
             # Merge adjacent prose turns by the same speaker; break at verse or archaic turns
             seg: list[tuple[str, str]] = []

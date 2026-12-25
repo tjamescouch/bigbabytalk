@@ -561,6 +561,47 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             self.assertIn("attn3.Wq", p64_2x)
             self.assertIn("ffn3.W2", p64_2x)
 
+            # Verify whole-play Shakespeare & pre-modern exclusion in CC0 plays filter:
+            from types import SimpleNamespace
+            from bigbabytalk.procedural_subjects import is_modern_conversational_play
+
+            shakespeare_prose = SimpleNamespace(
+                slug="william-shakespeare_much-ado-about-nothing",
+                scenes=[
+                    SimpleNamespace(
+                        turns=[
+                            SimpleNamespace(speaker="Benedick", text="I pray you, what is he?", is_verse=False),
+                            SimpleNamespace(speaker="Beatrice", text="Why, he is the prince's jester.", is_verse=False),
+                        ]
+                    )
+                ],
+            )
+            archaic_historical = SimpleNamespace(
+                slug="custom-author_historical-drama",
+                scenes=[
+                    SimpleNamespace(
+                        turns=[
+                            SimpleNamespace(speaker="King", text="Whither dost thou wander ere dawn?", is_verse=False),
+                            SimpleNamespace(speaker="Page", text="I come from the courtyard, sire.", is_verse=False),
+                        ]
+                    )
+                ],
+            )
+            modern_prose = SimpleNamespace(
+                slug="oscar-wilde_the-importance-of-being-earnest",
+                scenes=[
+                    SimpleNamespace(
+                        turns=[
+                            SimpleNamespace(speaker="Algernon", text="Did you hear what I was playing, Lane?", is_verse=False),
+                            SimpleNamespace(speaker="Lane", text="I didn't think it polite to listen, sir.", is_verse=False),
+                        ]
+                    )
+                ],
+            )
+            self.assertFalse(is_modern_conversational_play(shakespeare_prose))
+            self.assertFalse(is_modern_conversational_play(archaic_historical))
+            self.assertTrue(is_modern_conversational_play(modern_prose))
+
 
 if __name__ == "__main__":
     unittest.main()
