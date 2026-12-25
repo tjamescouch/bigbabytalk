@@ -459,7 +459,7 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
 
         self.assertEqual(
             ALL_SUBJECTS,
-            ("math", "spatial", "science", "history", "english", "sel_code", "tom"),
+            ("math", "spatial", "science", "history", "english", "sel_code", "tom", "morphosyntax"),
         )
         ok_valid, _ = check_sel_snippet_compiles(
             "vel_next[i] = MU * Vel[i] + Delta[i]\nsq_norm = +[i] (Delta[i] * Delta[i])"
@@ -484,6 +484,8 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             decoded = corp.decode(s_all.tolist())
             self.assertNotIn("glass observatory", decoded)
             self.assertNotIn("silver telescope", decoded)
+            self.assertNotIn("reindeer", decoded)
+            self.assertNotIn("sweeten", decoded)
             self.assertNotIn("7 + 8 =", decoded)
 
             blended = synthesize_blended_story_and_subjects_stream(

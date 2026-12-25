@@ -73,6 +73,7 @@ ALL_SUBJECTS: tuple[str, ...] = (
     "english",
     "sel_code",
     "tom",
+    "morphosyntax",
 )
 
 
@@ -839,6 +840,263 @@ def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
 
 
 # ---------------------------------------------------------------------------
+# 8. Morphosyntax (`morphosyntax`: Gender, Number, and Part-of-Speech Tracking)
+# ---------------------------------------------------------------------------
+
+MORPH_TRAIN_GENDER_ROLES: tuple[tuple[str, str, str, str], ...] = (
+    ("the niece", "the nephew", "the neighbors", "the gatepost"),
+    ("the aunt", "the uncle", "the cousins", "the wheelbarrow"),
+    ("the sister", "the brother", "the classmates", "the bookshelf"),
+    ("the waitress", "the waiter", "the guests", "the teapot"),
+)
+MORPH_TRAIN_ZERO_PLURALS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("sheep", "in the green meadow", "sleeps", "sleep", "sleeping in the meadow"),
+    ("deer", "by the quiet brook", "drinks", "drink", "drinking by the brook"),
+    ("fish", "under the lily pad", "swims", "swim", "swimming under the lily pad"),
+    ("moose", "near the birch ridge", "stands", "stand", "standing near the birch ridge"),
+)
+MORPH_TRAIN_IT_THEM: tuple[tuple[str, str, str, str], ...] = (
+    ("the silver key", "the dry autumn leaves", "the wooden tray", "Noah"),
+    ("the brass bell", "the sleepy field mice", "the wicker basket", "Maya"),
+    ("the red apple", "the painted wooden geese", "the stone bench", "Leo"),
+    ("the wool mitten", "the smooth white teeth", "the velvet pouch", "Clara"),
+)
+MORPH_TRAIN_ATTRACTION: tuple[tuple[str, str, str, str, str], ...] = (
+    ("basket", "baskets", "ripe cherries", "fresh wool", "waiting by the kitchen door"),
+    ("box", "boxes", "colored chalks", "dry sand", "resting on the low shelf"),
+    ("jar", "jars", "glass marbles", "warm honey", "shining in the morning sun"),
+    ("bundle", "bundles", "pine twigs", "soft hay", "stacked beside the hearth"),
+)
+MORPH_TRAIN_HOMOGRAPHS: tuple[tuple[str, dict[str, str]], ...] = (
+    (
+        "light",
+        {
+            "noun": "The warm light from the hearth filled the cabin.",
+            "verb": "Please light the tall candle before dusk.",
+            "adjective": "Maya carried a light basket of feathers.",
+            "adverb": "Experienced hikers always travel light on steep trails.",
+        },
+    ),
+    (
+        "fast",
+        {
+            "noun": "At sunrise the traveler broke his fast with warm porridge.",
+            "verb": "Some villagers fast from dawn until evening.",
+            "adjective": "A fast pony trotted across the wooden bridge.",
+            "adverb": "Clara ran fast across the snowy courtyard.",
+        },
+    ),
+    (
+        "clean",
+        {
+            "noun": "Give the workbench a thorough clean after painting.",
+            "verb": "Let's clean the muddy boots on the porch.",
+            "adjective": "Noah folded a clean towel into the drawer.",
+            "adverb": "The arrow flew clean through the willow ring.",
+        },
+    ),
+    (
+        "round",
+        {
+            "noun": "The choir sang a cheerful round by the campfire.",
+            "verb": "Watch the sailboat round the rocky point.",
+            "adjective": "Owen rolled a round marble across the floor.",
+            "adverb": "The wooden millwheel spun round all afternoon.",
+        },
+    ),
+)
+MORPH_TRAIN_DERIVATIONS: tuple[tuple[str, str, str, str, dict[str, str]], ...] = (
+    (
+        "quickness",
+        "quicken",
+        "quick",
+        "quickly",
+        {
+            "noun": "The ___ of the little fox surprised the hounds.",
+            "verb": "Drums began to ___ the marchers' lively pace.",
+            "adjective": "Noah gave a ___ wave from the hilltop.",
+            "adverb": "Maya ___ gathered the scattered pages.",
+        },
+    ),
+    (
+        "brightness",
+        "brighten",
+        "bright",
+        "brightly",
+        {
+            "noun": "The ___ of the morning star guided the boat.",
+            "verb": "Fresh daffodils always ___ a rainy kitchen.",
+            "adjective": "Clara hung a ___ lantern above the map.",
+            "adverb": "The hearth embers glowed ___ in the dark.",
+        },
+    ),
+    (
+        "softness",
+        "soften",
+        "soft",
+        "softly",
+        {
+            "noun": "Lily loved the ___ of the new wool blanket.",
+            "verb": "Warm rain will ___ the dry garden soil.",
+            "adjective": "A ___ breeze rustled the orchard leaves.",
+            "adverb": "Owen spoke ___ so the kitten kept sleeping.",
+        },
+    ),
+    (
+        "sharpness",
+        "sharpen",
+        "sharp",
+        "sharply",
+        {
+            "noun": "The ___ of the winter wind made everyone button up.",
+            "verb": "Let's ___ these colored pencils before art class.",
+            "adjective": "Watch out for the ___ thorn on that rosebush.",
+            "adverb": "The trail turned ___ toward the eastern cliff.",
+        },
+    ),
+)
+MORPH_TRAIN_CONTRASTIVE_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("water", "Please water [1] the tomato plants with cool water [2].", "first verb, second noun"),
+    ("paint", "That blue paint [1] will paint [2] the whole garden gate.", "first noun, second verb"),
+    ("fast", "A fast [1] greyhound can sprint remarkably fast [2].", "first adjective, second adverb"),
+    ("clean", "The hoop swung clean [1] past the clean [2] white sail.", "first adverb, second adjective"),
+)
+
+
+def _render_morphosyntax_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Synthesize a fresh programmatic Gender, Number, or Part-of-Speech episode (strictly excluding A15 OOD items)."""
+    _ = exclude_heldout  # Train banks strictly exclude A15 heldout items (heroine/reindeer/well/right/sweetness/brush)
+    rung = rng.choice(
+        (
+            "gender_pronoun_anaphora",
+            "gender_lexical_kinship",
+            "gender_multi_hop_swap",
+            "number_zero_plural_verb",
+            "number_pronoun_it_vs_them",
+            "number_attraction_agreement",
+            "pos_homograph_disambiguation",
+            "pos_derivational_slot",
+            "pos_contrastive_role_pair",
+        )
+    )
+    fem = rng.choice(TOM_TRAIN_FEMALES)
+    mal = rng.choice(TOM_TRAIN_MALES)
+    grp = rng.choice(("the swallows", "the twins", "the musicians", "the bakers"))
+
+    if rung == "gender_pronoun_anaphora":
+        mode = rng.randint(0, 2)
+        if mode == 0:
+            return (
+                f'"{fem} stood beside {mal} near the stone fountain while {grp} practiced nearby. After a moment, she tucked her sketchbook into the canvas bag." said James.\n'
+                f'"I tracked who had the sketchbook." said Lily.\n'
+                f'"Who tucked the sketchbook into the canvas bag?" asked James.\n'
+                f'"{fem}." said Lily.\n\n'
+            )
+        if mode == 1:
+            return (
+                f'"{mal} chatted with {fem} near the stone fountain while {grp} practiced nearby. After a moment, he tucked his sketchbook into the canvas bag." said James.\n'
+                f'"I tracked who had the sketchbook." said Lily.\n'
+                f'"Who tucked the sketchbook into the canvas bag?" asked James.\n'
+                f'"{mal}." said Lily.\n\n'
+            )
+        return (
+            f'"{grp.capitalize()} waved to {fem} and {mal} beside the stone fountain. After a moment, they tucked their sketchbooks into the canvas bag." said James.\n'
+            f'"I tracked who had the sketchbooks." said Lily.\n'
+            f'"Who tucked the sketchbook into the canvas bag?" asked James.\n'
+            f'"{grp}." said Lily.\n\n'
+        )
+
+    if rung == "gender_lexical_kinship":
+        fem_r, mal_r, plr_r, obj_r = rng.choice(MORPH_TRAIN_GENDER_ROLES)
+        if rng.random() < 0.5:
+            return (
+                f'"{fem_r.capitalize()} greeted {mal_r} beside {obj_r} while {plr_r} watched, and then she rang the silver bell." said James.\n'
+                f'"Who rang the silver bell?" asked James.\n'
+                f'"{fem_r}." said Lily.\n\n'
+            )
+        return (
+            f'"{mal_r.capitalize()} greeted {fem_r} beside {obj_r} while {plr_r} watched, and then he rang the silver bell." said James.\n'
+            f'"Who rang the silver bell?" asked James.\n'
+            f'"{mal_r}." said Lily.\n\n'
+        )
+
+    if rung == "gender_multi_hop_swap":
+        item_f, item_m = "the red ribbon", "the wooden flute"
+        if rng.random() < 0.5:
+            return (
+                f'"At first, {fem} held {item_f} and {mal} held {item_m}, while the glass marble stayed in the drawer. Then {fem} traded items with him, and right afterward she set what she was holding onto the bench." said James.\n'
+                f'"What did {fem} set onto the bench?" asked James.\n'
+                f'"{item_m}." said Lily.\n\n'
+            )
+        return (
+            f'"At first, {fem} held {item_f} and {mal} held {item_m}, while the glass marble stayed in the drawer. Then {fem} traded items with him, and right afterward he set what he was holding onto the bench." said James.\n'
+            f'"What did {mal} set onto the bench?" asked James.\n'
+            f'"{item_f}." said Lily.\n\n'
+        )
+
+    if rung == "number_zero_plural_verb":
+        noun, loc, v_sg, v_pl, gerund = rng.choice(MORPH_TRAIN_ZERO_PLURALS)
+        is_sg = rng.random() < 0.5
+        verb = v_sg if is_sg else v_pl
+        ans = f"Exactly one {noun}" if is_sg else f"More than one {noun}"
+        return (
+            f'"Listen closely to the verb agreement: The {noun} {loc} {verb} quietly at dawn." said James.\n'
+            f'"How many {noun} are {gerund}?" asked James.\n'
+            f'"{ans}." said Lily.\n\n'
+        )
+
+    if rung == "number_pronoun_it_vs_them":
+        sg_np, pl_np, cont_np, actor = rng.choice(MORPH_TRAIN_IT_THEM)
+        if rng.random() < 0.5:
+            return (
+                f'"Beside {cont_np} lay {sg_np} and {pl_np}. {actor} picked it up carefully and carried it inside." said James.\n'
+                f'"What did {actor} carry inside when the sentence said \'it\'?" asked James.\n'
+                f'"{sg_np}." said Lily.\n\n'
+            )
+        return (
+            f'"Beside {cont_np} lay {pl_np} and {sg_np}. {actor} picked them up carefully and carried them inside." said James.\n'
+            f'"What did {actor} carry inside when the sentence said \'them\'?" asked James.\n'
+            f'"{pl_np}." said Lily.\n\n'
+        )
+
+    if rung == "number_attraction_agreement":
+        sg_h, pl_h, pl_attr, sg_attr, pred = rng.choice(MORPH_TRAIN_ATTRACTION)
+        if rng.random() < 0.5:
+            return (
+                f'"Fill in the verb that agrees in number with the true subject: \'The {sg_h} of {pl_attr} ___ {pred}.\'" asked James.\n'
+                f'"is." said Lily.\n\n'
+            )
+        return (
+            f'"Fill in the verb that agrees in number with the true subject: \'The {pl_h} of {sg_attr} ___ {pred}.\'" asked James.\n'
+            f'"are." said Lily.\n\n'
+        )
+
+    if rung == "pos_homograph_disambiguation":
+        word, by_pos = rng.choice(MORPH_TRAIN_HOMOGRAPHS)
+        pos = rng.choice(("noun", "verb", "adjective", "adverb"))
+        sent = by_pos[pos]
+        return (
+            f'"Read this sentence: \'{sent}\' What part of speech is the word \'{word}\' in that sentence?" asked James.\n'
+            f'"{pos}." said Lily.\n\n'
+        )
+
+    if rung == "pos_derivational_slot":
+        n_f, v_f, adj_f, adv_f, frames = rng.choice(MORPH_TRAIN_DERIVATIONS)
+        pos = rng.choice(("noun", "verb", "adjective", "adverb"))
+        gold = {"noun": n_f, "verb": v_f, "adjective": adj_f, "adverb": adv_f}[pos]
+        return (
+            f'"Choose the form with the right part of speech to complete this sentence: \'{frames[pos]}\'" asked James.\n'
+            f'"{gold}." said Lily.\n\n'
+        )
+
+    word, sent, gold = rng.choice(MORPH_TRAIN_CONTRASTIVE_PAIRS)
+    return (
+        f'"In the sentence \'{sent}\', the word \'{word}\' appears twice. What are its two parts of speech in order?" asked James.\n'
+        f'"{gold}." said Lily.\n\n'
+    )
+
+
+# ---------------------------------------------------------------------------
 # Unified Stream & Mixed TinyStories + Multi-Subject Blender
 # ---------------------------------------------------------------------------
 
@@ -869,6 +1127,8 @@ def render_schoolhouse_episode(
         ep = _render_sel_code_episode(rng, exclude_heldout=exclude_heldout)
     elif subj == "tom":
         ep = _render_tom_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "morphosyntax":
+        ep = _render_morphosyntax_episode(rng, exclude_heldout=exclude_heldout)
     else:
         raise ValueError(f"Unhandled subject {subj!r}")
     return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
@@ -1312,6 +1572,35 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                     "Yes, I am one hundred percent certain Hazel wrote it",
                     "Shrink is the opposite of grow",
                 ),
+            ),
+            # Morphosyntax (unseen lexical gender `the heroine`/`the hero`, zero-plural `reindeer`, & 4-way homograph `well`)
+            HeldoutSubjectProbe(
+                "morphosyntax",
+                "gender_lexical_kinship_ood",
+                '"The heroine greeted the hero beside the drawbridge while the villagers watched, and then she rang the silver bell." said James.\n"Who rang the silver bell?" asked James.\nLily said, "',
+                "the heroine",
+                ("the hero", "the villagers", "the drawbridge"),
+            ),
+            HeldoutSubjectProbe(
+                "morphosyntax",
+                "number_zero_plural_ood",
+                '"Listen closely to the verb agreement: The reindeer beside the snowy pine graze quietly at dawn." said James.\n"How many reindeer are grazing beside the snowy pine?" asked James.\nLily said, "',
+                "More than one reindeer",
+                ("Exactly one reindeer", "Zero reindeer", "You cannot tell from English grammar"),
+            ),
+            HeldoutSubjectProbe(
+                "morphosyntax",
+                "pos_homograph_well_adverb_ood",
+                '"Read this sentence: \'Hazel played the violin melody remarkably well.\' What part of speech is the word \'well\' in that sentence?" asked James.\nLily said, "',
+                "adverb",
+                ("noun", "verb", "adjective"),
+            ),
+            HeldoutSubjectProbe(
+                "morphosyntax",
+                "pos_derivational_sweet_verb_ood",
+                '"Choose the form with the right part of speech to complete this sentence: \'A spoonful of honey will ___ the herbal tea.\'" asked James.\nLily said, "',
+                "sweeten",
+                ("sweetness", "sweet", "sweetly"),
             ),
         )
     )
