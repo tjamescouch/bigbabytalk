@@ -573,6 +573,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Lossless Provilkov et al. BPE-Dropout merge-skip rate (e.g. 0.06) during procedural/play encoding (0.0 disables)",
     )
     ap.add_argument(
+        "--word-dropout",
+        type=float,
+        default=0.0,
+        help="Asymmetric whole-word input dropout rate on X (e.g. 0.08) masking full multi-subword words while keeping Y pristine",
+    )
+    ap.add_argument(
         "--cuda-round-timeout",
         type=float,
         default=480.0,

@@ -27,6 +27,8 @@ import random
 import re
 from typing import Dict, Mapping, Sequence, Tuple
 
+from bigbabytalk.thesaurus import sample_synonym, synset_synonyms
+
 MAX_STATIC_LITERAL_SPAN: int = 68
 MIN_UTTERANCE_VARIANTS: int = 4
 
@@ -79,12 +81,12 @@ GRAMMAR_RULES: Dict[str, Tuple[str, ...]] = {
         "as",
         "given that",
     ),
-    "_ask_verb": (
-        "asked",
-        "asked",
-        "wondered",
-        "inquired",
-    ),
+    "_ask_verb": synset_synonyms("ask.v.01"),
+    "_reply_verb": synset_synonyms("reply.v.01"),
+    "_explain_verb": synset_synonyms("explain.v.01"),
+    "_clever_adj": synset_synonyms("clever.s.02"),
+    "_careful_adj": synset_synonyms("careful.a.01"),
+    "_bright_adj": synset_synonyms("bright.s.01"),
     "_say_verb": (
         "said",
         "said",
