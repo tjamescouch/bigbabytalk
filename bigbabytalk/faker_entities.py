@@ -8,9 +8,25 @@ evaluation proper nouns when `exclude_heldout=True`.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import random
 import re
-from typing import FrozenSet, Iterable, List, Tuple
+from typing import FrozenSet, Iterable, List, Literal, Tuple
+
+
+@dataclass(frozen=True)
+class PersonEntity:
+    """Gender-typed proper-noun entity guaranteeing strict pronoun agreement (`she/her` vs `he/him`)."""
+
+    name: str
+    gender: Literal["female", "male"]
+    subj: str       # "she" | "he"
+    obj: str        # "her" | "him"
+    poss: str       # "her" | "his"
+    poss_pred: str  # "hers" | "his"
+    refl: str       # "herself" | "himself"
+    Subj: str       # "She" | "He"
+    Poss: str       # "Her" | "His"
 
 try:
     from faker import Faker as _FakerCls
@@ -175,6 +191,26 @@ def fake_male_name(
                 return cand
     pool = [n for n in _FALLBACK_MALES if n not in blocked]
     return rng.choice(pool)
+
+
+def fake_person(
+    rng: random.Random,
+    *,
+    gender: Literal["female", "male", "any"] = "any",
+    exclude_heldout: bool = True,
+    exclude: Iterable[str] = (),
+) -> PersonEntity:
+    """Sample a `PersonEntity` with strictly matching grammatical gender pronouns."""
+    chosen_g: Literal["female", "male"]
+    if gender == "any":
+        chosen_g = "female" if rng.random() < 0.5 else "male"
+    else:
+        chosen_g = gender
+    if chosen_g == "female":
+        nm = fake_female_name(rng, exclude_heldout=exclude_heldout, exclude=exclude)
+        return PersonEntity(nm, "female", "she", "her", "her", "hers", "herself", "She", "Her")
+    nm = fake_male_name(rng, exclude_heldout=exclude_heldout, exclude=exclude)
+    return PersonEntity(nm, "male", "he", "him", "his", "his", "himself", "He", "His")
 
 
 def fake_person_name(
