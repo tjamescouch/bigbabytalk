@@ -687,6 +687,10 @@ def main(argv: list[str] | None = None) -> int:
         aggregation_mode=agg_mode,  # type: ignore[arg-type]
         worker_mix_weights=worker_mix,
     )
+    # Free duplicate 7.55 GB float64 init_params dict immediately once Hub holds canonical theta
+    del init_params
+    import gc
+    gc.collect()
     if hub.total_steps_per_worker < total_steps_per_worker:
         hub.total_steps_per_worker = total_steps_per_worker
         hub.save_hub_checkpoint()

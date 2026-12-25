@@ -307,9 +307,9 @@ LADDER_A: dict[str, RungSpec] = {
         name="BIGGEST_LILY_943M_L2048", stage="DILOCO",
         L=2048, DM=1792, DK=56, NH=32, DH=7168, NL=24,
         lr=3.5e-5, weight_decay=0.05, grad_clip=1.0,
-        batch=2, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=300,
+        batch=1, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=300,
         dtype="f32", predicted_nats=0.250,
-        gate_rule="943.41M L=2048 Biggest-Lily 2x Twin-Head width (DM=1792, NH=32) + NL=24 HyperClone DiLoCo rung (~45 GB Metal working set)",
+        gate_rule="943.41M L=2048 Biggest-Lily 2x Twin-Head width (DM=1792, NH=32) + NL=24 HyperClone DiLoCo rung (batch=1 bounded Metal working set)",
     ),
 }
 
