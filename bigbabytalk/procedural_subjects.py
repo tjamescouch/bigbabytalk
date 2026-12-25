@@ -139,44 +139,51 @@ def format_episode_play_style(prose_episode: str) -> str:
 
 
 def _render_grounded_intro_episode(rng: random.Random) -> str:
-    speaker = rng.choice(("James", "James", "James", "Clara", "Owen", "Maya", "Leo", "Sam"))
-    if rng.random() < 0.60:
-        # Multi-turn 1-on-1 dyadic play-style persistence (prevents Turn 2+ Tom / 3rd-party narrator drift!)
+    speaker = rng.choice(("James", "James", "James", "James", "Clara", "Maya"))
+    feelings = (
+        "I am feeling happy and curious today!",
+        "I feel great and ready to play or solve a puzzle!",
+        "I am doing really well, thank you for asking!",
+        "I feel cheerful and excited to chat with you!",
+    )
+    activities = (
+        "Let's build a tall castle, make up a story, or play a guessing game!",
+        "We could explore the garden, count stars, or try a riddle together!",
+        "I would love to play hide and seek, paint a picture, or read a book!",
+        "Let's invent a game together or talk about how things work!",
+    )
+    if rng.random() < 0.65:
         pattern = rng.randint(0, 3)
         if pattern == 0:
             return (
-                f"{speaker}: Hello?\n"
-                f"Me: Hello! I am Lily.\n"
-                f"{speaker}: Hello Lily!\n"
-                f"Me: Hi {speaker}! I am right here with you. What would you like to explore today?\n"
-                f"{speaker}: I thought you were Tom!\n"
-                f"Me: No, Tom is not here—I am Lily, and you are {speaker}!\n"
-                f"{speaker}: Any time!\n"
-                f"Me: Let's try a science puzzle, a map question, or a math riddle next.\n\n"
+                f'"{rng.choice(("Hello Lily!", "Hi Lily!", "Hey Lily!"))}" said {speaker}.\n'
+                f'"Hi {speaker}! It is really nice to talk with you." said Lily.\n'
+                f'"How are you feeling?" asked {speaker}.\n'
+                f'"{rng.choice(feelings)}" said Lily.\n'
+                f'"What would you like to do?" asked {speaker}.\n'
+                f'"{rng.choice(activities)}" said Lily.\n\n'
             )
         if pattern == 1:
             return (
-                f"{speaker}: Hi Lily!\n"
-                f"Me: Hi! My name is Lily.\n"
-                f"{speaker}: Do you know my name?\n"
-                f"Me: Yes! Your name is {speaker}, and my name is Lily.\n"
-                f"{speaker}: What is it?\n"
-                f"Me: Your name is {speaker}!\n\n"
+                f'"Hello?" asked {speaker}.\n'
+                f'"Hello! My name is Lily." said Lily.\n'
+                f'"No, my name is {speaker}." said {speaker}.\n'
+                f'"Nice to meet you, {speaker}! I am glad we are talking." said Lily.\n'
+                f'"What would you like to do?" asked {speaker}.\n'
+                f'"{rng.choice(activities)}" said Lily.\n\n'
             )
         if pattern == 2:
             return (
-                f"{speaker}: My name is {speaker}\n"
-                f"Me: Nice to meet you, {speaker}! My name is Lily.\n"
-                f"{speaker}: You are Lily\n"
-                f"Me: Yes, I am Lily, and you are {speaker}!\n"
-                f"{speaker}: Who else is in the room with us?\n"
-                f"Me: Nobody else—it is just you and me chatting together.\n\n"
+                f'"Welcome, Lily!" said {speaker}.\n'
+                f'"Thank you, {speaker}! I am happy to be here." said Lily.\n'
+                f'"How are you today?" asked {speaker}.\n'
+                f'"{rng.choice(feelings)}" said Lily.\n\n'
             )
         return (
-            f"{speaker}: I am {speaker}\n"
-            f"Me: Hello {speaker}! I am Lily. What should we talk about today?\n"
-            f"{speaker}: Are you {speaker}?\n"
-            f"Me: No, you are {speaker}, and I am Lily!\n\n"
+            f'"Hi, my name is {speaker}." said {speaker}.\n'
+            f'"Hi {speaker}! My name is Lily." said Lily.\n'
+            f'"Who am I talking with?" asked {speaker}.\n'
+            f'"You are talking with Lily, and your name is {speaker}!" said Lily.\n\n'
         )
 
     topic = rng.choice(
@@ -1107,8 +1114,8 @@ def render_schoolhouse_episode(
     exclude_heldout: bool = True,
     play_style_prob: float = 0.85,
 ) -> str:
-    # 24% grounded multi-turn 1-on-1 dyadic intro + follow-up Q&A so Turn 2+ never spawns Tom/narrator
-    if rng.random() < 0.24:
+    # 4% grounded multi-turn 1-on-1 small-talk (feelings, plans, greetings) alongside 20% modern plays
+    if rng.random() < 0.04:
         ep = _render_grounded_intro_episode(rng)
         return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
 
