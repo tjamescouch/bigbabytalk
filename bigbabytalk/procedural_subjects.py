@@ -89,32 +89,50 @@ def parse_subjects_arg(raw: str) -> tuple[str, ...]:
 # 1. Grounded Multi-Turn Introductions & Conversational Follow-Ups
 # ---------------------------------------------------------------------------
 
-_PROSE_TURN_RE = re.compile(r'^"(.+?)"\s+(?:said|asked)\s+([A-Za-z]+)\.\s*$')
+_PROSE_TURN_RE = re.compile(r'^"(.+?)"\s+(said|asked)\s+([A-Za-z]+)\.\s*$')
+_PLAY_COLON_RE = re.compile(r"^([A-Za-z]+):\s+(.+)$")
 
 
 def format_episode_play_style(prose_episode: str) -> str:
-    """Convert post-quote storybook prose (`"..." said James. / "..." said Lily.`) into pre-utterance dramatic play format (`James: ...\nMe: ...`).
+    """Convert post-quote prose into native-BPE pre-quote speaker attribution (`Lily said, "..."`).
 
-    Using `Me:` (never `Lily:`) as the responder's stage cue eliminates post-quote speaker ambiguity
-    (preventing Turn 2+ third-character drift like `"Hi, I'm Tom"`) while leaking zero persona name
-    tokens into the prompt so `"My name is Lily."` stays 100% weight-baked.
+    Keeps Turn-1 user prompts in `"..." asked James.` form (so zero persona name leaks on Turn 1),
+    while moving `Lily said, "` *before* Lily's quote on multi-turn responses—aligning with native
+    TinyStories BPE tokens (`[(664, 'Lily'), (324, ' said'), (44, ','), (314, ' "')]`) and avoiding
+    untrained `Me:` colon tokens that trigger `"SEL..."` / `"Sun..."` completions.
     """
     out_lines: list[str] = []
+    lily_turns_seen = 0
     for raw_ln in prose_episode.strip().splitlines():
         ln = raw_ln.strip()
         if not ln:
             continue
         m = _PROSE_TURN_RE.match(ln)
         if m:
-            utterance, speaker = m.group(1), m.group(2)
-            tag = "Me" if speaker == "Lily" else speaker
-            out_lines.append(f"{tag}: {utterance}")
-        elif ln.startswith("Question: "):
-            out_lines.append(f"James: {ln[len('Question: '):]}")
-        elif ln.startswith("Answer: "):
-            out_lines.append(f"Me: {ln[len('Answer: '):]}")
-        else:
-            out_lines.append(ln)
+            utterance, verb, speaker = m.group(1), m.group(2), m.group(3)
+            if speaker == "Lily":
+                if lily_turns_seen == 0:
+                    out_lines.append(f'"{utterance}" said Lily.')
+                else:
+                    out_lines.append(f'Lily said, "{utterance}"')
+                lily_turns_seen += 1
+            else:
+                out_lines.append(f'"{utterance}" {verb} {speaker}.')
+            continue
+        mc = _PLAY_COLON_RE.match(ln)
+        if mc:
+            speaker, utterance = mc.group(1), mc.group(2)
+            if speaker in ("Me", "Lily"):
+                if lily_turns_seen == 0:
+                    out_lines.append(f'"{utterance}" said Lily.')
+                else:
+                    out_lines.append(f'Lily said, "{utterance}"')
+                lily_turns_seen += 1
+            else:
+                v = "asked" if utterance.endswith("?") else "said"
+                out_lines.append(f'"{utterance}" {v} {speaker}.')
+            continue
+        out_lines.append(ln)
     return "\n".join(out_lines) + "\n\n"
 
 
