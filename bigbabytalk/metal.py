@@ -1054,6 +1054,77 @@ def eval_on_sel2metal(
             gate_rule="",
         )
 
+    # Chunk large long-context evaluation sets (e.g. L=2048, NL=20) so a single Metal dispatch never
+    # allocates [N_eval, NH, L, L] across hundreds/thousands of windows at once.
+    chunk_cap = max(2, min(64, (1 << 23) // max(1, L * L)))
+    if variant.name == "bpe" and len(Xte) > chunk_cap and Xtr is None:
+        chunk_tgts = tuple(dict.fromkeys((*eval_tgts, "full_chars", "tail_chars")))
+        tot_w = 0.0
+        tot_full_c = 0.0
+        tot_tail_c = 0.0
+        sum_full_nll = 0.0
+        sum_tail_nll = 0.0
+        sum_tok_loss = 0.0
+        sum_tok_tail = 0.0
+        t0 = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for off in range(0, len(Xte), chunk_cap):
+                x_sub = Xte[off : off + chunk_cap]
+                y_sub = Yte[off : off + chunk_cap]
+                n_sub = float(len(x_sub))
+                sub_payload = build_sel2metal_data(
+                    model=variant.name,
+                    spec=spec,
+                    vocab_size=vocab_size,
+                    Xte=x_sub,
+                    Yte=y_sub,
+                    clen=clen,
+                    params=params,
+                    max_stream_tokens=(spec.L + 8) if spec is not None else None,
+                    eval_windows=len(x_sub),
+                )
+                in_npz = _save_npz(td_p / "eval_in.npz", sub_payload)
+                out_npz = td_p / "eval_out.npz"
+                _run_sel2metal(
+                    [
+                        "run",
+                        str(variant.sel_path),
+                        *chunk_tgts,
+                        "--data",
+                        str(in_npz),
+                        "--backend",
+                        backend_flag,
+                        "--out",
+                        str(out_npz),
+                    ],
+                    binary=binary,
+                )
+                with np.load(out_npz, allow_pickle=False) as z:
+                    fc = float(np.asarray(z["full_chars"]).reshape(-1)[0])
+                    tc = float(np.asarray(z["tail_chars"]).reshape(-1)[0])
+                    tot_w += n_sub
+                    tot_full_c += n_sub * fc
+                    tot_tail_c += n_sub * tc
+                    if "loss" in z:
+                        sum_full_nll += n_sub * fc * float(np.asarray(z["loss"]).reshape(-1)[0])
+                    if "tail_loss" in z:
+                        sum_tail_nll += n_sub * tc * float(np.asarray(z["tail_loss"]).reshape(-1)[0])
+                    if "tok_loss" in z:
+                        sum_tok_loss += n_sub * float(np.asarray(z["tok_loss"]).reshape(-1)[0])
+                    if "tok_tail_loss" in z:
+                        sum_tok_tail += n_sub * float(np.asarray(z["tok_tail_loss"]).reshape(-1)[0])
+        metrics: dict[str, float] = {"elapsed_s": time.time() - t0}
+        if "loss" in eval_tgts:
+            metrics["loss"] = sum_full_nll / max(1e-12, tot_full_c)
+        if "tail_loss" in eval_tgts:
+            metrics["tail_loss"] = sum_tail_nll / max(1e-12, tot_tail_c)
+        if "tok_loss" in eval_tgts:
+            metrics["tok_loss"] = sum_tok_loss / max(1.0, tot_w)
+        if "tok_tail_loss" in eval_tgts:
+            metrics["tok_tail_loss"] = sum_tok_tail / max(1.0, tot_w)
+        return metrics
+
     payload = build_sel2metal_data(
         model=variant.name,
         spec=spec,
