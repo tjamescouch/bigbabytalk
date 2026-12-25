@@ -88,7 +88,7 @@ Chatting directly with the hot-mirrored checkpoints (zero system prompt) surface
 
 ## 4. Phase 3: Scaling to `201.94M` `Bigger-Lily` ($NL = 20, L = 2048$), Single-Worker Outer-Nesterov Damping, and 12-Subject Zero-Distillation `TemplateGrammar`
 
-To push past the `15 GB` remote T4 memory ceiling and double both circuit depth and context horizon, [`experiments/promote_bigger_lily.py`](../../experiments/promote_bigger_lily.py) promoted banked Round-14 `Big-Lily` (`104.64M`, $NL = 10, L = 1024$) into **`BIGGER_LILY_210M_L2048` (`201,940,480` exact parameters, $NL = 20, DM = 896, NH = 16, DH = 3584, L = 2048$)** via zero-output interleaved residual blocks (`Wo = 0, W2 = 0, b2 = 0`) and warm-seeded upper positional rows (`P[1024:2048]`), supported by native PKWARE `ZIP64` archive loading in `sel2metal` (`3.23 GB` `float64` hub state) and `8`-window chunked Metal evaluation.
+To push past the `15 GB` remote T4 memory ceiling and double both circuit depth and context horizon, [`bigbabytalk/rungs.py`](../../bigbabytalk/rungs.py) and [`bigbabytalk/diloco.py`](../../bigbabytalk/diloco.py) promoted banked Round-14 `Big-Lily` (`104.64M`, $NL = 10, L = 1024$) into **`BIGGER_LILY_210M_L2048` (`201,940,480` exact parameters, $NL = 20, DM = 896, NH = 16, DH = 3584, L = 2048$)** via zero-output interleaved residual blocks (`Wo = 0, W2 = 0, b2 = 0`) and warm-seeded upper positional rows (`P[1024:2048]`), supported by native PKWARE `ZIP64` archive loading in `sel2metal` (`3.23 GB` `float64` hub state) and `8`-window chunked Metal evaluation.
 
 ### Single-GPU Outer-Nesterov Gain Overshoot & 24-Round Mac Studio Convergence
 
