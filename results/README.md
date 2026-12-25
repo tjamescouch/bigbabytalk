@@ -22,7 +22,7 @@ python3 experiments/plot_results_gallery.py --all
 
 ## At a glance
 
-Eight study and mechanism folders. Click any tile for the math, code references,
+Nine study and mechanism folders. Click any tile for the math, code references,
 and caveats.
 
 <table>
@@ -56,7 +56,7 @@ measure.
 | Study | Model & scale | Seeds | Result (`float64` referee `[95% CI]`) | Scope & controls |
 | --- | --- | --- | --- | --- |
 | [`tokenizer/`](tokenizer/README.md) | [`src/models/char.sel`](../src/models/char.sel) vs. [`src/models/bpe.sel`](../src/models/bpe.sel) | single run | `1.337 [1.304, 1.370] -> 1.129 [1.088, 1.170]` (`tiny`); `0.717 [0.710, 0.724] -> 0.554 [0.547, 0.561]` (`A1`) | Matched optimizer steps and sequence length `L`; equal-weight and equal-character-context controls pending |
-| [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M`..`84.29M` total / `1.35M`..`78.00M` core weights, `L=128`) | single run | `0.406`, `0.360`, `0.323`, `0.295` (`0.294` on official `valid`; paired drop `-0.111 [-0.113, -0.109]`) | `A0`, `A1` (step-confounded at `110M` c), and `4` 1-pass `A2` sizes (`E_inf ~ 0.21–0.28` across core vs. total $N$); 4-pass `A3_40M` live @ `31%`, equal-step `L=256` control open |
+| [`ladder/`](ladder/README.md) | `bpe.sel` (`2.93M`..`84.29M` total / `1.35M`..`78.00M` core weights, `L=128`) | single run | `0.406`, `0.360`, `0.323`, `0.295` (`0.294` on official `valid`; paired drop `-0.111 [-0.113, -0.109]`); 4-pass `A3_40M` `0.305 [0.299, 0.312]` | `A0`, `A1` (step-confounded at `110M` c), `4` 1-pass `A2` sizes (`E_inf ~ 0.21–0.28`), 4-pass `A3_40M` (`44.63M`, `0.305`), and live CUDA `A2_80M` cross-check (`0.327` @ `917M` c); equal-step `L=256` control open |
 | [`prototyping/`](prototyping/README.md) | 12 `.sel` variants (`55` M3 Ultra GPU runs) | `3 seeds` (key rows) | `1.317 ± 0.014 -> 1.252 ± 0.005 nats/c` on `char.sel` (`r2_08`) | Preliminary `tiny` multi-pass sweeps; single-pass `A0` validation/test gate pending |
 | [`epochs/`](epochs/README.md) | `r2_08` (`2,167,552` weights, `1 hr` M3 Ultra) | single run (`3 seeds` on `blind_50` eval) | pre-cooldown `0.479` vs. `0.424`; `blind_50` sampled LCS `48.8 ± 15.1c` vs. `53.5 ± 16.3c` on `400` held-out stories | **Phase 2 control complete:** `400` untouched held-out stories (`60.5% >= 48c` len-matched) beside `50` `blind_50.txt` prompts (greedy & 3-seed sampled) |
 
@@ -76,6 +76,7 @@ corpora (`DraCor` `CC BY-NC`) are excluded.
 | [`plays/`](plays/README.md) | `r2_08` `large` (`4.20M` weights) on `113` CC0 plays | single run | min `val = 1.165` @ `2.71x`; exit `val 1.339 [1.288, 1.396]`, `test 1.277 [1.243, 1.314]` | `CC0-1.0`-verified Standard Ebooks Drama (`41,717` dialogue blocks) and greedy LZ77 splice breakdown of 3 REPL turns |
 | [`oasst2/`](oasst2/README.md) | `r2_08` `large` (`4.20M`) on `oasst2`; `max` (`70.04M`) on `simplewiki` | single run | `oasst2` min `val = 1.005` @ `8.1x`; `simplewiki` `0.20`-pass `val 1.009 [0.982, 1.041]`, `test 1.015 [0.991, 1.041]` | `oasst2` multi-epoch curve (`4,768` trees) plus a separate `0.20`-pass `70.04M` throughput run on a different corpus |
 | [`grpo/`](grpo/README.md) | [`src/models/grpo.sel`](../src/models/grpo.sel) (`4.20M`) & [`src/models/dream.sel`](../src/models/dream.sel) (`4.20M` & `70.04M` Step 0) | `3 seeds` (`200` GRPO turns; `40`-item Step 0) | **Mechanism only:** GRPO null vs. shuffled (`-0.105`); Dream Step 0 null at `4.20M` (`+0.002`), emerging at `0.20`-pass `70.04M` (`+0.026 [+0.007, +0.047]`, `+8.5 pp` behav, stops at `+0.010` CI bar) | **Phase 2 + Dream Step 0 complete:** 200-turn shuffled-reward GRPO control + bias-controlled Wake/Dream context-distillation Step 0 gate ([`docs/DREAM.md`](../docs/DREAM.md)) |
+| [`emergent/`](emergent/README.md) | `A2_1M4`..`A2_80M` & `A3_40M` in [`emergent-inference`](https://github.com/tjamescouch/emergent-inference) (`src/models/*.sel`) | single run (`100–240` ep evals) | `A2_20M` **`100.0%` live & `100.0%` stranger (`A6`)** on `grid_map`; `7/7` Crawford–Sobel equilibria; **`100.0%`** weight-baked self-name (`Lily`/`Sam`); **`0.0% -> 75.0% -> 83.0%`** 1-tok Dream `A15` OOD addition; **`100.0%`** unseen-name ToM (`50.8%` `A12`) | Living cross-repo lab notebook with `A1` silence, `A3` message shuffle, `A5` word deletion, `A6` fresh partner, `A12` listener lobotomy, `A15` held-out pairs/names, and `SelMutator` AST knockouts |
 
 ---
 

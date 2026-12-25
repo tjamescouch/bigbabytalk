@@ -640,6 +640,7 @@ class BigBabyTalkFamilyTests(unittest.TestCase):
             "plays",
             "oasst2",
             "grpo",
+            "emergent",
             "silicon",
         )
         results_root = PKG_ROOT / "results"
