@@ -84,6 +84,8 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             corp = load_sharded_corpus(shards_dir)
             verified = verify_locked_holdout(corp, shards_dir, lock_path)
             self.assertEqual(verified["locked_holdout_set"]["eval_windows_count"], 2081)
+            big_spec = get_rung("BIG_LILY_L512")
+            self.assertEqual(big_spec.param_count(corp.vocab_size), 104181504)
 
     def test_pure_sel_outer_nesterov_bit_exact_f64(self) -> None:
         self.assertTrue(DILOCO_SEL_PATH.is_file())

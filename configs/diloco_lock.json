@@ -48,9 +48,17 @@
     "bpe_json_sha256": "98f2e9429c68d077fdfa3ad772e051bdbc4d6e2ee288abe8cef07b60092e9bdc",
     "corpus_meta_json_sha256": "f6f5d226cad0e76376bca3d6cc3616ca7d6030aaf8e0d17ea89ebe9328f28616",
     "eval_windows_L128_stride64_i32_sha256": "1484f467ad2be738dfaa855324bdc31f10d53c1a07e0ab48647c0da97fada985",
+    "eval_windows_L512_stride256_count": 519,
+    "eval_windows_L512_stride256_i32_sha256": "806e6e137bbd5e61990c39159beea42c53fe6bc0db82df2a297f9c26b685c5fd",
     "clen_f64_sha256": "704a699bbdae0b9ffd217cff88ae6c1e059bdd04e569910da55c6e797c9f55c1"
   },
   "locked_rungs": {
+    "BIG_LILY_L512": {
+      "params": 104181504,
+      "context_L": 512,
+      "equal_worker_batch": 16,
+      "tokens_per_step": 8192
+    },
     "A2_80M": {
       "params": 84288768,
       "single_worker_batch": 128,

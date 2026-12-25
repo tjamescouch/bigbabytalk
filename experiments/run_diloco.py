@@ -26,10 +26,10 @@ if "SEL2METAL" not in os.environ and _SIBLING_S2M.is_file():
     os.environ["SEL2METAL"] = str(_SIBLING_S2M)
 
 from bigbabytalk.corpus import ShardedCorpus, load_sharded_corpus, make_eval_windows
-from bigbabytalk.diloco import compute_file_sha256, run_simulated_diloco
+from bigbabytalk.diloco import compute_file_sha256, load_params_from_npz, run_simulated_diloco
 from bigbabytalk.engine import train_rung
 from bigbabytalk.metal import eval_on_sel2metal, parse_sel2metal_backend_flag
-from bigbabytalk.rungs import get_rung
+from bigbabytalk.rungs import get_rung, param_shapes
 
 
 def _to_train_rung_backend(backend: str) -> str:
@@ -105,6 +105,7 @@ def run_single_arm(
     backend: str = "metal-f32",
     seed: int = 0,
     eval_every_rounds: int = 4,
+    init_npz: Path | None = None,
 ) -> dict[str, Any]:
     if arm not in ARM_CONFIGS:
         raise KeyError(f"Unknown arm {arm!r}; choose from {sorted(ARM_CONFIGS)}")
@@ -175,6 +176,9 @@ def run_single_arm(
             "history": res.history,
         }
     else:
+        dims = base_spec.sel_data_dims(corpus.vocab_size)
+        shapes = param_shapes(**{k: dims[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
+        init_p = load_params_from_npz(init_npz, shapes) if init_npz is not None else None
         sim = run_simulated_diloco(
             base_spec,
             corpus,
@@ -189,6 +193,7 @@ def run_single_arm(
             backend=backend,
             model_name="bpe",
             seed=seed,
+            init_params=init_p,
             eval_every_rounds=eval_every_rounds,
             verbose=True,
         )
@@ -229,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backend", default="metal-f32")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--eval-every-rounds", type=int, default=4)
+    ap.add_argument("--init-npz", default=None, help="Optional warm checkpoint .npz to initialize Round 0")
     ap.add_argument("--skip-lock-check", action="store_true")
     args = ap.parse_args(argv)
 
@@ -254,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
             backend=args.backend,
             seed=args.seed,
             eval_every_rounds=args.eval_every_rounds,
+            init_npz=Path(args.init_npz) if args.init_npz else None,
         )
         print(
             f"[DONE {arm}] tail={results[arm]['strided_tail_nats_per_char']:.6f} nats/char | "

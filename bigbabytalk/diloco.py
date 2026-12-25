@@ -155,6 +155,30 @@ def unflatten_params_f64(
     return out
 
 
+def load_params_from_npz(
+    npz_path: str | Path,
+    shapes: dict[str, tuple[int, ...]],
+) -> dict[str, np.ndarray]:
+    """Load `p::<name>`, `fit.<name>`, or `<name>` weights from a checkpoint `.npz` into `float64`."""
+    p = Path(npz_path)
+    out: dict[str, np.ndarray] = {}
+    with np.load(p, allow_pickle=False) as z:
+        files = set(z.files)
+        for k, sh in shapes.items():
+            for cand in (f"p::{k}", f"fit.{k}", k):
+                if cand in files:
+                    arr = np.array(z[cand], dtype=np.float64, copy=True)
+                    if tuple(arr.shape) != tuple(sh):
+                        raise ValueError(
+                            f"Checkpoint {p} tensor {cand!r} has shape {tuple(arr.shape)}, expected {sh}"
+                        )
+                    out[k] = arr
+                    break
+            else:
+                raise KeyError(f"Checkpoint {p} missing parameter {k!r}")
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Pure-SEL Outer Nesterov Step (`src/models/diloco.sel` on `--backend cpu`)
 # ---------------------------------------------------------------------------
