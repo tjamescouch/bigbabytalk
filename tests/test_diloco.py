@@ -86,6 +86,8 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             self.assertEqual(verified["locked_holdout_set"]["eval_windows_count"], 2081)
             big_spec = get_rung("BIG_LILY_L512")
             self.assertEqual(big_spec.param_count(corp.vocab_size), 104181504)
+            big1024 = get_rung("BIG_LILY_L1024")
+            self.assertEqual(big1024.param_count(corp.vocab_size), 104640256)
 
     def test_pure_sel_outer_nesterov_bit_exact_f64(self) -> None:
         self.assertTrue(DILOCO_SEL_PATH.is_file())

@@ -273,6 +273,15 @@ LADDER_A: dict[str, RungSpec] = {
         dtype="f32", predicted_nats=0.285,
         gate_rule="104.18M L=512 Big-Lily mixed-backend DiLoCo rung (Mac Metal + Colab CUDA, equal batch=16)",
     ),
+    # Big-Lily 104.64M L=1024 (prefix-exact posenc0.P extension 512 -> 1024, 104,639,232 weights at V=4096 BPE, ~4,040 chars/window)
+    "BIG_LILY_L1024": RungSpec(
+        name="BIG_LILY_L1024", stage="DILOCO",
+        L=1024, DM=896, DK=56, NH=16, DH=3584, NL=10,
+        lr=1.0e-4, weight_decay=0.05, grad_clip=1.0,
+        batch=8, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=200,
+        dtype="f32", predicted_nats=0.275,
+        gate_rule="104.64M L=1024 Big-Lily mixed-backend DiLoCo rung (Mac Metal + Colab CUDA + Mac CPU, equal GPU batch=8 = 8,192 tok/step)",
+    ),
 }
 
 
