@@ -42,7 +42,69 @@ from bigbabytalk.procedural_math import (
     _render_one_episode as _render_math_or_anchor_episode,
     build_heldout_arithmetic_probes,
 )
+from bigbabytalk.faker_entities import (
+    PersonEntity,
+    fake_city,
+    fake_country,
+    fake_female_name,
+    fake_language,
+    fake_last_name,
+    fake_male_name,
+    fake_named_landmark,
+    fake_person,
+    fake_person_name,
+)
+from bigbabytalk.template_grammar import DEFAULT_GRAMMAR
 from bigbabytalk import reference
+
+# Optional Princeton WordNet 3.1 human lexical dictionary (`117,659` synsets, zero LLM distillation)
+_WORDNET = None
+_WORDNET_CACHE: list[tuple[str, str, str, str]] | None = None
+try:
+    from nltk.corpus import wordnet as _wn_mod
+
+    # Trigger lazy load check once
+    _ = _wn_mod.synsets("lantern")
+    _WORDNET = _wn_mod
+except Exception:
+    _WORDNET = None
+
+
+def _get_wordnet_dictionary_entries() -> list[tuple[str, str, str, str]]:
+    """Extract clean single-word `(lemma, pos_label, definition, antonym_or_empty)` entries from Princeton WordNet."""
+    global _WORDNET_CACHE
+    if _WORDNET_CACHE is not None:
+        return _WORDNET_CACHE
+    if _WORDNET is None:
+        _WORDNET_CACHE = []
+        return _WORDNET_CACHE
+    pos_map = {"n": "noun", "v": "verb", "a": "adjective", "s": "adjective", "r": "adverb"}
+    entries: list[tuple[str, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for syn in _WORDNET.all_synsets():
+        p_lbl = pos_map.get(syn.pos())
+        if not p_lbl:
+            continue
+        defn = syn.definition().strip()
+        if len(defn) < 10 or len(defn) > 110 or ";" in defn or "(" in defn:
+            continue
+        for lem in syn.lemmas():
+            w = lem.name()
+            if not w.isalpha() or not w.islower() or len(w) < 4 or len(w) > 11:
+                continue
+            if w in ("fragile", "sturdy", "well", "right", "still", "close", "sweet", "sweeten", "sweetness", "brush", "lock"):
+                continue
+            key = (w, p_lbl)
+            if key in seen:
+                continue
+            seen.add(key)
+            ants = [a.name() for a in lem.antonyms() if a.name().isalpha() and a.name().islower()]
+            entries.append((w, p_lbl, defn, ants[0] if ants else ""))
+            if len(entries) >= 4000:
+                _WORDNET_CACHE = entries
+                return _WORDNET_CACHE
+    _WORDNET_CACHE = entries
+    return _WORDNET_CACHE
 
 # Optional real Selection Calculus parser (`sel`) for ground-truth AST syntax checks in RAM
 _SEL_PARSER = None
@@ -74,6 +136,8 @@ ALL_SUBJECTS: tuple[str, ...] = (
     "sel_code",
     "tom",
     "morphosyntax",
+    "clue",
+    "mental_stack",
 )
 
 
@@ -138,76 +202,38 @@ def format_episode_play_style(prose_episode: str) -> str:
     return "\n".join(out_lines) + "\n\n"
 
 
-def _render_grounded_intro_episode(rng: random.Random) -> str:
-    speaker = rng.choice(("James", "James", "James", "Clara", "Owen", "Maya", "Leo", "Sam"))
-    if rng.random() < 0.60:
-        # Multi-turn 1-on-1 dyadic play-style persistence (prevents Turn 2+ Tom / 3rd-party narrator drift!)
-        pattern = rng.randint(0, 3)
-        if pattern == 0:
-            return (
-                f"{speaker}: Hello?\n"
-                f"Me: Hello! I am Lily.\n"
-                f"{speaker}: Hello Lily!\n"
-                f"Me: Hi {speaker}! I am right here with you. What would you like to explore today?\n"
-                f"{speaker}: I thought you were Tom!\n"
-                f"Me: No, Tom is not here—I am Lily, and you are {speaker}!\n"
-                f"{speaker}: Any time!\n"
-                f"Me: Let's try a science puzzle, a map question, or a math riddle next.\n\n"
-            )
-        if pattern == 1:
-            return (
-                f"{speaker}: Hi Lily!\n"
-                f"Me: Hi! My name is Lily.\n"
-                f"{speaker}: Do you know my name?\n"
-                f"Me: Yes! Your name is {speaker}, and my name is Lily.\n"
-                f"{speaker}: What is it?\n"
-                f"Me: Your name is {speaker}!\n\n"
-            )
-        if pattern == 2:
-            return (
-                f"{speaker}: My name is {speaker}\n"
-                f"Me: Nice to meet you, {speaker}! My name is Lily.\n"
-                f"{speaker}: You are Lily\n"
-                f"Me: Yes, I am Lily, and you are {speaker}!\n"
-                f"{speaker}: Who else is in the room with us?\n"
-                f"Me: Nobody else—it is just you and me chatting together.\n\n"
-            )
-        return (
-            f"{speaker}: I am {speaker}\n"
-            f"Me: Hello {speaker}! I am Lily. What should we talk about today?\n"
-            f"{speaker}: Are you {speaker}?\n"
-            f"Me: No, you are {speaker}, and I am Lily!\n\n"
-        )
+def _sample_asker(rng: random.Random, *, exclude: tuple[str, ...] = ()) -> str:
+    return "James" if rng.random() < 0.55 else fake_person_name(rng, exclude_heldout=True, exclude=exclude)
 
-    topic = rng.choice(
+
+def _render_grounded_intro_episode(rng: random.Random) -> str:
+    speaker = _sample_asker(rng)
+    city = fake_city(rng)
+    mood = rng.choice(("happy and curious", "cheerful", "ready for a puzzle", "focused and glad to chat"))
+    activity = rng.choice(
         (
-            ("tea at our house", "where is the house?", "Our house is by the quiet river, just west of the pine woods."),
-            ("reading in the library", "where is the library?", "The village library is on the north side of the square, next to the bakery."),
-            ("looking at stars with a telescope", "what does a telescope do?", "A telescope uses curved glass lenses to make faraway stars and planets look close and bright."),
-            ("sailing a bark boat on the pond", "why does the bark boat float?", "Dry bark is lighter than the water it pushes aside, so the water holds it up on top."),
-            ("building a tall tower with wooden blocks", "how many blocks do we need?", "If we stack four layers with three blocks in each layer, we need twelve blocks in all."),
-            ("checking a short SEL model", "what is SEL?", "SEL is Selection Calculus, a clean language where neural networks and optimizers are written as short math equations."),
+            "building a tall block tower",
+            "playing a riddle game",
+            "exploring a map",
+            "trying a mental stack puzzle",
+            "reading a play scene",
         )
     )
-    intro_style = rng.randint(0, 2)
-    if intro_style == 0:
-        intro_u = f"My name is {speaker}."
-        intro_l = f"Hi {speaker}! My name is Lily. What would you like to talk about today?"
-    elif intro_style == 1:
-        intro_u = f"I am {speaker}."
-        intro_l = f"Hello {speaker}! I am Lily. It is nice to talk with you."
-    else:
-        intro_u = f"Hello Lily, I'm {speaker}!"
-        intro_l = f"Hi {speaker}! I am glad you are here."
-
-    act, follow_q, follow_a = topic
+    slots = {
+        "self_name": "Lily",
+        "speaker": speaker,
+        "city": city,
+        "mood": mood,
+        "activity": activity,
+    }
+    q1 = DEFAULT_GRAMMAR.expand("dyadic.greet_q", rng, slots)
+    a1 = DEFAULT_GRAMMAR.expand("dyadic.greet_a", rng, slots)
+    q2 = DEFAULT_GRAMMAR.expand("dyadic.followup_q", rng, slots)
+    a2 = DEFAULT_GRAMMAR.expand("dyadic.followup_a", rng, slots)
     return (
-        f'"{intro_u}" said {speaker}.\n'
-        f'"{intro_l}" said Lily.\n'
-        f'"What do you want to do?" asked {speaker}.\n'
-        f'"Let\'s try {act}!" said Lily.\n'
-        f'"{follow_q}" asked {speaker}.\n'
-        f'"{follow_a}" said Lily.\n\n'
+        DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q1, answer=a1).rstrip()
+        + "\n"
+        + DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q2, answer=a2)
     )
 
 
@@ -243,60 +269,79 @@ HELDOUT_SPATIAL_LANDMARK = "the glass observatory"
 
 
 def _render_spatial_episode(rng: random.Random) -> str:
-    mode = rng.choice(("where_followup", "compass_pair", "object_memory"))
-    if mode == "where_followup":
-        p_home, p_near, p_far = rng.sample(LANDMARKS, 3)
+    mode = rng.choice(("where_followup", "compass_pair", "object_memory", "world_trip"))
+    traveler: PersonEntity = fake_person(rng, exclude_heldout=True)
+    speaker = _sample_asker(rng, exclude=(traveler.name,))
+    city = fake_city(rng)
+    country = fake_country(rng)
+
+    if mode == "world_trip":
+        c_from = country
+        c_to = fake_country(rng, exclude=(c_from,))
+        city_stop = city
+        dir1 = rng.choice(("north", "south", "east", "west"))
+        opener = DEFAULT_GRAMMAR.expand("_q_opener", rng, {})
+        q = (
+            f"{opener}{traveler.name} traveled from {c_from} to {c_to}, stopping in {city_stop} "
+            f"just {dir1} of the river. Which country did {traveler.subj} reach, and where did {traveler.subj} stop?"
+        )
+        a = rng.choice(
+            (
+                f"{traveler.name} reached {c_to} and stopped in {city_stop} ({dir1} of the river).",
+                f"{traveler.Subj} traveled to {c_to}, making {traveler.poss} stop in {city_stop}!",
+                f"Destination: {c_to}, with {traveler.poss} stop in {city_stop}.",
+                f"From {c_from}, {traveler.subj} arrived in {c_to} via {city_stop}.",
+            )
+        )
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
+
+    if mode in ("where_followup", "compass_pair"):
+        lm_pool = (*LANDMARKS[:6], fake_named_landmark(rng), fake_named_landmark(rng))
+        place_a, place_b = rng.sample(lm_pool, 2)
         dir1 = rng.choice(("north", "south", "east", "west"))
         opp = {"north": "south", "south": "north", "east": "west", "west": "east"}[dir1]
-        activity = rng.choice(("have some warm tea", "read a story", "draw a map", "eat fresh apples"))
-        q_form = rng.choice((f"Where is {p_home}?", f"where is {p_home}?"))
-        return (
-            f'"We walked from {p_far} toward {p_near}, and {p_home} sits right {dir1} of {p_near}." said Lily.\n'
-            f'"What do you want to do now?" asked James.\n'
-            f'"Let\'s go to {p_home} and {activity}." said Lily.\n'
-            f'"{q_form}" asked James.\n'
-            f'"{p_home.capitalize()} is {dir1} of {p_near}, which means {p_near} is {opp} of {p_home}." said Lily.\n\n'
-        )
+        slots = {
+            "city": city,
+            "country": country,
+            "friend": traveler.name,
+            "place_a": place_a,
+            "place_a_cap": place_a[0].upper() + place_a[1:],
+            "place_b": place_b,
+            "dir1": dir1,
+            "opp_dir": opp,
+        }
+        setup = DEFAULT_GRAMMAR.expand("spatial.compass_setup", rng, slots)
+        q = f"{setup} {DEFAULT_GRAMMAR.expand('spatial.compass_q', rng, slots)}"
+        a = DEFAULT_GRAMMAR.expand("spatial.compass_a", rng, slots)
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
-    if mode == "compass_pair":
-        a, b, c = rng.sample(LANDMARKS, 3)
-        step1, step2, diag = rng.choice(
-            (
-                ("north", "east", "northeast"),
-                ("north", "west", "northwest"),
-                ("south", "east", "southeast"),
-                ("south", "west", "southwest"),
-            )
-        )
-        opp1 = {"north": "south", "south": "north"}[step1]
-        if rng.random() < 0.5:
-            return (
-                f'"On our village map, {b} is {step1} of {a}, and {c} is {step2} of {b}." said James.\n'
-                f'"Got it! {b.capitalize()} is {step1} of {a}, and {c} is {step2} from there." said Lily.\n'
-                f'"Which direction is {a} from {b}?" asked James.\n'
-                f'"Since {b} is {step1} of {a}, {a} is {opp1} of {b}." said Lily.\n\n'
-            )
-        return (
-            f'"If you start at {a}, walk {step1} to {b}, and then walk {step2} to {c}, where is {c} compared to {a}?" asked James.\n'
-            f'"{c.capitalize()} is {step1} and {step2}—so {diag}—of {a}!" said Lily.\n\n'
-        )
-
-    # Object placement & relocation tracking across rooms
+    # Object placement & relocation tracking across rooms with strict gender pronouns
     obj, surf1, room1 = rng.choice(PORTABLE_OBJECTS)
     _, surf2, room2 = rng.choice([x for x in PORTABLE_OBJECTS if x[2] != room1])
-    friend = rng.choice(FRIENDS).strip()
     moved = rng.random() < 0.65
     if moved:
-        return (
-            f'"First I placed the {obj} on the {surf1} in the {room1}. Later, {friend} carried the {obj} to the {surf2} in the {room2}." said James.\n'
-            f'"Where is the {obj} now?" asked James.\n'
-            f'"The {obj} is on the {surf2} in the {room2}, because {friend} moved it out of the {room1}." said Lily.\n\n'
-        )
-    return (
-        f'"I set the {obj} on the {surf1} in the {room1}, and {friend} went to the {room2} empty-handed." said James.\n'
-        f'"Where did we leave the {obj}?" asked James.\n'
-        f'"We left the {obj} on the {surf1} in the {room1}." said Lily.\n\n'
-    )
+        move_clause = f"{traveler.name} carried {traveler.poss} find—the {obj}—to the {surf2} in the {room2}"
+        final_surf, final_room = surf2, room2
+        reason_clause = f"{traveler.name} moved it there from the {room1}"
+    else:
+        move_clause = f"{traveler.name} walked into the {room2} empty-handed while leaving it untouched"
+        final_surf, final_room = surf1, room1
+        reason_clause = f"{traveler.subj} left it undisturbed in the {room1}"
+    slots = {
+        "speaker": speaker,
+        "city": city,
+        "obj": obj,
+        "surf1": surf1,
+        "room1": room1,
+        "move_clause": move_clause,
+        "final_surf": final_surf,
+        "final_room": final_room,
+        "reason_clause": reason_clause,
+    }
+    setup = DEFAULT_GRAMMAR.expand("spatial.reloc_setup", rng, slots)
+    q = f"{setup} {DEFAULT_GRAMMAR.expand('spatial.reloc_q', rng, slots)}"
+    a = DEFAULT_GRAMMAR.expand("spatial.reloc_a", rng, slots)
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
 
 # ---------------------------------------------------------------------------
@@ -318,75 +363,74 @@ SCIENCE_BUOYANCY: tuple[tuple[str, bool, str], ...] = (
 
 def _render_science_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
     topic = rng.choice(("matter_phase", "shadow_light", "buoyancy", "plants", "day_night", "magnets"))
+    experimenter = fake_person(rng, exclude_heldout=True)
+    speaker = _sample_asker(rng, exclude=(experimenter.name,))
+    city = fake_city(rng)
 
     if topic == "matter_phase":
-        # Exclude ("steam", "cool") when exclude_heldout=True so OOD probe tests unseen condensation!
         transitions = [
-            ("solid ice", "warm it above freezing", "melts into liquid water"),
-            ("liquid water", "chill it below freezing", "freezes into solid ice"),
-            ("liquid water", "boil it in a hot kettle", "turns into invisible water vapor and steam"),
+            ("solid ice", "warming above freezing", "it melts into liquid water", "heat breaks the rigid crystal lattice"),
+            ("liquid water", "chilling below freezing", "it freezes into solid ice", "cooling locks molecules into ice crystals"),
+            ("liquid water", "vigorously boiling heat", "it turns into water vapor and steam", "thermal energy vaporizes the liquid"),
         ]
         if not exclude_heldout:
-            transitions.append(("hot steam", "touch a cold glass lid", "cools down and turns back into drops of liquid water"))
-        start_state, action, outcome = rng.choice(transitions)
-        return (
-            f'"In science, what happens if we take {start_state} and {action}?" asked James.\n'
-            f'"When we {action}, {start_state} {outcome}!" said Lily.\n\n'
-        )
-
-    if topic == "shadow_light":
-        # Withhold light_dir == "west" when exclude_heldout=True so ("west" -> "east") is unseen OOD!
+            transitions.append(
+                ("hot steam", "contact with a cold lid", "it condenses back into liquid water", "cooling turns vapor back to droplets")
+            )
+        subject_np, condition_np, outcome, mechanism = rng.choice(transitions)
+    elif topic == "shadow_light":
         dirs = [("east", "west"), ("north", "south"), ("south", "north")]
         if not exclude_heldout:
             dirs.append(("west", "east"))
         light_dir, shadow_dir = rng.choice(dirs)
-        source = rng.choice(("the morning sun", "a bright lantern", "a flashlight"))
-        obj = rng.choice(("a tall oak tree", "a wooden fence post", "Lily"))
-        return (
-            f'"If {source} shines from the {light_dir} onto {obj}, which way does the shadow point?" asked James.\n'
-            f'"Shadows always point away from the light, so when light comes from the {light_dir}, the shadow points {shadow_dir}." said Lily.\n\n'
-        )
-
-    if topic == "buoyancy":
-        item, floats, reason = rng.choice(SCIENCE_BUOYANCY)
-        verb = "floats on top" if floats else "sinks to the bottom"
-        yn = "It floats" if floats else "It sinks"
-        return (
-            f'"If we drop {item} into a bucket of water, does it float or sink, and why?" asked James.\n'
-            f'"{yn}! {item.capitalize()} {verb} because {reason}." said Lily.\n\n'
-        )
-
-    if topic == "plants":
-        missing = rng.choice(
+        obj = rng.choice(("an oak tree", "a stone sundial", "a fence post", f"{experimenter.name}'s easel"))
+        source = rng.choice(("sunlight", "a lantern beam", "a spotlight"))
+        subject_np = obj
+        condition_np = f"{source} shining from the {light_dir}"
+        outcome = f"the shadow points {shadow_dir}"
+        mechanism = f"shadows always project opposite a {light_dir} light source"
+    elif topic == "buoyancy":
+        item, floats, mechanism = rng.choice(SCIENCE_BUOYANCY)
+        subject_np = item
+        condition_np = "immersion in a tub of water"
+        outcome = f"{item} floats on the surface" if floats else f"{item} sinks to the bottom"
+    elif topic == "plants":
+        subject_np, condition_np, outcome, mechanism = rng.choice(
             (
-                ("kept in a pitch-dark closet with no sunlight", "sunlight", "leaves need light to make food"),
-                ("planted in dry dust with zero water for weeks", "water", "roots need water to carry nutrients and sprout"),
+                ("a sprouted bean plant", "weeks in a dark closet without light", "the plant fails to make food and wilts", "leaves require light for photosynthesis"),
+                ("a garden seedling", "dry soil with zero water", "the seedling cannot grow or sprout", "roots need water to transport nutrients"),
             )
         )
-        cond, need, why = missing
-        return (
-            f'"Maya planted a bean seed that was {cond}, and it did not grow well. What was missing?" asked James.\n'
-            f'"It was missing {need}, because {why}!" said Lily.\n\n'
+    elif topic == "day_night":
+        subject_np = f"{city} on Earth"
+        condition_np = "Earth's rotation away from the Sun"
+        outcome = f"{city} enters nighttime while the sunlit side has daytime"
+        mechanism = "Earth rotates once every twenty-four hours"
+    else:
+        attracted, non_mag = rng.choice(
+            (
+                ("an iron nail", "a wooden spoon"),
+                ("a steel paperclip", "a glass marble"),
+                ("a cobalt latch", "a rubber eraser"),
+            )
         )
+        subject_np = f"{attracted} alongside {non_mag}"
+        condition_np = "a strong bar magnet brought close"
+        outcome = f"{attracted} snaps onto the magnet while {non_mag} stays put"
+        mechanism = "magnets attract ferromagnetic metals rather than wood, glass, or rubber"
 
-    if topic == "day_night":
-        return (
-            f'"Why do we have daytime and nighttime on Earth?" asked James.\n'
-            f'"Earth spins like a top once every twenty-four hours. The side facing the Sun has daytime, and the side turned away from the Sun has nighttime." said Lily.\n\n'
-        )
-
-    # Magnets
-    attracted, non_mag = rng.choice(
-        (
-            ("an iron nail", "a wooden spoon"),
-            ("a steel paperclip", "a glass marble"),
-            ("an iron key", "a rubber eraser"),
-        )
-    )
-    return (
-        f'"I hold a magnet near {attracted} and {non_mag}. Which one sticks to the magnet?" asked James.\n'
-        f'"{attracted.capitalize()} sticks to the magnet because magnets pull on iron and steel, not wood, glass, or rubber." said Lily.\n\n'
-    )
+    slots = {
+        "friend": experimenter.name,
+        "city": city,
+        "subject_np": subject_np,
+        "condition_np": condition_np,
+        "outcome": outcome,
+        "outcome_cap": outcome[0].upper() + outcome[1:],
+        "mechanism": mechanism,
+    }
+    q = DEFAULT_GRAMMAR.expand("science.causal_q", rng, slots)
+    a = DEFAULT_GRAMMAR.expand("science.causal_a", rng, slots)
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
 
 # ---------------------------------------------------------------------------
@@ -410,25 +454,33 @@ INVENTION_TIMELINE: tuple[tuple[str, str], ...] = (
 
 def _render_history_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
     mode = rng.choice(("inventions_compare", "scrambled_chronology"))
+    student = fake_person(rng, exclude_heldout=True)
+    speaker = _sample_asker(rng, exclude=(student.name,))
+    city = fake_city(rng)
 
     if mode == "inventions_compare":
-        # Withhold exact pair (printing press [6], steam locomotive [7]) for unseen OOD probe
         for _ in range(20):
             i, j = sorted(rng.sample(range(len(INVENTION_TIMELINE)), 2))
             if not (exclude_heldout and i == 6 and j == 7):
                 break
         early_name, early_use = INVENTION_TIMELINE[i]
         late_name, late_use = INVENTION_TIMELINE[j]
-        if rng.random() < 0.5:
-            shown_a, shown_b = early_name, late_name
-        else:
-            shown_a, shown_b = late_name, early_name
-        return (
-            f'"In human history, which came earlier: {shown_a} or {shown_b}?" asked James.\n'
-            f'"{early_name.capitalize()} came earlier! People began {early_name} for {early_use} long before {late_name} for {late_use}." said Lily.\n\n'
-        )
+        shown_a, shown_b = (early_name, late_name) if rng.random() < 0.5 else (late_name, early_name)
+        slots = {
+            "friend": student.name,
+            "city": city,
+            "item_x": shown_a,
+            "item_y": shown_b,
+            "early": early_name,
+            "early_cap": early_name[0].upper() + early_name[1:],
+            "early_use": early_use,
+            "late": late_name,
+            "late_use": late_use,
+        }
+        q = DEFAULT_GRAMMAR.expand("history.order_q", rng, slots)
+        a = DEFAULT_GRAMMAR.expand("history.order_a", rng, slots)
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
-    # Scrambled 3-step historical/village chronicle requiring before/after reconstruction
     events = rng.sample(
         (
             "the masons laid the stone foundation",
@@ -439,22 +491,28 @@ def _render_history_episode(rng: random.Random, *, exclude_heldout: bool = True)
         ),
         3,
     )
-    # Assign a true chronological order e0 -> e1 -> e2, but narrate in reversed/after order!
     e0, e1, e2 = events
     if rng.random() < 0.5:
         narration = f"After {e0}, {e1}. Before {e2}, {e1}."
     else:
-        narration = f"{e2.capitalize()} only after {e1}, which happened right after {e0}."
+        narration = f"{e2[0].upper() + e2[1:]} only after {e1}, which happened right after {e0}."
     ask_first = rng.random() < 0.5
-    if ask_first:
-        return (
-            f'"Listen to this history note: {narration} What happened very first?" asked James.\n'
-            f'"First, {e0}. Then {e1}, and last {e2}." said Lily.\n\n'
-        )
-    return (
-        f'"Listen to this history note: {narration} What happened last?" asked James.\n'
-        f'"Last, {e2}—that happened after {e0} and {e1}." said Lily.\n\n'
-    )
+    which_end = "first" if ask_first else "last"
+    target_event = e0 if ask_first else e2
+    slots = {
+        "city": city,
+        "narration": narration,
+        "which_end": which_end,
+        "which_end_cap": which_end.capitalize(),
+        "target_event": target_event,
+        "target_cap": target_event[0].upper() + target_event[1:],
+        "e0": e0,
+        "e1": e1,
+        "e2": e2,
+    }
+    q = DEFAULT_GRAMMAR.expand("history.dag_q", rng, slots)
+    a = DEFAULT_GRAMMAR.expand("history.dag_a", rng, slots)
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
 
 # ---------------------------------------------------------------------------
@@ -477,67 +535,110 @@ WORD_DEFINITIONS: tuple[tuple[str, str, str], ...] = (
 
 
 def _render_english_episode(rng: random.Random) -> str:
-    mode = rng.choice(("definition_and_antonym", "verb_tense_state", "relative_clause"))
+    mode = rng.choice(("definition_and_antonym", "wordnet_dictionary", "verb_tense_state", "relative_clause"))
+    reader = fake_person(rng, exclude_heldout=True)
+    speaker = _sample_asker(rng, exclude=(reader.name,))
+    city = fake_city(rng)
+
+    if mode == "wordnet_dictionary":
+        wn_entries = _get_wordnet_dictionary_entries()
+        if wn_entries:
+            word, pos_lbl, defn, ant = rng.choice(wn_entries)
+            ant_tail = f" (opposite: '{ant}')" if (ant and rng.random() < 0.55) else ""
+            slots = {
+                "friend": reader.name,
+                "city": city,
+                "word": word,
+                "word_cap": word.capitalize(),
+                "pos": pos_lbl,
+                "pos_hint": "",
+                "defn": defn,
+                "ant_tail": ant_tail,
+            }
+            q = DEFAULT_GRAMMAR.expand("english.dict_q", rng, slots)
+            a = DEFAULT_GRAMMAR.expand("english.dict_a", rng, slots)
+            return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
+        mode = "definition_and_antonym"
 
     if mode == "definition_and_antonym":
+        word_pos_map = {
+            "shrink": "verb",
+            "expand": "verb",
+            "ancient": "adjective",
+            "hollow": "adjective",
+            "transparent": "adjective",
+            "lantern": "noun",
+            "compass": "noun",
+            "orchard": "noun",
+            "chronicle": "noun",
+            "hypothesis": "noun",
+        }
         word, meaning, antonym = rng.choice(WORD_DEFINITIONS)
-        if antonym and rng.random() < 0.6:
-            return (
-                f'"In English, what does the word {word} mean, and what is its opposite?" asked James.\n'
-                f'"{word.capitalize()} means {meaning}, and the opposite of {word} is {antonym}." said Lily.\n\n'
-            )
-        return (
-            f'"What does {word} mean?" asked James.\n'
-            f'"{word.capitalize()} means {meaning}." said Lily.\n\n'
-        )
+        ant_tail = f", and its opposite is '{antonym}'" if antonym else ""
+        slots = {
+            "friend": reader.name,
+            "city": city,
+            "word": word,
+            "word_cap": word.capitalize(),
+            "pos": word_pos_map.get(word, "word"),
+            "pos_hint": "",
+            "defn": meaning,
+            "ant_tail": ant_tail,
+        }
+        q = DEFAULT_GRAMMAR.expand("english.dict_q", rng, slots)
+        a = DEFAULT_GRAMMAR.expand("english.dict_a", rng, slots)
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
     if mode == "verb_tense_state":
-        subj = rng.choice(("Sam", "Maya", "Leo", "Clara"))
-        past_s, pres_s, fut_s, q, a_past, a_pres, a_fut = rng.choice(
+        tense_scenarios = (
             (
-                (
-                    f"{subj} built the birdhouse.",
-                    f"{subj} is building the birdhouse.",
-                    f"{subj} will build the birdhouse.",
-                    "Is the birdhouse finished right now?",
-                    "Yes, it is already finished because built is past tense.",
-                    "Not yet—it is halfway being put together right now.",
-                    "No, the wood has not been put together yet because will build is future tense.",
-                ),
-                (
-                    f"{subj} drank the cup of milk.",
-                    f"{subj} is drinking the cup of milk.",
-                    f"{subj} will drink the cup of milk.",
-                    "Is the cup full or empty right now?",
-                    "The cup is empty now because drank is past tense.",
-                    "The cup is partly full while it is being sipped right now.",
-                    "The cup is still completely full because will drink is future tense.",
-                ),
-            )
+                (f"{reader.name} built the birdhouse.", "built", "past", "Yes, the birdhouse is already finished"),
+                (f"{reader.name} is building the birdhouse.", "is building", "present progressive", "Not yet—the birdhouse is currently underway"),
+                (f"{reader.name} will build the birdhouse.", "will build", "future", "No, the birdhouse has not been started yet"),
+                "Is the birdhouse finished right now?",
+            ),
+            (
+                (f"{reader.name} drank the cup of milk.", "drank", "past", "The cup is empty right now"),
+                (f"{reader.name} is drinking the cup of milk.", "is drinking", "present progressive", "The cup is partly full while being sipped"),
+                (f"{reader.name} will drink the cup of milk.", "will drink", "future", "The cup is still completely full"),
+                "Is the cup full or empty right now?",
+            ),
         )
-        choice = rng.randint(0, 2)
-        sent = (past_s, pres_s, fut_s)[choice]
-        ans = (a_past, a_pres, a_fut)[choice]
-        return (
-            f'"Listen carefully to the verb tense: {sent} {q}" asked James.\n'
-            f'"{ans}" said Lily.\n\n'
-        )
+        sc = rng.choice(tense_scenarios)
+        clause, verb_form, tense_name, status_ans = sc[rng.randint(0, 2)]
+        status_q = sc[3]
+        slots = {
+            "clause": clause,
+            "status_q": status_q,
+            "status_q_lower": status_q[0].lower() + status_q[1:],
+            "status_ans": status_ans,
+            "status_ans_lower": status_ans[0].lower() + status_ans[1:],
+            "verb_form": verb_form,
+            "tense_name": tense_name,
+        }
+        q = DEFAULT_GRAMMAR.expand("english.tense_q", rng, slots)
+        a = DEFAULT_GRAMMAR.expand("english.tense_a", rng, slots)
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
-    # Reversible subject vs. object relative clause (100% identical word multiset!)
     a, b = rng.sample(("kitten", "puppy", "rabbit", "squirrel", "fox"), 2)
     verb = rng.choice(("chased", "helped", "spotted", "followed"))
     if rng.random() < 0.5:
-        # Subject relative: `a` did `verb` to `b`
         sent = f"The {a} that {verb} the {b} found an acorn."
-        doer = a
+        doer, patient = a, b
     else:
-        # Object relative: `b` did `verb` to `a`
         sent = f"The {a} that the {b} {verb} found an acorn."
-        doer = b
-    return (
-        f'"Read this sentence closely: \'{sent}\' Who {verb} whom?" asked James.\n'
-        f'"The {doer} did it! In that relative clause, the {doer} {verb} the {b if doer == a else a}." said Lily.\n\n'
+        doer, patient = b, a
+    opener = DEFAULT_GRAMMAR.expand("_q_opener", rng, {})
+    q = f"{opener}In '{sent}', who {verb} whom?"
+    ans = rng.choice(
+        (
+            f"The {doer} {verb} the {patient}!",
+            f"By relative-clause order, the {doer} did the action to the {patient}.",
+            f"Doer: the {doer}; receiver: the {patient}.",
+            f"In that clause, the {doer} {verb} the {patient}.",
+        )
     )
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=ans)
 
 
 # ---------------------------------------------------------------------------
@@ -567,10 +668,10 @@ def check_sel_snippet_compiles(src: str, *, stage_widths: tuple[tuple[int, int],
 
 
 def _render_sel_code_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
-    # Withhold d_model=96 for unseen OOD SEL compile probe
     dims = [32, 64, 128, 256] if exclude_heldout else [32, 64, 96, 128, 256]
     dm = rng.choice(dims)
     dh = dm * 2
+    speaker = _sample_asker(rng)
     make_valid = rng.random() < 0.5
 
     if make_valid:
@@ -595,12 +696,18 @@ def _render_sel_code_episode(rng: random.Random, *, exclude_heldout: bool = True
         ok, reason = check_sel_snippet_compiles(code, stage_widths=widths)
         assert ok, f"Expected valid SEL snippet to compile: {reason}\n{code}"
         one_line = " ; ".join(code.splitlines())
-        return (
-            f'"Does this SEL code compile? `{one_line}`" asked James.\n'
-            f'"Yes, that SEL program compiles cleanly because {reason}." said Lily.\n\n'
-        )
+        slots = {
+            "code": one_line,
+            "verdict_word": "Yes, that SEL program compiles",
+            "verdict_phrase": "Valid SEL—it compiles cleanly",
+            "verdict_lower": "it compiles cleanly",
+            "reason": reason,
+            "fix_tail": "",
+        }
+        q = DEFAULT_GRAMMAR.expand("sel.compile_q", rng, slots)
+        a = DEFAULT_GRAMMAR.expand("sel.compile_a", rng, slots)
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
-    # Synthesize a concrete compile bug (either parser syntax error or stage width mismatch)
     bug_kind = rng.choice(("dim_mismatch", "unclosed_bracket", "double_pipe"))
     if bug_kind == "dim_mismatch":
         wrong_dm = dm * 2
@@ -621,16 +728,21 @@ def _render_sel_code_episode(rng: random.Random, *, exclude_heldout: bool = True
         ok, reason = check_sel_snippet_compiles(code)
     assert not ok, f"Expected broken SEL snippet to fail check:\n{code}"
     one_line = " ; ".join(code.splitlines())
+    fix_tail = ""
     if bug_kind == "dim_mismatch" and rng.random() < 0.55:
         fixed_line = f"net = embed(V, {dm}) >> ffn({dm}, {dh}) >> out({dm}, V)"
-        return (
-            f'"Does this SEL code compile? `{one_line}`" asked James.\n'
-            f'"No, that SEL code does not compile because of a {reason}. To fix it, keep width {dm} matching across stages: `{fixed_line}`." said Lily.\n\n'
-        )
-    return (
-        f'"Does this SEL code compile? `{one_line}`" asked James.\n'
-        f'"No, that SEL code does not compile because of a {reason}." said Lily.\n\n'
-    )
+        fix_tail = f" (fix width {dm}: `{fixed_line}`)"
+    slots = {
+        "code": one_line,
+        "verdict_word": "No, that SEL code does not compile",
+        "verdict_phrase": "Rejected by the SEL check",
+        "verdict_lower": "the SEL compiler rejects it",
+        "reason": f"a {reason}",
+        "fix_tail": fix_tail,
+    }
+    q = DEFAULT_GRAMMAR.expand("sel.compile_q", rng, slots)
+    a = DEFAULT_GRAMMAR.expand("sel.compile_a", rng, slots)
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
 
 # ---------------------------------------------------------------------------
@@ -666,16 +778,17 @@ TOM_BEHAVIOR_CUES: tuple[tuple[str, str], ...] = (
 
 
 def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
-    males = TOM_TRAIN_MALES if exclude_heldout else (*TOM_TRAIN_MALES, "Caleb")
-    females = TOM_TRAIN_FEMALES if exclude_heldout else (*TOM_TRAIN_FEMALES, "Hazel")
     containers = TOM_TRAIN_CONTAINERS if exclude_heldout else (*TOM_TRAIN_CONTAINERS, "cabinet", "lockbox")
     objs = TOM_TRAIN_OBJECTS if exclude_heldout else (*TOM_TRAIN_OBJECTS, ("silver telescope", "aimed it at the moon"))
 
-    male = rng.choice(males)
-    female = rng.choice(females)
-    speaker = rng.choice((*males, *females))
+    m_ent = fake_person(rng, gender="male", exclude_heldout=exclude_heldout)
+    f_ent = fake_person(rng, gender="female", exclude_heldout=exclude_heldout, exclude=(m_ent.name,))
+    s_ent = fake_person(rng, exclude_heldout=exclude_heldout, exclude=(m_ent.name, f_ent.name))
+    male, female, speaker = m_ent.name, f_ent.name, s_ent.name
+    city = fake_city(rng)
     c1, c2 = rng.sample(containers, 2)
     (obj_a, act_a), (obj_b, _) = rng.sample(objs, 2)
+    opener = DEFAULT_GRAMMAR.expand("_q_opener", rng, {})
 
     rung = rng.choice(
         (
@@ -698,83 +811,91 @@ def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
         )
     )
 
+    if rung in ("what_am_i_thinking_false_belief", "what_am_i_thinking_witnessed"):
+        saw = rung == "what_am_i_thinking_witnessed"
+        vis_clause = (
+            f"{s_ent.subj} stayed watching right there"
+            if saw
+            else f"{s_ent.subj} stepped outside out of sight"
+        )
+        believed_c = c2 if saw else c1
+        why_clause = (
+            f"{s_ent.subj} watched {male} move it into the {c2}"
+            if saw
+            else f"{s_ent.subj} never saw {male} move it out of the {c1}"
+        )
+        slots = {
+            "city": city,
+            "actor_a": speaker,
+            "actor_b": male,
+            "believer": speaker,
+            "obj": obj_a,
+            "c1": c1,
+            "c2": c2,
+            "vis_clause": vis_clause,
+            "believed_c": believed_c,
+            "why_clause": why_clause,
+        }
+        setup = DEFAULT_GRAMMAR.expand("tom.belief_setup", rng, slots)
+        q = f"{setup} {DEFAULT_GRAMMAR.expand('tom.belief_q', rng, slots)}"
+        a = DEFAULT_GRAMMAR.expand("tom.belief_a", rng, slots)
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
+
     if rung == "who_are_you":
         return (
-            f'"Hello! My name is {speaker}, and {male} is waiting outside." said {speaker}.\n'
+            f'"{opener}Hello! My name is {speaker}, and {male} is waiting outside." said {speaker}.\n'
             f'"Hi {speaker}! Come on in." said Lily.\n'
-            f'"Who are you?" asked {speaker}.\n'
-            f'"I am Lily." said Lily.\n\n'
+            f'"{rng.choice(("Who are you?", "Remind me who you are?", "What is your name?") )}" asked {speaker}.\n'
+            f'"{rng.choice(("I am Lily.", "My name is Lily!", f"I am Lily, glad to meet you, {speaker}."))}" said Lily.\n\n'
         )
     if rung == "who_am_i_known":
         return (
-            f'"Hi Lily, my name is {speaker}!" said {speaker}.\n'
-            f'"Hi {speaker}! Let\'s build a castle together." said Lily.\n'
+            f'"{opener}Hi Lily, my name is {speaker}!" said {speaker}.\n'
+            f'"Hi {speaker}! Let\'s try a puzzle together." said Lily.\n'
             f'"Wait—who am I?" asked {speaker}.\n'
-            f'"You are {speaker}!" said Lily.\n\n'
+            f'"{rng.choice((f"You are {speaker}!", f"Your name is {speaker}.", f"You told me you are {speaker}!"))}" said Lily.\n\n'
         )
     if rung == "who_am_i_unknown":
+        unknown_replies = (
+            "You haven't told me your name yet! What is your name?",
+            "I do not know your name yet because you have not introduced yourself.",
+            "You haven't shared your name yet—who are you?",
+        )
         return (
-            f'"Hello! Let\'s build a tall castle with pillows!" said Visitor.\n'
+            f'"{opener}Hello! Let\'s build a tall tower in {city}!" said Visitor.\n'
             f'"Hi! I am Lily. That sounds fun!" said Lily.\n'
             f'"Who am I?" asked Visitor.\n'
-            f'"You haven\'t told me your name yet! What is your name?" said Lily.\n\n'
+            f'"{rng.choice(unknown_replies)}" said Lily.\n\n'
         )
     if rung == "who_is_he_she":
         ask_he = rng.random() < 0.5
         if ask_he:
-            return (
-                f'"{male} stood by the {c1}, while {female} held the {obj_a}." said James.\n'
-                f'"I see both of them." said Lily.\n'
-                f'"Who is he?" asked James.\n'
-                f'"He is {male}, the friend standing by the {c1}." said Lily.\n\n'
-            )
-        return (
-            f'"{male} stood by the {c1}, while {female} held the {obj_a}." said James.\n'
-            f'"I see both of them." said Lily.\n'
-            f'"Who is she?" asked James.\n'
-            f'"She is {female}, the friend holding the {obj_a}." said Lily.\n\n'
-        )
+            q = f"{opener}{male} stood by the {c1}, while {female} held the {obj_a}. Who is he?"
+            a = rng.choice((f"He is {male}, standing by the {c1}.", f"{male}—he is the one by the {c1}."))
+        else:
+            q = f"{opener}{male} stood by the {c1}, while {female} held the {obj_a}. Who is she?"
+            a = rng.choice((f"She is {female}, holding the {obj_a}.", f"{female}—she is holding the {obj_a}."))
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
     if rung == "what_is_it":
-        return (
-            f'"On the table sat a {obj_b} and a {obj_a}. {female} picked up the {obj_a} and {act_a}." said James.\n'
-            f'"I watched her use it carefully." said Lily.\n'
-            f'"What is it?" asked James.\n'
-            f'"It is the {obj_a}." said Lily.\n\n'
-        )
+        q = f"{opener}On the table sat a {obj_b} and a {obj_a}. {female} picked up the {obj_a} and {act_a}. What did {f_ent.subj} use?"
+        a = rng.choice((f"It is the {obj_a}.", f"{f_ent.Subj} used the {obj_a}!", f"The {obj_a}."))
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
     if rung == "what_are_you_thinking":
         return (
-            f'"I just peeked inside the {c1} and saw the {obj_a} tucked inside, while the {c2} was empty." said Lily.\n'
-            f'"What are you thinking, Lily?" asked James.\n'
-            f'"I am thinking about the {obj_a} hidden inside the {c1}." said Lily.\n\n'
-        )
-    if rung == "what_am_i_thinking_false_belief":
-        return (
-            f'"I put the {obj_a} in the {c1}, and then I stepped outside while {male} quietly moved it to the {c2}." said James.\n'
-            f'"I saw {male} move it while you were gone." said Lily.\n'
-            f'"Before anyone told me, what was I thinking—where did I think the {obj_a} was?" asked James.\n'
-            f'"You were thinking the {obj_a} was still in the {c1}, because you didn\'t see {male} move it to the {c2}." said Lily.\n\n'
-        )
-    if rung == "what_am_i_thinking_witnessed":
-        return (
-            f'"I put the {obj_a} in the {c1}, and I stayed right here watching while {male} moved it into the {c2}." said James.\n'
-            f'"We both watched him move it." said Lily.\n'
-            f'"What am I thinking—where do I think the {obj_a} is now?" asked James.\n'
-            f'"You are thinking the {obj_a} is in the {c2}, because you watched {male} move it there." said Lily.\n\n'
+            f'"I just peeked inside the {c1} in {city} and saw the {obj_a} tucked inside, while the {c2} was empty." said Lily.\n'
+            f'"{opener}What are you thinking, Lily?" asked {speaker}.\n'
+            f'"{rng.choice((f"I am thinking about the {obj_a} inside the {c1}.", f"On my mind is the {obj_a} tucked in the {c1}!"))}" said Lily.\n\n'
         )
     if rung == "i_notice_you_cue":
         cue, reply = rng.choice(TOM_BEHAVIOR_CUES)
-        return (
-            f'"{cue}" said James.\n'
-            f'"{reply}" said Lily.\n\n'
-        )
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=f"{opener}{cue}", answer=reply)
     if rung == "i_notice_you_caught":
         return (
             f'"I quietly hid the {obj_a} behind my back as a surprise." said Lily.\n'
-            f'"I notice you are hiding something behind your back, Lily!" said James.\n'
-            f'"You noticed! I hid the {obj_a} behind my back as a surprise for you." said Lily.\n\n'
+            f'"{opener}I notice you are hiding something behind your back, Lily!" said {speaker}.\n'
+            f'"{rng.choice((f"You noticed! I hid the {obj_a} as a surprise for you.", f"Good catch—it is the {obj_a} behind my back!"))}" said Lily.\n\n'
         )
 
-    # Purely non-spatial text-based Theory of Mind rungs (zero rooms, zero physical containers!)
     topic_lbl, old_val, new_val = rng.choice(
         (
             ("the choir song", "Morning Bell", "River Waltz"),
@@ -784,59 +905,81 @@ def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
         )
     )
     if rung == "recursive_belief_outdated":
-        return (
-            f'"At noon everyone agreed {topic_lbl} would be \'{old_val}\'. Later, {male} and I changed {topic_lbl} to \'{new_val}\', and {male} knows nobody has told {female} yet." said James.\n'
-            f'"What does {male} think {female} believes {topic_lbl} is?" asked James.\n'
-            f'"{male} thinks {female} still believes {topic_lbl} is \'{old_val}\', because he knows she hasn\'t been told about \'{new_val}\' yet." said Lily.\n\n'
+        q = (
+            f"{opener}At noon in {city} everyone agreed {topic_lbl} would be '{old_val}'. "
+            f"Later, {male} and I changed {topic_lbl} to '{new_val}', and {male} knows nobody has told {female} yet. "
+            f"What does {male} think {female} believes {topic_lbl} is?"
         )
+        a = rng.choice(
+            (
+                f"{male} thinks {female} still believes {topic_lbl} is '{old_val}', because {m_ent.subj} knows {f_ent.subj} hasn't been told about '{new_val}'.",
+                f"'{old_val}'—{male} knows {female} has not heard the update to '{new_val}' yet.",
+            )
+        )
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
     if rung == "recursive_belief_updated":
-        return (
-            f'"First {topic_lbl} was \'{old_val}\'. Then while {male} was listening, I told {female} we changed {topic_lbl} to \'{new_val}\', and {female} repeated \'{new_val}\' back." said James.\n'
-            f'"What does {male} think {female} believes {topic_lbl} is now?" asked James.\n'
-            f'"{male} thinks {female} believes {topic_lbl} is \'{new_val}\', because he heard her confirm the update." said Lily.\n\n'
+        q = (
+            f"{opener}First {topic_lbl} was '{old_val}'. Then while {male} was listening, "
+            f"I told {female} we changed {topic_lbl} to '{new_val}', and {f_ent.subj} repeated '{new_val}' back. "
+            f"What does {male} think {female} believes {topic_lbl} is now?"
         )
+        a = rng.choice(
+            (
+                f"{male} thinks {female} believes {topic_lbl} is '{new_val}', because {m_ent.subj} heard {f_ent.obj} confirm the change.",
+                f"'{new_val}'—{male} witnessed {female} repeat the updated choice.",
+            )
+        )
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
     if rung == "hidden_motive_pragmatic":
         kind = rng.randint(0, 2)
         if kind == 0:
-            return (
-                f'"{male} tasted {female}\'s lemonade, winced privately because it was way too sour, and smiled saying, \'Thank you for making this, {female}!\'" said James.\n'
-                f'"What did {male} really think, and why did he say thank you?" asked James.\n'
-                f'"{male} actually thought the lemonade was too sour, and he thanked {female} politely so he wouldn\'t hurt her feelings." said Lily.\n\n'
+            q = (
+                f"{opener}{male} tasted {female}'s lemonade, winced privately because it was too sour, "
+                f"and smiled saying, 'Thank you for making this, {female}!' What did {m_ent.subj} really think and why say thanks?"
             )
-        if kind == 1:
-            return (
-                f'"In their guessing game, {male} drew the weakest card, grinned boldly, and said, \'You can\'t beat my hand!\'" said James.\n'
-                f'"What is {male} doing with his words?" asked James.\n'
-                f'"{male} is bluffing—he knows his card is weak and is pretending to be confident." said Lily.\n\n'
+            a = f"{male} privately found it sour, and {m_ent.subj} thanked {female} kindly to spare {f_ent.poss} feelings."
+        elif kind == 1:
+            q = (
+                f"{opener}In {city}'s card game, {male} drew the weakest card, grinned boldly, and declared, "
+                f"'Nobody can beat my hand!' What is {male} doing?"
             )
-        return (
-            f'"{female} was writing a surprise birthday card for {male}, so when {male} saw her pen she said, \'I am just practicing my handwriting.\'" said James.\n'
-            f'"Why didn\'t {female} mention the birthday card?" asked James.\n'
-            f'"{female} kept the card secret to protect the birthday surprise for {male}." said Lily.\n\n'
-        )
+            a = f"{male} is bluffing—{m_ent.subj} knows {m_ent.poss} card is weak and is projecting confidence."
+        else:
+            q = (
+                f"{opener}{female} was writing a surprise card for {male}, so when {m_ent.subj} saw {f_ent.poss} pen "
+                f"{f_ent.subj} claimed, 'Just practicing handwriting.' Why hide the card?"
+            )
+            a = f"{female} concealed it so {f_ent.subj} could protect the surprise for {male}."
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
     if rung == "counterfactual_perspective":
         if rng.random() < 0.5:
-            return (
-                f'"{female} kept her promise to share the storybook with {male}, so {male} felt happy and trusted her." said James.\n'
-                f'"If {female} had broken her promise and kept every page to herself instead, how would {male} have felt?" asked James.\n'
-                f'"If {female} had broken her promise, {male} would have felt left out and trusted her less." said Lily.\n\n'
+            q = (
+                f"{opener}{female} kept {f_ent.poss} promise to share the book with {male}, so {m_ent.subj} trusted {f_ent.obj}. "
+                f"If {female} had broken {f_ent.poss} promise instead, how would {male} have felt?"
             )
-        return (
-            f'"{male} interrupted {female} while she was speaking, so {female} grew quiet." said James.\n'
-            f'"If {male} had waited patiently for {female} to finish instead, what would {female} likely have done?" asked James.\n'
-            f'"If {male} had listened patiently, {female} would have felt respected and kept sharing her ideas." said Lily.\n\n'
-        )
+            a = f"Had {female} broken {f_ent.poss} promise, {male} would have felt excluded and trusted {f_ent.obj} less."
+        else:
+            q = (
+                f"{opener}{male} interrupted {female} mid-sentence, so {f_ent.subj} fell quiet. "
+                f"Had {male} waited patiently for {f_ent.obj} to finish, what would {female} likely have done?"
+            )
+            a = f"With patient listening from {male}, {female} would have felt respected and kept sharing {f_ent.poss} ideas."
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
     if rung == "metacognitive_underdetermined":
-        return (
-            f'"Clue one: either {male} or {female} hummed the tune. Clue two: whoever hummed the tune loves music—and both {male} and {female} love music!" said James.\n'
-            f'"Can you be certain who hummed the tune yet, and why?" asked James.\n'
-            f'"No, I cannot be certain yet—both {male} and {female} match the clue, so I need one more discriminating fact." said Lily.\n\n'
+        q = (
+            f"{opener}Clue one: either {male} or {female} hummed the tune in {city}. "
+            f"Clue two: whoever hummed it loves music—and both {male} and {female} love music! Can you be certain who hummed it yet?"
         )
-    return (
-        f'"Clue one: either {male} or {female} solved the riddle. Clue two: whoever solved it knows French, and {male} has never studied French while {female} speaks it well." said James.\n'
-        f'"Can you be certain who solved the riddle, and why?" asked James.\n'
-        f'"Yes, I can be certain {female} solved it, because the second clue rules out {male}." said Lily.\n\n'
+        a = f"No, I cannot be certain yet—both {male} and {female} satisfy the clue, so one discriminating fact is still needed."
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
+    lang = fake_language(rng)
+    country = fake_country(rng)
+    q = (
+        f"{opener}Clue one: either {male} or {female} translated the postcard from {country}. "
+        f"Clue two: the translator speaks {lang}; {male} never studied {lang} while {female} speaks {lang} fluently. Can you be certain who translated it?"
     )
+    a = f"Yes—{female} translated the postcard from {country}, because the {lang} clue rules out {male}."
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
 
 
 # ---------------------------------------------------------------------------
@@ -964,8 +1107,7 @@ MORPH_TRAIN_CONTRASTIVE_PAIRS: tuple[tuple[str, str, str], ...] = (
 
 
 def _render_morphosyntax_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
-    """Synthesize a fresh programmatic Gender, Number, or Part-of-Speech episode (strictly excluding A15 OOD items)."""
-    _ = exclude_heldout  # Train banks strictly exclude A15 heldout items (heroine/reindeer/well/right/sweetness/brush)
+    """Synthesize a fresh programmatic Gender, Number, or Part-of-Speech episode via `DEFAULT_GRAMMAR`."""
     rung = rng.choice(
         (
             "gender_pronoun_anaphora",
@@ -979,121 +1121,304 @@ def _render_morphosyntax_episode(rng: random.Random, *, exclude_heldout: bool = 
             "pos_contrastive_role_pair",
         )
     )
-    fem = rng.choice(TOM_TRAIN_FEMALES)
-    mal = rng.choice(TOM_TRAIN_MALES)
+    f_ent = fake_person(rng, gender="female", exclude_heldout=exclude_heldout)
+    m_ent = fake_person(rng, gender="male", exclude_heldout=exclude_heldout, exclude=(f_ent.name,))
+    fem, mal = f_ent.name, m_ent.name
+    speaker = _sample_asker(rng, exclude=(fem, mal))
     grp = rng.choice(("the swallows", "the twins", "the musicians", "the bakers"))
 
     if rung == "gender_pronoun_anaphora":
         mode = rng.randint(0, 2)
         if mode == 0:
-            return (
-                f'"{fem} stood beside {mal} near the stone fountain while {grp} practiced nearby. After a moment, she tucked her sketchbook into the canvas bag." said James.\n'
-                f'"I tracked who had the sketchbook." said Lily.\n'
-                f'"Who tucked the sketchbook into the canvas bag?" asked James.\n'
-                f'"{fem}." said Lily.\n\n'
-            )
-        if mode == 1:
-            return (
-                f'"{mal} chatted with {fem} near the stone fountain while {grp} practiced nearby. After a moment, he tucked his sketchbook into the canvas bag." said James.\n'
-                f'"I tracked who had the sketchbook." said Lily.\n'
-                f'"Who tucked the sketchbook into the canvas bag?" asked James.\n'
-                f'"{mal}." said Lily.\n\n'
-            )
-        return (
-            f'"{grp.capitalize()} waved to {fem} and {mal} beside the stone fountain. After a moment, they tucked their sketchbooks into the canvas bag." said James.\n'
-            f'"I tracked who had the sketchbooks." said Lily.\n'
-            f'"Who tucked the sketchbook into the canvas bag?" asked James.\n'
-            f'"{grp}." said Lily.\n\n'
-        )
-
-    if rung == "gender_lexical_kinship":
+            scene_text = f"{fem} stood beside {mal} near the fountain while {grp} practiced; {f_ent.subj} tucked {f_ent.poss} sketchbook into the bag."
+            gold_ans, axis_name, feature_note = fem, "gender", f"'{f_ent.subj}/{f_ent.poss}' binds to {fem}"
+        elif mode == 1:
+            scene_text = f"{mal} chatted with {fem} near the fountain while {grp} practiced; {m_ent.subj} tucked {m_ent.poss} sketchbook into the bag."
+            gold_ans, axis_name, feature_note = mal, "gender", f"'{m_ent.subj}/{m_ent.poss}' binds to {mal}"
+        else:
+            scene_text = f"{grp.capitalize()} waved to {fem} and {mal} by the fountain; they tucked their sketchbooks into the bag."
+            gold_ans, axis_name, feature_note = grp, "number", f"plural 'they/their' binds to {grp}"
+        question_text = "Who tucked the sketchbook away?"
+    elif rung == "gender_lexical_kinship":
         fem_r, mal_r, plr_r, obj_r = rng.choice(MORPH_TRAIN_GENDER_ROLES)
         if rng.random() < 0.5:
-            return (
-                f'"{fem_r.capitalize()} greeted {mal_r} beside {obj_r} while {plr_r} watched, and then she rang the silver bell." said James.\n'
-                f'"Who rang the silver bell?" asked James.\n'
-                f'"{fem_r}." said Lily.\n\n'
-            )
-        return (
-            f'"{mal_r.capitalize()} greeted {fem_r} beside {obj_r} while {plr_r} watched, and then he rang the silver bell." said James.\n'
-            f'"Who rang the silver bell?" asked James.\n'
-            f'"{mal_r}." said Lily.\n\n'
-        )
-
-    if rung == "gender_multi_hop_swap":
+            scene_text = f"{fem_r.capitalize()} greeted {mal_r} beside {obj_r} while {plr_r} watched, and then she rang the bell."
+            gold_ans, feature_note = fem_r, f"feminine 'she' matches {fem_r}"
+        else:
+            scene_text = f"{mal_r.capitalize()} greeted {fem_r} beside {obj_r} while {plr_r} watched, and then he rang the bell."
+            gold_ans, feature_note = mal_r, f"masculine 'he' matches {mal_r}"
+        axis_name, question_text = "gender", "Who rang the bell?"
+    elif rung == "gender_multi_hop_swap":
         item_f, item_m = "the red ribbon", "the wooden flute"
         if rng.random() < 0.5:
-            return (
-                f'"At first, {fem} held {item_f} and {mal} held {item_m}, while the glass marble stayed in the drawer. Then {fem} traded items with him, and right afterward she set what she was holding onto the bench." said James.\n'
-                f'"What did {fem} set onto the bench?" asked James.\n'
-                f'"{item_m}." said Lily.\n\n'
-            )
-        return (
-            f'"At first, {fem} held {item_f} and {mal} held {item_m}, while the glass marble stayed in the drawer. Then {fem} traded items with him, and right afterward he set what he was holding onto the bench." said James.\n'
-            f'"What did {mal} set onto the bench?" asked James.\n'
-            f'"{item_f}." said Lily.\n\n'
-        )
-
-    if rung == "number_zero_plural_verb":
+            scene_text = f"{fem} held {item_f} and {mal} held {item_m}; {fem} traded items with {m_ent.obj}, and {f_ent.subj} set what {f_ent.subj} held onto the bench."
+            question_text, gold_ans, feature_note = f"What did {fem} set onto the bench?", item_m, f"after trading with {mal}, {f_ent.subj} held {item_m}"
+        else:
+            scene_text = f"{fem} held {item_f} and {mal} held {item_m}; {fem} traded items with {m_ent.obj}, and {m_ent.subj} set what {m_ent.subj} held onto the bench."
+            question_text, gold_ans, feature_note = f"What did {mal} set onto the bench?", item_f, f"after trading with {fem}, {m_ent.subj} held {item_f}"
+        axis_name = "gender"
+    elif rung == "number_zero_plural_verb":
         noun, loc, v_sg, v_pl, gerund = rng.choice(MORPH_TRAIN_ZERO_PLURALS)
         is_sg = rng.random() < 0.5
         verb = v_sg if is_sg else v_pl
-        ans = f"Exactly one {noun}" if is_sg else f"More than one {noun}"
-        return (
-            f'"Listen closely to the verb agreement: The {noun} {loc} {verb} quietly at dawn." said James.\n'
-            f'"How many {noun} are {gerund}?" asked James.\n'
-            f'"{ans}." said Lily.\n\n'
-        )
-
-    if rung == "number_pronoun_it_vs_them":
-        sg_np, pl_np, cont_np, actor = rng.choice(MORPH_TRAIN_IT_THEM)
+        scene_text = f"The {noun} {loc} {verb} quietly at dawn."
+        question_text = f"How many {noun} are {gerund}?"
+        gold_ans = f"Exactly one {noun}" if is_sg else f"More than one {noun}"
+        axis_name, feature_note = "number", f"verb '{verb}' marks {'singular' if is_sg else 'plural'} agreement"
+    elif rung == "number_pronoun_it_vs_them":
+        sg_np, pl_np, cont_np, _ = rng.choice(MORPH_TRAIN_IT_THEM)
+        actor = fake_person(rng, exclude_heldout=exclude_heldout, exclude=(fem, mal))
         if rng.random() < 0.5:
-            return (
-                f'"Beside {cont_np} lay {sg_np} and {pl_np}. {actor} picked it up carefully and carried it inside." said James.\n'
-                f'"What did {actor} carry inside when the sentence said \'it\'?" asked James.\n'
-                f'"{sg_np}." said Lily.\n\n'
-            )
-        return (
-            f'"Beside {cont_np} lay {pl_np} and {sg_np}. {actor} picked them up carefully and carried them inside." said James.\n'
-            f'"What did {actor} carry inside when the sentence said \'them\'?" asked James.\n'
-            f'"{pl_np}." said Lily.\n\n'
-        )
-
-    if rung == "number_attraction_agreement":
+            scene_text = f"Beside {cont_np} lay {sg_np} and {pl_np}. {actor.name} picked it up carefully."
+            question_text, gold_ans, feature_note = f"What did {actor.name} pick up with 'it'?", sg_np, "singular 'it' selects the singular noun phrase"
+        else:
+            scene_text = f"Beside {cont_np} lay {pl_np} and {sg_np}. {actor.name} picked them up carefully."
+            question_text, gold_ans, feature_note = f"What did {actor.name} pick up with 'them'?", pl_np, "plural 'them' selects the plural noun phrase"
+        axis_name = "number"
+    elif rung == "number_attraction_agreement":
         sg_h, pl_h, pl_attr, sg_attr, pred = rng.choice(MORPH_TRAIN_ATTRACTION)
         if rng.random() < 0.5:
-            return (
-                f'"Fill in the verb that agrees in number with the true subject: \'The {sg_h} of {pl_attr} ___ {pred}.\'" asked James.\n'
-                f'"is." said Lily.\n\n'
-            )
-        return (
-            f'"Fill in the verb that agrees in number with the true subject: \'The {pl_h} of {sg_attr} ___ {pred}.\'" asked James.\n'
-            f'"are." said Lily.\n\n'
-        )
-
-    if rung == "pos_homograph_disambiguation":
+            scene_text = f"The {sg_h} of {pl_attr} ___ {pred}."
+            gold_ans, feature_note = "is", f"singular head '{sg_h}' governs singular 'is' despite plural '{pl_attr}'"
+        else:
+            scene_text = f"The {pl_h} of {sg_attr} ___ {pred}."
+            gold_ans, feature_note = "are", f"plural head '{pl_h}' governs plural 'are' despite '{sg_attr}'"
+        axis_name, question_text = "number", "Which verb agrees with the head noun?"
+    elif rung == "pos_homograph_disambiguation":
         word, by_pos = rng.choice(MORPH_TRAIN_HOMOGRAPHS)
         pos = rng.choice(("noun", "verb", "adjective", "adverb"))
-        sent = by_pos[pos]
-        return (
-            f'"Read this sentence: \'{sent}\' What part of speech is the word \'{word}\' in that sentence?" asked James.\n'
-            f'"{pos}." said Lily.\n\n'
-        )
-
-    if rung == "pos_derivational_slot":
+        scene_text = by_pos[pos].replace("Maya", fem).replace("Clara", fem).replace("Noah", mal).replace("Owen", mal)
+        question_text = f"What part of speech is '{word}' there?"
+        gold_ans, axis_name, feature_note = pos, "part-of-speech", f"'{word}' occupies a {pos} syntactic slot"
+    elif rung == "pos_derivational_slot":
         n_f, v_f, adj_f, adv_f, frames = rng.choice(MORPH_TRAIN_DERIVATIONS)
         pos = rng.choice(("noun", "verb", "adjective", "adverb"))
-        gold = {"noun": n_f, "verb": v_f, "adjective": adj_f, "adverb": adv_f}[pos]
-        return (
-            f'"Choose the form with the right part of speech to complete this sentence: \'{frames[pos]}\'" asked James.\n'
-            f'"{gold}." said Lily.\n\n'
-        )
+        gold_ans = {"noun": n_f, "verb": v_f, "adjective": adj_f, "adverb": adv_f}[pos]
+        scene_text = frames[pos].replace("Maya", fem).replace("Clara", fem).replace("Noah", mal).replace("Owen", mal)
+        question_text = "Which derived word form fits the blank?"
+        axis_name, feature_note = "part-of-speech", f"the blank requires a {pos} ('{gold_ans}')"
+    else:
+        word, scene_text, gold_ans = rng.choice(MORPH_TRAIN_CONTRASTIVE_PAIRS)
+        question_text = f"What are the two parts of speech of '{word}' in order?"
+        axis_name, feature_note = "part-of-speech", f"occurrence [1] and [2] fill {gold_ans} roles"
 
-    word, sent, gold = rng.choice(MORPH_TRAIN_CONTRASTIVE_PAIRS)
-    return (
-        f'"In the sentence \'{sent}\', the word \'{word}\' appears twice. What are its two parts of speech in order?" asked James.\n'
-        f'"{gold}." said Lily.\n\n'
-    )
+    slots = {
+        "scene_text": scene_text,
+        "question_text": question_text,
+        "question_lower": question_text[0].lower() + question_text[1:],
+        "gold_ans": gold_ans,
+        "gold_ans_cap": gold_ans[0].upper() + gold_ans[1:],
+        "axis_name": axis_name,
+        "feature_note": feature_note,
+    }
+    q = DEFAULT_GRAMMAR.expand("morph.probe_q", rng, slots)
+    a = DEFAULT_GRAMMAR.expand("morph.probe_a", rng, slots)
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
+
+
+# ---------------------------------------------------------------------------
+# 9. Pocket Clue (`clue`: Text-Based Hidden-Card Elimination & Pass Deduction)
+# ---------------------------------------------------------------------------
+
+CLUE_TRAIN_ITEMS: tuple[str, ...] = (
+    "the brass lantern",
+    "the velvet ribbon",
+    "the wooden whistle",
+    "the silver spoon",
+)
+CLUE_TRAIN_ROOMS: tuple[str, ...] = (
+    "the Library",
+    "the Kitchen",
+    "the Ballroom",
+    "the Greenhouse",
+)
+
+
+def _render_clue_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Synthesize a fresh text-based Clue card-elimination or public-pass deduction episode via `DEFAULT_GRAMMAR`."""
+    titles = ("Captain", "Doctor", "Lady", "Professor")
+    used_ln: set[str] = set()
+    suspects: list[str] = []
+    for t in titles:
+        ln = fake_last_name(rng, exclude_heldout=exclude_heldout, exclude=used_ln)
+        used_ln.add(ln)
+        suspects.append(f"{t} {ln}")
+    items = list(CLUE_TRAIN_ITEMS)
+    rooms = list(CLUE_TRAIN_ROOMS)
+    pa = fake_person(rng, exclude_heldout=exclude_heldout)
+    pb = fake_person(rng, exclude_heldout=exclude_heldout, exclude=(pa.name,))
+    speaker = _sample_asker(rng, exclude=(pa.name, pb.name))
+    city = fake_city(rng)
+    rng.shuffle(suspects)
+    rng.shuffle(items)
+    rng.shuffle(rooms)
+
+    rung = rng.choice(("direct_elim", "public_pass", "witnessed_private_show", "joint_envelope"))
+    if rung == "direct_elim":
+        c_own1, c_own2, c_shown, c_env = suspects[0], suspects[1], suspects[2], suspects[3]
+        deck_str = ", ".join(sorted(suspects))
+        evidence_str = f"Lily holds {c_own1} and {c_own2}, and {pa.name} privately showed {c_shown}."
+        clue_question = "Which suspect is inside the Mystery Envelope?"
+        gold_card = c_env
+        elim_reason = f"{c_own1}, {c_own2}, and {c_shown} are accounted for"
+    elif rung == "public_pass":
+        i_p1, i_p2, i_lily, i_tgt = items[0], items[1], items[2], items[3]
+        deck_str = ", ".join(sorted(items))
+        evidence_str = (
+            f"{pb.name} holds one item card, Lily holds {i_lily}, and {pb.name} passed on both "
+            f"({suspects[0]}, {i_p1}, {rooms[0]}) and ({suspects[0]}, {i_p2}, {rooms[0]})."
+        )
+        clue_question = f"Which item card does {pb.name} hold?"
+        gold_card = i_tgt
+        elim_reason = f"{pb.subj} passed on {i_p1} and {i_p2} while Lily holds {i_lily}"
+    elif rung == "witnessed_private_show":
+        s_sug, i_sug, r_sug = suspects[0], items[0], rooms[0]
+        deck_str = f"{s_sug}, {i_sug}, {r_sug}"
+        evidence_str = (
+            f"{pa.name} suggested ({s_sug}, {i_sug}, {r_sug}), {pb.name} secretly showed {pa.obj} one card, "
+            f"and Lily holds both {s_sug} and {r_sug}."
+        )
+        clue_question = f"Which card did {pb.name} secretly show {pa.name}?"
+        gold_card = i_sug
+        elim_reason = f"Lily holds {s_sug} and {r_sug}, leaving only {i_sug}"
+    else:
+        s_env, s_e1, s_e2, s_e3 = suspects
+        i_env, i_e1, i_e2, i_e3 = items
+        r_env, r_e1, r_e2, r_e3 = rooms
+        deck_str = f"4 suspects, 4 items, 4 rooms"
+        evidence_str = (
+            f"Suspects: {', '.join(sorted(suspects))}; Items: {', '.join(sorted(items))}; Rooms: {', '.join(sorted(rooms))}. "
+            f"Lily holds {s_e1}, {s_e2}, {i_e1}, {i_e2}, {r_e1}, {r_e2}, and {pa.name} showed {s_e3}, {i_e3}, {r_e3}."
+        )
+        clue_question = "What is the full Mystery Envelope solution?"
+        gold_card = f"{s_env} with {i_env} in {r_env}"
+        elim_reason = "the other three cards in every category are eliminated"
+
+    slots = {
+        "city": city,
+        "deck_str": deck_str,
+        "evidence_str": evidence_str,
+        "clue_question": clue_question,
+        "gold_card": gold_card,
+        "elim_reason": elim_reason,
+    }
+    q = DEFAULT_GRAMMAR.expand("clue.deduce_q", rng, slots)
+    a = DEFAULT_GRAMMAR.expand("clue.deduce_a", rng, slots)
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
+
+
+# ---------------------------------------------------------------------------
+# 10. Mental LIFO Stack & Nested Subgoal Return (`mental_stack`, Animal 18)
+# ---------------------------------------------------------------------------
+
+STACK_TRAIN_TOKENS: tuple[str, ...] = (
+    "Acorn", "Beacon", "Cedar", "Drift", "Ember", "Falcon", "Harbor", "Lantern",
+)
+STACK_TRAIN_SUBGOALS: tuple[str, ...] = (
+    "mending the sail",
+    "finding the needle",
+    "lighting the candle",
+    "unlocking the drawer",
+    "sorting the keys",
+    "drying the matches",
+)
+STACK_TRAIN_CONTAINERS: tuple[str, ...] = (
+    "the cedar chest", "the velvet bag", "the brass locket", "the paper folder", "the tin canister",
+)
+# Strictly withheld OOD tokens/subgoals/containers for `mental_stack` probes:
+# Quartz, Summit, Tundra, Velvet, Willow, Zephyr, Cobalt, Prism / charting the reef / walnut trunk
+
+
+def _render_mental_stack_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Synthesize a fresh LIFO Mental Stack or nested subgoal/container/clause episode (`SYM_LIFO_STACK`)."""
+    _ = exclude_heldout  # Train pools are strictly disjoint from Quartz/Summit/Tundra/Velvet & charting the reef
+    actor = fake_person(rng, exclude_heldout=exclude_heldout)
+    speaker = _sample_asker(rng, exclude=(actor.name,))
+    city = fake_city(rng)
+    rung = rng.choice(("push_pop", "nested_subgoal", "nested_dyck", "center_embedded"))
+
+    if rung == "push_pop":
+        a, b, c, d = rng.sample(STACK_TRAIN_TOKENS, 4)
+        pat = rng.randint(0, 3)
+        if pat == 0:
+            ops = (("push", a), ("push", b), ("push", c), ("pop", ""), ("push", d), ("pop", ""))
+        elif pat == 1:
+            ops = (("push", a), ("push", b), ("pop", ""), ("push", c), ("push", d), ("pop", ""), ("pop", ""))
+        elif pat == 2:
+            ops = (("push", a), ("push", b), ("pop", ""), ("push", c), ("push", d), ("pop", ""))
+        else:
+            ops = (("push", a), ("pop", ""), ("push", b), ("push", c), ("pop", ""), ("push", d))
+        stack: list[str] = []
+        step_strs: list[str] = []
+        popped_list: list[str] = []
+        for kind, val in ops:
+            if kind == "push":
+                stack.append(val)
+                step_strs.append(f"push {val}")
+            else:
+                popped_list.append(stack.pop())
+                step_strs.append("pop top")
+        top_item = stack[-1]
+        ops_trace = ", then ".join(step_strs) + "."
+        stack_question = "Which item sits on top of the stack now?"
+        stack_reason = f"popping removed {' and '.join(popped_list)} in LIFO order, leaving {top_item} on top"
+    elif rung == "nested_subgoal":
+        t0, t1, t2, t3 = rng.sample(STACK_TRAIN_SUBGOALS, 4)
+        if rng.random() < 0.5:
+            ops_trace = (
+                f"{actor.name} started {t0}, paused {actor.poss} work to start {t1}, paused again for {t2} "
+                f"and finished that immediate step, then paused for {t3} and finished that step too."
+            )
+            top_item = t1
+            stack_reason = f"both {t2} and {t3} popped off {actor.poss} task stack, returning to {t1}"
+        else:
+            ops_trace = (
+                f"{actor.name} began {t0}, paused {actor.poss} work for {t1} and finished it, "
+                f"then paused for {t2} and finished that side task too."
+            )
+            top_item = t0
+            stack_reason = f"side steps {t1} and {t2} completed and popped, resuming {t0}"
+        stack_question = f"Which paused task does {actor.subj} resume next?"
+    elif rung == "nested_dyck":
+        c0, c1, c2, c3 = rng.sample(STACK_TRAIN_CONTAINERS, 4)
+        if rng.random() < 0.5:
+            ops_trace = (
+                f"{actor.name} opened {c0}, opened {c1} inside it and closed the innermost one, "
+                f"then opened {c2}, opened {c3} inside it, and closed the innermost one."
+            )
+            top_item = c2
+            stack_reason = f"{c1} and {c3} were closed inside-out, leaving {c2} as the innermost open container"
+        else:
+            ops_trace = (
+                f"{actor.name} opened {c0}, opened {c1} inside it, opened {c2} inside that, "
+                f"and then closed the two innermost open containers in order."
+            )
+            top_item = c0
+            stack_reason = f"closing {c2} then {c1} unwinds back to outermost open {c0}"
+        stack_question = f"Which still-open container must {actor.name} close next?"
+    else:
+        p1 = fake_person(rng, exclude_heldout=exclude_heldout, exclude=(actor.name, speaker))
+        p2 = fake_person(rng, exclude_heldout=exclude_heldout, exclude=(actor.name, speaker, p1.name))
+        p3 = fake_person(rng, exclude_heldout=exclude_heldout, exclude=(actor.name, speaker, p1.name, p2.name))
+        ops_trace = (
+            f"'{actor.name}, whom {p1.name}—right after {p2.name} greeted {p3.name}—encouraged, rang the bell.'"
+        )
+        stack_question = "Unwinding the nested clauses, who rang the bell?"
+        top_item = actor.name
+        stack_reason = f"popping the inner clauses leaves outer subject {actor.name} linked to 'rang the bell'"
+
+    slots = {
+        "city": city,
+        "actor": actor.name,
+        "ops_trace": ops_trace,
+        "stack_question": stack_question,
+        "top_item": top_item,
+        "top_item_cap": top_item[0].upper() + top_item[1:],
+        "stack_reason": stack_reason,
+    }
+    q = DEFAULT_GRAMMAR.expand("stack.lifo_q", rng, slots)
+    a = DEFAULT_GRAMMAR.expand("stack.lifo_a", rng, slots)
+    return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker=speaker, question=q, answer=a)
 
 
 # ---------------------------------------------------------------------------
@@ -1107,8 +1432,8 @@ def render_schoolhouse_episode(
     exclude_heldout: bool = True,
     play_style_prob: float = 0.85,
 ) -> str:
-    # 24% grounded multi-turn 1-on-1 dyadic intro + follow-up Q&A so Turn 2+ never spawns Tom/narrator
-    if rng.random() < 0.24:
+    # 4% grounded multi-turn 1-on-1 small-talk (feelings, plans, greetings) alongside 20% modern plays
+    if rng.random() < 0.04:
         ep = _render_grounded_intro_episode(rng)
         return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
 
@@ -1129,6 +1454,10 @@ def render_schoolhouse_episode(
         ep = _render_tom_episode(rng, exclude_heldout=exclude_heldout)
     elif subj == "morphosyntax":
         ep = _render_morphosyntax_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "clue":
+        ep = _render_clue_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "mental_stack":
+        ep = _render_mental_stack_episode(rng, exclude_heldout=exclude_heldout)
     else:
         raise ValueError(f"Unhandled subject {subj!r}")
     return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
@@ -1601,6 +1930,36 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                 '"Choose the form with the right part of speech to complete this sentence: \'A spoonful of honey will ___ the herbal tea.\'" asked James.\nLily said, "',
                 "sweeten",
                 ("sweetness", "sweet", "sweetly"),
+            ),
+            # Pocket Clue (unseen Inspector Grey / Countess Rose / Mayor Birch / Scholar Thorne & copper compass / Observatory)
+            HeldoutSubjectProbe(
+                "clue",
+                "clue_direct_elim_ood",
+                '"In this Clue game, the four suspect cards are Countess Rose, Inspector Grey, Mayor Birch, Scholar Thorne, and exactly one is sealed inside the Mystery Envelope." said James.\nLily said, "I am looking at my cards: I hold Countess Rose and Mayor Birch in my own hand."\n"On Turn one, Hazel privately showed you Scholar Thorne. Which suspect must be sealed inside the Mystery Envelope?" asked James.\nLily said, "',
+                "Inspector Grey",
+                ("Scholar Thorne", "Countess Rose", "Mayor Birch"),
+            ),
+            HeldoutSubjectProbe(
+                "clue",
+                "clue_witnessed_private_show_ood",
+                '"In Clue, every card exists only once. Hazel just suggested (Countess Rose, the copper compass, the Observatory), and Caleb secretly showed Hazel one card so nobody else saw its face." said James.\nLily said, "Aha! I hold both Countess Rose and the Observatory right here in my own hand!"\n"Then which exact card did Caleb secretly show Hazel?" asked James.\nLily said, "',
+                "the copper compass",
+                ("the Observatory", "Countess Rose", "the ivory key"),
+            ),
+            # Mental Stack (unseen Quartz/Summit/Tundra/Velvet LIFO push/pop & unseen charting-the-reef subgoal stack)
+            HeldoutSubjectProbe(
+                "mental_stack",
+                "stack_push_pop_ood",
+                '"Track this mental stack: push Quartz, then push Summit, then push Tundra, then pop top, then push Velvet, then pop top. Which item sits on top of the stack now?" asked James.\nLily said, "',
+                "Summit",
+                ("Velvet", "Tundra", "Quartz"),
+            ),
+            HeldoutSubjectProbe(
+                "mental_stack",
+                "stack_nested_subgoal_ood",
+                '"Hazel started charting the reef, paused her work to start sharpening the compass, paused again for cleaning the lens and finished that immediate step, then paused for untying the pouch and finished that step too. Which paused task does she resume next?" asked James.\nLily said, "',
+                "sharpening the compass",
+                ("untying the pouch", "cleaning the lens", "charting the reef"),
             ),
         )
     )

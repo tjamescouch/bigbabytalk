@@ -303,7 +303,7 @@ def ensure_and_stage_colab_worker(
             else (["A100"], ["L4"], ["T4", "--high-mem"])
         )
         for flags in candidates:
-            cmd = [exe, "new", "-s", session, "-a", flags[0], *flags[1:]]
+            cmd = [exe, "new", "-s", session, "--gpu", flags[0], *flags[1:]]
             print(f"[colab-stage] Requesting Colab session {session!r} ({' '.join(flags)})...", flush=True)
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if r.returncode == 0:
@@ -883,7 +883,8 @@ def main(argv: list[str] | None = None) -> int:
 
         # Outer Nesterov step on Hub (`src/models/diloco.sel` on `--backend cpu` in IEEE-754 float64)
         min_quorum = 2 if cpu_math_worker is not None else 1
-        entry = hub.close_round(quorum=min_quorum, preserve_deltas_for_replay=True)
+        keep_deltas = hub.param_count < 150_000_000
+        entry = hub.close_round(quorum=min_quorum, preserve_deltas_for_replay=keep_deltas)
         if not args.no_hot_mirror:
             hot_mirror_big_lily_checkpoint(hub.theta)
 

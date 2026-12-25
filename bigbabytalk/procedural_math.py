@@ -1,11 +1,8 @@
-"""On-the-fly procedural basic arithmetic generator for specialist DiLoCo workers.
+"""On-the-fly procedural basic arithmetic generator via `TemplateGrammar` (`zero corpora, zero distillation`).
 
-Generates fresh, corpus-free arithmetic & counting dialogues in RAM on every DiLoCo
-round strictly from Python integer arithmetic (`+`, `-`, `*`, exact `/`, comparisons,
-and two-step mental basket updates), with zero static corpora and zero external LLM
-outputs. A fixed Latin-style set of operand pairs (`HELDOUT_OP_PAIRS`) is strictly
-excluded from training generation so every outer DiLoCo round can measure genuine
-out-of-distribution generalization on unseen arithmetic facts.
+Separates exact Python integer arithmetic (`SYM_ARITH`) + `Faker` proper nouns (`LEX_FAKER`)
+from randomized multi-variant surface realization (`bigbabytalk.template_grammar.DEFAULT_GRAMMAR`).
+Zero static story paragraphs or external LLM outputs exist anywhere in this module.
 """
 from __future__ import annotations
 
@@ -14,6 +11,9 @@ import random
 from typing import Callable
 
 import numpy as np
+
+from bigbabytalk.faker_entities import fake_city, fake_person_name
+from bigbabytalk.template_grammar import DEFAULT_GRAMMAR
 
 WORD_NUMS: dict[int, str] = {
     0: "zero",
@@ -56,7 +56,8 @@ ITEMS: tuple[str, ...] = (
     "flowers",
 )
 
-FRIENDS: tuple[str, ...] = ("Sam", "Maya", "Leo", "Zoe", " Clara", "Owen", "Milo", "Ruby")
+# Backwards-compatible export for legacy callers; new episodes sample `fake_person_name(rng)` dynamically.
+FRIENDS: tuple[str, ...] = ("Sam", "Maya", "Leo", "Zoe", "Clara", "Owen", "Milo", "Ruby")
 
 # Strictly withheld (op, a, b) triples never emitted during procedural training
 HELDOUT_ARITHMETIC_TRIPLES: frozenset[tuple[str, int, int]] = frozenset(
@@ -87,138 +88,131 @@ def _fmt_n(n: int, use_words: bool) -> str:
     return str(n)
 
 
-CASUAL_CHAT_ANCHORS: tuple[tuple[str, str], ...] = (
-    ("Hi!", "Hi! My name is Lily. Do you want to play outside?"),
-    ("Hello Lily", "Hello! I am happy to see you today. What should we build?"),
-    ("How are you?", "I am doing great! Sam and I were just looking for shiny pebbles by the stream."),
-    ("What is your name?", "My name is Lily."),
-    ("Let's build a fort!", "That sounds fun! We can use pillows and blankets to make a cozy roof."),
-    ("What is in your backpack?", "I packed a lantern, a red apple, and a ball of string for our adventure."),
-    ("Do you want to go to the park?", "Yes! Let's run to the swings and watch the birds in the tall trees."),
-    ("Look at that puppy!", "Aw, the puppy is wagging its tail! Let's be gentle so we don't scare it."),
-    ("Tell me a short story.", "Once upon a time, a brave little squirrel built a tiny boat out of bark and sailed across a quiet pond to share acorns with her friends."),
-    ("Who are your friends?", "Sam is my best friend, and we also play with Maya and Leo in the village."),
-)
-
-
 def _render_one_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
-    # Keep 55% natural non-math dialogue & mini-stories so `" asked James.\n"` never collapses into
-    # answering casual greetings with math jargon!
-    if rng.random() < 0.55:
-        u_msg, l_msg = rng.choice(CASUAL_CHAT_ANCHORS)
-        verb = rng.choice(("said", "asked")) if u_msg.endswith("?") else "said"
-        return f'"{u_msg}" {verb} James.\n"{l_msg}" said Lily.\n\n'
+    """Synthesize one symbolic arithmetic episode realized through randomized `DEFAULT_GRAMMAR` templates."""
+    g = DEFAULT_GRAMMAR
+    speaker = "James" if rng.random() < 0.70 else fake_person_name(rng, exclude_heldout=exclude_heldout)
+    friend = fake_person_name(rng, exclude_heldout=exclude_heldout, exclude=(speaker,))
+    friend2 = fake_person_name(rng, exclude_heldout=exclude_heldout, exclude=(speaker, friend))
+    city = fake_city(rng)
+    item = rng.choice(ITEMS)
+    use_words = rng.random() < 0.42
 
     kind = rng.choice(("add", "add", "sub", "sub", "mul", "div", "compare", "twostep"))
-    use_words = rng.random() < 0.42
-    item = rng.choice(ITEMS)
-    friend = rng.choice(FRIENDS).strip()
 
-    if kind == "add":
-        for _ in range(20):
-            a = rng.randint(0, 14)
-            b = rng.randint(0, 12)
-            if not exclude_heldout or ("add", a, b) not in HELDOUT_ARITHMETIC_TRIPLES:
-                break
-        c = a + b
-        sa, sb, sc = _fmt_n(a, use_words), _fmt_n(b, use_words), _fmt_n(c, use_words)
-        style = rng.randint(0, 3)
-        if style == 0:
-            op_sym = "plus" if use_words else "+"
-            return f'"What is {sa} {op_sym} {sb}?" asked James.\n"{sa.capitalize()} {op_sym} {sb} is {sc}!" said Lily.\n\n'
-        if style == 1 and 1 <= b <= 6:
-            steps = ", ".join(str(a + k) for k in range(1, b + 1))
-            return (
-                f'"Can you add {a} and {b}?" asked James.\n'
-                f'"Let\'s count up {b} from {a}: {steps}. So {a} plus {b} is {c}!" said Lily.\n\n'
-            )
-        if style == 2:
-            return (
-                f'"Lily had {sa} {item}, and {friend} gave her {sb} more. How many {item} does she have?" asked James.\n'
-                f'"{sa.capitalize()} plus {sb} is {sc}, so I have {sc} {item} now!" said Lily.\n\n'
-            )
-        return f"Question: {a} + {b} = ?\nAnswer: {a} + {b} = {c}.\n\n"
+    if kind in ("add", "sub", "mul", "div"):
+        if kind == "add":
+            for _ in range(24):
+                a, b = rng.randint(0, 14), rng.randint(0, 12)
+                if not (exclude_heldout and ("add", a, b) in HELDOUT_ARITHMETIC_TRIPLES):
+                    break
+            ans = a + b
+            op_sym, op_word, op_story, op_phrase = "+", "plus", "finds", "added to"
+        elif kind == "sub":
+            for _ in range(24):
+                a = rng.randint(2, 20)
+                b = rng.randint(1, a)
+                if not (exclude_heldout and ("sub", a, b) in HELDOUT_ARITHMETIC_TRIPLES):
+                    break
+            ans = a - b
+            op_sym, op_word, op_story, op_phrase = "-", "minus", "gives away", "minus"
+        elif kind == "mul":
+            for _ in range(24):
+                a, b = rng.randint(2, 6), rng.randint(2, 6)
+                if not (exclude_heldout and ("mul", a, b) in HELDOUT_ARITHMETIC_TRIPLES):
+                    break
+            ans = a * b
+            op_sym, op_word, op_story, op_phrase = "*", "times", "packs into groups of", "multiplied by"
+        else:
+            for _ in range(24):
+                b = rng.randint(2, 6)
+                ans = rng.randint(2, 6)
+                a = b * ans
+                if not (exclude_heldout and ("div", a, b) in HELDOUT_ARITHMETIC_TRIPLES):
+                    break
+            op_sym, op_word, op_story, op_phrase = "/", "divided by", "shares equally among", "divided into groups of"
 
-    if kind == "sub":
-        for _ in range(20):
-            a = rng.randint(2, 20)
-            b = rng.randint(0, a)
-            if not exclude_heldout or ("sub", a, b) not in HELDOUT_ARITHMETIC_TRIPLES:
-                break
-        c = a - b
-        sa, sb, sc = _fmt_n(a, use_words), _fmt_n(b, use_words), _fmt_n(c, use_words)
-        style = rng.randint(0, 2)
-        if style == 0:
-            op_sym = "minus" if use_words else "-"
-            return f'"What is {sa} {op_sym} {sb}?" asked James.\n"{sa.capitalize()} {op_sym} {sb} is {sc}." said Lily.\n\n'
-        if style == 1:
-            return (
-                f'"If {friend} has {sa} {item} and gives {sb} away, how many are left?" asked James.\n'
-                f'"{sa.capitalize()} minus {sb} is {sc}, so {sc} {item} are left." said Lily.\n\n'
-            )
-        return f"Question: {a} - {b} = ?\nAnswer: {a} - {b} = {c}.\n\n"
-
-    if kind == "mul":
-        for _ in range(20):
-            a = rng.randint(1, 6)
-            b = rng.randint(1, 6)
-            if not exclude_heldout or ("mul", a, b) not in HELDOUT_ARITHMETIC_TRIPLES:
-                break
-        c = a * b
-        sa, sb, sc = _fmt_n(a, use_words), _fmt_n(b, use_words), _fmt_n(c, use_words)
-        if rng.random() < 0.55:
-            return f'"What is {sa} times {sb}?" asked James.\n"{sa.capitalize()} times {sb} is {sc}!" said Lily.\n\n'
-        return (
-            f'"{friend} has {a} baskets with {b} {item} in each basket. How many {item} in all?" asked James.\n'
-            f'"{a} groups of {b} is {c}, so there are {c} {item} in all." said Lily.\n\n'
-        )
-
-    if kind == "div":
-        for _ in range(20):
-            b = rng.randint(2, 5)
-            q = rng.randint(1, 5)
-            a = b * q
-            if not exclude_heldout or ("div", a, b) not in HELDOUT_ARITHMETIC_TRIPLES:
-                break
-        if rng.random() < 0.5:
-            return f'"What is {a} divided by {b}?" asked James.\n"{a} divided by {b} is {q}." said Lily.\n\n'
-        return (
-            f'"We share {a} {item} equally among {b} friends. How many does each friend get?" asked James.\n'
-            f'"{a} divided by {b} is {q}, so each friend gets {q} {item}." said Lily.\n\n'
-        )
+        a_s = _fmt_n(a, use_words)
+        b_s = _fmt_n(b, use_words)
+        ans_s = _fmt_n(ans, use_words)
+        slots = {
+            "a_str": a_s,
+            "a_cap": a_s.capitalize(),
+            "b_str": b_s,
+            "ans_str": ans_s,
+            "ans_cap": ans_s.capitalize(),
+            "op_sym": op_sym,
+            "op_word": op_word,
+            "op_story": op_story,
+            "op_phrase": op_phrase,
+            "friend": friend,
+            "city": city,
+            "item": item,
+        }
+        q = g.expand("math.binary_q", rng, slots)
+        a_txt = g.expand("math.binary_a", rng, slots)
+        return g.format_qa_turn(rng, speaker=speaker, question=q, answer=a_txt)
 
     if kind == "compare":
-        a = rng.randint(0, 20)
-        b = rng.randint(0, 20)
-        if a > b:
-            ans = f"{a} is bigger than {b}."
-        elif b > a:
-            ans = f"{b} is bigger than {a}."
-        else:
-            ans = f"They are equal because both are {a}."
-        return f'"Which number is bigger, {a} or {b}?" asked James.\n"{ans}" said Lily.\n\n'
+        a = rng.randint(1, 22)
+        b = rng.choice([x for x in range(1, 23) if x != a])
+        ask_larger = rng.random() < 0.5
+        win_v = max(a, b) if ask_larger else min(a, b)
+        lose_v = min(a, b) if ask_larger else max(a, b)
+        win_holder = friend if win_v == a else friend2
+        a_s, b_s = _fmt_n(a, use_words), _fmt_n(b, use_words)
+        win_s, lose_s = _fmt_n(win_v, use_words), _fmt_n(lose_v, use_words)
+        slots = {
+            "a_str": a_s,
+            "b_str": b_s,
+            "win_val_str": win_s,
+            "win_val_cap": win_s.capitalize(),
+            "lose_val_str": lose_s,
+            "win_holder": win_holder,
+            "cmp_target": "larger" if ask_larger else "smaller",
+            "cmp_more_less": "more" if ask_larger else "fewer",
+            "friend": friend,
+            "friend2": friend2,
+            "item": item,
+        }
+        q = g.expand("math.compare_q", rng, slots)
+        a_txt = g.expand("math.compare_a", rng, slots)
+        return g.format_qa_turn(rng, speaker=speaker, question=q, answer=a_txt)
 
-    # Two-step mental arithmetic: a + b - c
+    # Two-step: (a + b) - c
     a = rng.randint(3, 12)
-    b = rng.randint(1, 8)
+    b = rng.randint(2, 9)
     mid = a + b
-    c = rng.randint(1, min(mid, 9))
-    res = mid - c
-    return (
-        f'"I start with {a} {item}, find {b} more, and give {c} to {friend}. How many do I have?" asked James.\n'
-        f'"First {a} plus {b} is {mid}, and {mid} minus {c} is {res}. You have {res} {item}!" said Lily.\n\n'
-    )
+    c = rng.randint(1, mid - 1)
+    ans = mid - c
+    a_s, b_s, c_s = _fmt_n(a, use_words), _fmt_n(b, use_words), _fmt_n(c, use_words)
+    mid_s, ans_s = _fmt_n(mid, use_words), _fmt_n(ans, use_words)
+    slots = {
+        "a_str": a_s,
+        "a_cap": a_s.capitalize(),
+        "b_str": b_s,
+        "c_str": c_s,
+        "mid_str": mid_s,
+        "ans_str": ans_s,
+        "friend": friend,
+        "friend2": friend2,
+        "city": city,
+        "item": item,
+    }
+    q = g.expand("math.twostep_q", rng, slots)
+    a_txt = g.expand("math.twostep_a", rng, slots)
+    return g.format_qa_turn(rng, speaker=speaker, question=q, answer=a_txt)
 
 
-def synthesize_arithmetic_token_stream(
+def synthesize_procedural_arithmetic_token_stream(
     encode_fn: Callable[[str], list[int] | np.ndarray],
     *,
     seed: int,
     min_tokens: int = 131_072,
     exclude_heldout: bool = True,
 ) -> np.ndarray:
-    """Synthesize a fresh on-the-fly `uint16` token stream of procedural arithmetic episodes in RAM."""
-    rng = random.Random(f"diloco:procedural_math:v1:{int(seed)}")
+    """Synthesize an on-the-fly `uint16` BPE token stream of pure procedural arithmetic in RAM."""
+    rng = random.Random(f"diloco:procedural_math:v2:{int(seed)}")
     chunks: list[np.ndarray] = []
     total = 0
     batch_texts: list[str] = []
@@ -232,6 +226,9 @@ def synthesize_arithmetic_token_stream(
         total += int(ids.size)
 
     return np.concatenate(chunks, axis=0)
+
+
+synthesize_arithmetic_token_stream = synthesize_procedural_arithmetic_token_stream
 
 
 @dataclass(frozen=True)
@@ -308,19 +305,21 @@ def evaluate_heldout_arithmetic_accuracy(
         for offset, tgt_id in enumerate(c_toks):
             row = logits[start_pos + offset].astype(np.float64)
             m = float(np.max(row))
-            log_z = m + float(np.log(np.sum(np.exp(row - m))))
-            ll += float(row[tgt_id] - log_z)
-        scores.append(ll / float(len(c_toks)))
+            lse = m + float(np.log(np.sum(np.exp(row - m))))
+            ll += float(row[tgt_id]) - lse
+        scores.append(ll)
 
-    hits = 0
-    for s_idx, e_idx in probe_offsets:
-        group = scores[s_idx:e_idx]
-        if int(np.argmax(group)) == 0:
-            hits += 1
+    correct = 0
+    for s0, s1 in probe_offsets:
+        group = scores[s0:s1]
+        best_idx = int(np.argmax(group))
+        if best_idx == 0:
+            correct += 1
 
+    total = len(probes)
     return {
-        "accuracy": float(hits) / float(len(probes)),
-        "hits": float(hits),
-        "total": float(len(probes)),
+        "correct": float(correct),
+        "total": float(total),
+        "accuracy": float(correct) / float(max(1, total)),
         "chance_floor": 0.25,
     }
