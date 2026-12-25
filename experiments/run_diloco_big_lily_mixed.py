@@ -534,8 +534,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--init-npz", default=str(DEFAULT_INIT_NPZ))
     ap.add_argument("--H", type=int, default=150, help="Inner AdamW steps per worker per DiLoCo sync round")
     ap.add_argument("--rounds", type=int, default=24, help="Total outer DiLoCo Nesterov sync rounds to run")
-    ap.add_argument("--eta", type=float, default=0.7)
-    ap.add_argument("--mu", type=float, default=0.9)
+    ap.add_argument("--eta", type=float, default=None, help="Outer Nesterov lr (defaults to 0.7 multi-GPU, 0.80 mac-studio-only)")
+    ap.add_argument("--mu", type=float, default=None, help="Outer Nesterov momentum (defaults to 0.9 multi-GPU, 0.25 mac-studio-only to prevent 7x single-GPU overshoot)")
     ap.add_argument("--wire-dtype", default="float16", choices=["float16", "float32"])
     ap.add_argument("--mac-backend", default="metal-f32")
     ap.add_argument("--cuda-backend", default="cuda-tc")
@@ -581,6 +581,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--try-upgrade-gpu", action="store_true")
     args = ap.parse_args(argv)
+    if args.eta is None:
+        args.eta = 0.80 if args.mac_studio_only else 0.70
+    if args.mu is None:
+        # Canonical mu=0.9 amplifies steady-state step gain by 1/(1-0.9)=10x (7x with eta=0.7), which
+        # compensates 1/sqrt(K) averaging across K=8..64 GPU workers over H=500 steps, but overshoots
+        # on single-GPU H=24 (`outer_vel_norm` 0.71 -> 8.97). Damping to mu=0.25 keeps gain ~1.07x.
+        args.mu = 0.25 if args.mac_studio_only else 0.90
 
     shards_dir = Path(args.shards)
     corp = load_sharded_corpus(shards_dir)
@@ -654,6 +661,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if hub.total_steps_per_worker < total_steps_per_worker:
         hub.total_steps_per_worker = total_steps_per_worker
+        hub.save_hub_checkpoint()
+    if abs(hub.eta - float(args.eta)) > 1e-9 or abs(hub.mu - float(args.mu)) > 1e-9:
+        hub.eta = float(args.eta)
+        hub.mu = float(args.mu)
         hub.save_hub_checkpoint()
 
     mac_worker = DiLoCoWorker(
