@@ -553,8 +553,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--gpu-subject-blend",
         type=float,
-        default=0.28,
+        default=0.24,
         help="Fraction of Mac GPU Worker 0's token stream interleaved with fresh procedural schoolhouse episodes (0..0.85)",
+    )
+    ap.add_argument(
+        "--plays-blend",
+        type=float,
+        default=0.18,
+        help="Fraction of Mac GPU Worker 0's token stream interleaved with CC0 Standard Ebooks prose play dialogues",
+    )
+    ap.add_argument(
+        "--cuda-round-timeout",
+        type=float,
+        default=480.0,
+        help="Max wall seconds to wait for Colab CUDA worker per round before closing on Mac GPU+CPU quorum",
     )
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--try-upgrade-gpu", action="store_true")
@@ -750,9 +762,9 @@ def main(argv: list[str] | None = None) -> int:
             hub.publish_round()
 
         w_banner = (
-            f"Mac GPU ({args.mac_backend}, H={args.H}, +{args.gpu_subject_blend:.0%} 6-subj) || "
+            f"Mac GPU ({args.mac_backend}, H={args.H}, +{args.gpu_subject_blend:.0%} 7-subj, +{args.plays_blend:.0%} CC0-plays) || "
             f"Colab GPU ({args.cuda_backend}, H={args.H}) || "
-            f"Mac CPU (float64 6-subject schoolhouse, H={args.cpu_math_H})"
+            f"Mac CPU (float64 7-subject schoolhouse, H={args.cpu_math_H})"
             if cpu_math_worker is not None
             else f"Mac ({args.mac_backend}, Shard 0) || Colab ({args.cuda_backend}, Shard 1), H={args.H}"
         )
@@ -782,10 +794,11 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed + 2_000_000 + r_num * 17_389,
                 total_tokens=max(262_144, int(args.H) * int(spec.batch) * int(spec.L) + 16_384),
                 subject_fraction=float(args.gpu_subject_blend),
+                plays_fraction=float(args.plays_blend),
                 block_tokens=max(2048, int(spec.L) * 2),
                 subjects=active_subjects,
             )
-            if float(args.gpu_subject_blend) > 0.0
+            if (float(args.gpu_subject_blend) > 0.0 or float(args.plays_blend) > 0.0)
             else None
         )
 
@@ -836,7 +849,7 @@ def main(argv: list[str] | None = None) -> int:
                 wm_cuda = cached_cuda.to_dict()
             elif fut_cuda is not None:
                 try:
-                    wm_cuda = fut_cuda.result()
+                    wm_cuda = fut_cuda.result(timeout=float(args.cuda_round_timeout))
                 except Exception as cuda_exc:
                     print(f"[diloco-quorum] Colab worker_01 missed round {r_num} ({cuda_exc}); closing on Mac GPU+CPU quorum!", flush=True)
 

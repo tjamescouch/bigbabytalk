@@ -688,6 +688,12 @@ def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
             "what_am_i_thinking_witnessed",
             "i_notice_you_cue",
             "i_notice_you_caught",
+            "recursive_belief_outdated",
+            "recursive_belief_updated",
+            "hidden_motive_pragmatic",
+            "counterfactual_perspective",
+            "metacognitive_underdetermined",
+            "metacognitive_determined",
         )
     )
 
@@ -760,10 +766,75 @@ def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
             f'"{cue}" said James.\n'
             f'"{reply}" said Lily.\n\n'
         )
+    if rung == "i_notice_you_caught":
+        return (
+            f'"I quietly hid the {obj_a} behind my back as a surprise." said Lily.\n'
+            f'"I notice you are hiding something behind your back, Lily!" said James.\n'
+            f'"You noticed! I hid the {obj_a} behind my back as a surprise for you." said Lily.\n\n'
+        )
+
+    # Purely non-spatial text-based Theory of Mind rungs (zero rooms, zero physical containers!)
+    topic_lbl, old_val, new_val = rng.choice(
+        (
+            ("the choir song", "Morning Bell", "River Waltz"),
+            ("the secret password", "Starlight", "Pinecone"),
+            ("tomorrow's lesson", "fractions", "poetry"),
+            ("the birthday treat", "lemon cake", "berry tart"),
+        )
+    )
+    if rung == "recursive_belief_outdated":
+        return (
+            f'"At noon everyone agreed {topic_lbl} would be \'{old_val}\'. Later, {male} and I changed {topic_lbl} to \'{new_val}\', and {male} knows nobody has told {female} yet." said James.\n'
+            f'"What does {male} think {female} believes {topic_lbl} is?" asked James.\n'
+            f'"{male} thinks {female} still believes {topic_lbl} is \'{old_val}\', because he knows she hasn\'t been told about \'{new_val}\' yet." said Lily.\n\n'
+        )
+    if rung == "recursive_belief_updated":
+        return (
+            f'"First {topic_lbl} was \'{old_val}\'. Then while {male} was listening, I told {female} we changed {topic_lbl} to \'{new_val}\', and {female} repeated \'{new_val}\' back." said James.\n'
+            f'"What does {male} think {female} believes {topic_lbl} is now?" asked James.\n'
+            f'"{male} thinks {female} believes {topic_lbl} is \'{new_val}\', because he heard her confirm the update." said Lily.\n\n'
+        )
+    if rung == "hidden_motive_pragmatic":
+        kind = rng.randint(0, 2)
+        if kind == 0:
+            return (
+                f'"{male} tasted {female}\'s lemonade, winced privately because it was way too sour, and smiled saying, \'Thank you for making this, {female}!\'" said James.\n'
+                f'"What did {male} really think, and why did he say thank you?" asked James.\n'
+                f'"{male} actually thought the lemonade was too sour, and he thanked {female} politely so he wouldn\'t hurt her feelings." said Lily.\n\n'
+            )
+        if kind == 1:
+            return (
+                f'"In their guessing game, {male} drew the weakest card, grinned boldly, and said, \'You can\'t beat my hand!\'" said James.\n'
+                f'"What is {male} doing with his words?" asked James.\n'
+                f'"{male} is bluffing—he knows his card is weak and is pretending to be confident." said Lily.\n\n'
+            )
+        return (
+            f'"{female} was writing a surprise birthday card for {male}, so when {male} saw her pen she said, \'I am just practicing my handwriting.\'" said James.\n'
+            f'"Why didn\'t {female} mention the birthday card?" asked James.\n'
+            f'"{female} kept the card secret to protect the birthday surprise for {male}." said Lily.\n\n'
+        )
+    if rung == "counterfactual_perspective":
+        if rng.random() < 0.5:
+            return (
+                f'"{female} kept her promise to share the storybook with {male}, so {male} felt happy and trusted her." said James.\n'
+                f'"If {female} had broken her promise and kept every page to herself instead, how would {male} have felt?" asked James.\n'
+                f'"If {female} had broken her promise, {male} would have felt left out and trusted her less." said Lily.\n\n'
+            )
+        return (
+            f'"{male} interrupted {female} while she was speaking, so {female} grew quiet." said James.\n'
+            f'"If {male} had waited patiently for {female} to finish instead, what would {female} likely have done?" asked James.\n'
+            f'"If {male} had listened patiently, {female} would have felt respected and kept sharing her ideas." said Lily.\n\n'
+        )
+    if rung == "metacognitive_underdetermined":
+        return (
+            f'"Clue one: either {male} or {female} hummed the tune. Clue two: whoever hummed the tune loves music—and both {male} and {female} love music!" said James.\n'
+            f'"Can you be certain who hummed the tune yet, and why?" asked James.\n'
+            f'"No, I cannot be certain yet—both {male} and {female} match the clue, so I need one more discriminating fact." said Lily.\n\n'
+        )
     return (
-        f'"I quietly hid the {obj_a} behind my back as a surprise." said Lily.\n'
-        f'"I notice you are hiding something behind your back, Lily!" said James.\n'
-        f'"You noticed! I hid the {obj_a} behind my back as a surprise for you." said Lily.\n\n'
+        f'"Clue one: either {male} or {female} solved the riddle. Clue two: whoever solved it knows French, and {male} has never studied French while {female} speaks it well." said James.\n'
+        f'"Can you be certain who solved the riddle, and why?" asked James.\n'
+        f'"Yes, I can be certain {female} solved it, because the second clue rules out {male}." said Lily.\n\n'
     )
 
 
@@ -831,6 +902,123 @@ def synthesize_schoolhouse_token_stream(
     return np.concatenate(chunks, axis=0)
 
 
+_CACHED_CC0_PLAY_BLOCKS: dict[str, tuple[str, ...]] = {}
+_ARCHAIC_PLAY_WORDS = frozenset(
+    {"thou", "thee", "thy", "thine", "hath", "doth", "art", "hast", "shalt", "wilt", "dost"}
+)
+
+
+def load_cc0_train_play_blocks(
+    plays_jsonl: Path | str | None = None,
+    *,
+    split_seed: int = 0,
+) -> tuple[str, ...]:
+    """Load strictly the `train`-split CC0 Standard Ebooks prose play scenes formatted in native-BPE turns.
+
+    - Respects `bigbabytalk.chat._stratified_train_val_test_split` (`seed = 0`) so zero `val` or
+      `test` plays ever enter training.
+    - Filters out `is_verse` speeches and archaic (`thou`/`thee`/`hath`) turns so modern conversational
+      register stays clean.
+    - Renders Turn 1 with post-quote `"..." said <Speaker>.` and Turn 2+ with pre-quote
+      `<Speaker> said, "..."` (`Lily` substituted for Speaker B in 35% of 2-speaker scenes),
+      aligning 1-to-1 with `chat_big_kid.py`'s native-BPE multi-turn prompt format.
+    """
+    default_p = Path.home() / ".cache" / "sel" / "standard_ebooks_drama_v1.jsonl"
+    p = Path(plays_jsonl) if plays_jsonl is not None else default_p
+    if not p.is_file():
+        return ()
+    cache_key = f"{p.resolve()}:{int(split_seed)}"
+    if cache_key in _CACHED_CC0_PLAY_BLOCKS:
+        return _CACHED_CC0_PLAY_BLOCKS[cache_key]
+
+    from bigbabytalk.chat import _stratified_train_val_test_split
+    from bigbabytalk.standard_ebooks import extract_play_dialogue_blocks, load_cached_se_plays
+
+    plays = load_cached_se_plays(p)
+    usable = []
+    sft_map: dict[int, list[str]] = {}
+    for rec in plays:
+        pre_b, sft_b = extract_play_dialogue_blocks(rec, prose_only=True, augment_perspective=False)
+        if pre_b and sft_b:
+            usable.append(rec)
+            sft_map[id(rec)] = sft_b
+    if len(usable) < 6:
+        return ()
+
+    rng_np = np.random.default_rng(split_seed)
+    n_hold = max(1, min(8, len(usable) // 14))
+
+    def _strat_key(play_rec) -> tuple[int, int]:
+        blocks = sft_map[id(play_rec)]
+        total_c = sum(len(b) for b in blocks)
+        words = " ".join(blocks[:24]).lower().split()
+        arch = sum(1 for w in words if w.strip(".,;:!?\"'()") in _ARCHAIC_PLAY_WORDS) / max(1, len(words))
+        era = 2 if arch >= 0.004 else (1 if arch > 0.0 else 0)
+        return (era, total_c)
+
+    tr_plays, _, _ = _stratified_train_val_test_split(usable, _strat_key, n_hold, n_hold, rng_np)
+
+    det_rng = random.Random(f"cc0_plays_native_bpe:{int(split_seed)}")
+    rendered: list[str] = []
+    for rec in tr_plays:
+        for sc in rec.scenes:
+            # Merge adjacent prose turns by the same speaker; break at verse or archaic turns
+            seg: list[tuple[str, str]] = []
+            for t in sc.turns:
+                if t.is_verse or len(t.text) < 2 or len(t.text) > 420:
+                    if len(seg) >= 3:
+                        _emit_play_segment_windows(seg, rendered, det_rng)
+                    seg = []
+                    continue
+                low_words = {w.strip(".,;:!?\"'()") for w in t.text.lower().split()}
+                if low_words & _ARCHAIC_PLAY_WORDS:
+                    if len(seg) >= 3:
+                        _emit_play_segment_windows(seg, rendered, det_rng)
+                    seg = []
+                    continue
+                spk = t.speaker.title() if t.speaker.isupper() else t.speaker
+                if seg and seg[-1][0] == spk and len(seg[-1][1]) + len(t.text) < 420:
+                    seg[-1] = (spk, f"{seg[-1][1]} {t.text}".strip())
+                else:
+                    seg.append((spk, t.text))
+            if len(seg) >= 3:
+                _emit_play_segment_windows(seg, rendered, det_rng)
+
+    out_tuple = tuple(rendered)
+    _CACHED_CC0_PLAY_BLOCKS[cache_key] = out_tuple
+    return out_tuple
+
+
+def _emit_play_segment_windows(
+    seg: list[tuple[str, str]],
+    out: list[str],
+    rng: random.Random,
+    *,
+    win_turns: int = 10,
+    stride: int = 8,
+) -> None:
+    n = len(seg)
+    for s0 in range(0, max(1, n - 2), stride):
+        chunk = seg[s0 : s0 + win_turns]
+        if len(chunk) < 3:
+            break
+        speakers = list(dict.fromkeys(sp for sp, _ in chunk))
+        # In 35% of 2-speaker prose windows, map the second speaker to Lily so `Lily said, "`
+        # sees diverse human turn-taking alongside schoolhouse Q&A.
+        remap_second = len(speakers) == 2 and speakers[0] != "Lily" and rng.random() < 0.35
+        sp_map = {speakers[1]: "Lily"} if remap_second else {}
+        lines: list[str] = []
+        for idx, (raw_sp, utt) in enumerate(chunk):
+            sp = sp_map.get(raw_sp, raw_sp)
+            clean_u = utt.replace('"', "'").strip()
+            verb = "asked" if clean_u.endswith("?") else "said"
+            if idx == 0:
+                lines.append(f'"{clean_u}" {verb} {sp}.')
+            else:
+                lines.append(f'{sp} {verb}, "{clean_u}"')
+        out.append("\n".join(lines) + "\n\n")
+
+
 def synthesize_blended_story_and_subjects_stream(
     story_shard: np.ndarray,
     encode_fn: Callable[[str], list[int] | np.ndarray],
@@ -838,38 +1026,66 @@ def synthesize_blended_story_and_subjects_stream(
     seed: int,
     total_tokens: int,
     subject_fraction: float = 0.28,
+    plays_fraction: float = 0.0,
+    plays_jsonl: Path | str | None = None,
     block_tokens: int = 2048,
     subjects: tuple[str, ...] = ALL_SUBJECTS,
 ) -> np.ndarray:
-    """Interleave contiguous `block_tokens` slices of TinyStories with fresh procedural schoolhouse blocks.
+    """Interleave contiguous `block_tokens` slices of TinyStories with procedural schoolhouse and CC0 plays.
 
-    Lets a fast Metal/CUDA GPU worker devote `(1 - subject_fraction)` of its token bandwidth to
-    TinyStories fluency and `subject_fraction` to multi-subject Q&A (`Math, Spatial, Science,
-    History, English, SEL Code`) at full GPU speed without writing any static files.
+    Lets a fast Metal/CUDA GPU worker blend TinyStories fluency, multi-subject procedural reasoning
+    (`Math, Spatial, Science, History, English, SEL Code, Theory of Mind`), and CC0-1.0 public-domain
+    prose theatre dialogues (`plays_fraction`) in native-BPE turn syntax.
     """
     frac = min(0.85, max(0.0, float(subject_fraction)))
+    p_frac = min(0.85 - frac, max(0.0, float(plays_fraction)))
     n_story_src = int(story_shard.shape[0])
     rng = random.Random(f"diloco:blended_gpu_stream:v1:{int(seed)}")
-    if frac <= 0.0:
+    if frac <= 0.0 and p_frac <= 0.0:
         start = rng.randint(0, max(0, n_story_src - total_tokens - 1))
         return np.asarray(story_shard[start : start + total_tokens], dtype=np.uint16)
 
-    subj_needed = max(block_tokens * 4, int(total_tokens * frac) + block_tokens * 4)
-    subj_stream = synthesize_schoolhouse_token_stream(
-        encode_fn,
-        seed=seed,
-        subjects=subjects,
-        min_tokens=subj_needed,
-        exclude_heldout=True,
-    )
+    subj_stream: np.ndarray | None = None
+    if frac > 0.0:
+        subj_needed = max(block_tokens * 4, int(total_tokens * frac) + block_tokens * 4)
+        subj_stream = synthesize_schoolhouse_token_stream(
+            encode_fn,
+            seed=seed,
+            subjects=subjects,
+            min_tokens=subj_needed,
+            exclude_heldout=True,
+        )
+
+    plays_stream: np.ndarray | None = None
+    if p_frac > 0.0:
+        play_blocks = load_cc0_train_play_blocks(plays_jsonl)
+        if play_blocks:
+            plays_needed = max(block_tokens * 4, int(total_tokens * p_frac) + block_tokens * 4)
+            p_chunks: list[np.ndarray] = []
+            p_tot = 0
+            while p_tot < plays_needed:
+                sampled = [play_blocks[rng.randrange(len(play_blocks))] for _ in range(48)]
+                ids_p = np.asarray(encode_fn("".join(sampled)), dtype=np.uint16)
+                p_chunks.append(ids_p)
+                p_tot += int(ids_p.size)
+            plays_stream = np.concatenate(p_chunks, axis=0)
 
     out_blocks: list[np.ndarray] = []
     written = 0
     subj_cursor = 0
+    plays_cursor = 0
     while written < total_tokens:
-        if rng.random() < frac and subj_cursor + block_tokens <= int(subj_stream.shape[0]):
+        u = rng.random()
+        if subj_stream is not None and u < frac and subj_cursor + block_tokens <= int(subj_stream.shape[0]):
             blk = np.asarray(subj_stream[subj_cursor : subj_cursor + block_tokens], dtype=np.uint16)
             subj_cursor += block_tokens
+        elif (
+            plays_stream is not None
+            and u < (frac + p_frac)
+            and plays_cursor + block_tokens <= int(plays_stream.shape[0])
+        ):
+            blk = np.asarray(plays_stream[plays_cursor : plays_cursor + block_tokens], dtype=np.uint16)
+            plays_cursor += block_tokens
         else:
             s0 = rng.randint(0, max(0, n_story_src - block_tokens - 1))
             blk = np.asarray(story_shard[s0 : s0 + block_tokens], dtype=np.uint16)
@@ -999,6 +1215,28 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                     "You are Lily",
                     "He is Hazel",
                     "Yes, that SEL program compiles",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "tom",
+                "tom_recursive_belief_nonspatial",
+                '"At noon everyone agreed the play\'s title would be \'Silver Lantern\'. Later, Caleb and I changed the play\'s title to \'Winter Flute\', and Caleb knows nobody has told Hazel yet." said James.\n"What does Caleb think Hazel believes the play\'s title is?" asked James.\nLily said, "',
+                "Caleb thinks Hazel still believes the play's title is 'Silver Lantern'",
+                (
+                    "Caleb thinks Hazel already knows the play's title is 'Winter Flute'",
+                    "Hazel wrote 'Winter Flute' by herself",
+                    "Let's go play tag by the pond",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "tom",
+                "tom_metacognitive_underdetermined",
+                '"Listen to these two clues: Either Caleb or Hazel wrote the riddle. And whoever wrote the riddle loves rhymes—but both Caleb and Hazel love rhymes!" said James.\n"Can you be certain who wrote the riddle yet, and why?" asked James.\nLily said, "',
+                "No, I cannot be certain yet—both Caleb and Hazel fit the clue",
+                (
+                    "Yes, I am one hundred percent certain Caleb wrote it",
+                    "Yes, I am one hundred percent certain Hazel wrote it",
+                    "Shrink is the opposite of grow",
                 ),
             ),
         )
