@@ -42,7 +42,66 @@ from bigbabytalk.procedural_math import (
     _render_one_episode as _render_math_or_anchor_episode,
     build_heldout_arithmetic_probes,
 )
+from bigbabytalk.faker_entities import (
+    fake_city,
+    fake_country,
+    fake_female_name,
+    fake_language,
+    fake_last_name,
+    fake_male_name,
+    fake_named_landmark,
+    fake_person_name,
+)
 from bigbabytalk import reference
+
+# Optional Princeton WordNet 3.1 human lexical dictionary (`117,659` synsets, zero LLM distillation)
+_WORDNET = None
+_WORDNET_CACHE: list[tuple[str, str, str, str]] | None = None
+try:
+    from nltk.corpus import wordnet as _wn_mod
+
+    # Trigger lazy load check once
+    _ = _wn_mod.synsets("lantern")
+    _WORDNET = _wn_mod
+except Exception:
+    _WORDNET = None
+
+
+def _get_wordnet_dictionary_entries() -> list[tuple[str, str, str, str]]:
+    """Extract clean single-word `(lemma, pos_label, definition, antonym_or_empty)` entries from Princeton WordNet."""
+    global _WORDNET_CACHE
+    if _WORDNET_CACHE is not None:
+        return _WORDNET_CACHE
+    if _WORDNET is None:
+        _WORDNET_CACHE = []
+        return _WORDNET_CACHE
+    pos_map = {"n": "noun", "v": "verb", "a": "adjective", "s": "adjective", "r": "adverb"}
+    entries: list[tuple[str, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for syn in _WORDNET.all_synsets():
+        p_lbl = pos_map.get(syn.pos())
+        if not p_lbl:
+            continue
+        defn = syn.definition().strip()
+        if len(defn) < 10 or len(defn) > 110 or ";" in defn or "(" in defn:
+            continue
+        for lem in syn.lemmas():
+            w = lem.name()
+            if not w.isalpha() or not w.islower() or len(w) < 4 or len(w) > 11:
+                continue
+            if w in ("fragile", "sturdy", "well", "right", "still", "close", "sweet", "sweeten", "sweetness", "brush", "lock"):
+                continue
+            key = (w, p_lbl)
+            if key in seen:
+                continue
+            seen.add(key)
+            ants = [a.name() for a in lem.antonyms() if a.name().isalpha() and a.name().islower()]
+            entries.append((w, p_lbl, defn, ants[0] if ants else ""))
+            if len(entries) >= 4000:
+                _WORDNET_CACHE = entries
+                return _WORDNET_CACHE
+    _WORDNET_CACHE = entries
+    return _WORDNET_CACHE
 
 # Optional real Selection Calculus parser (`sel`) for ground-truth AST syntax checks in RAM
 _SEL_PARSER = None
@@ -74,6 +133,7 @@ ALL_SUBJECTS: tuple[str, ...] = (
     "sel_code",
     "tom",
     "morphosyntax",
+    "clue",
 )
 
 
@@ -139,7 +199,7 @@ def format_episode_play_style(prose_episode: str) -> str:
 
 
 def _render_grounded_intro_episode(rng: random.Random) -> str:
-    speaker = rng.choice(("James", "James", "James", "James", "Clara", "Maya"))
+    speaker = "James" if rng.random() < 0.65 else fake_person_name(rng, exclude_heldout=True)
     feelings = (
         "I am feeling happy and curious today!",
         "I feel great and ready to play or solve a puzzle!",
@@ -250,9 +310,22 @@ HELDOUT_SPATIAL_LANDMARK = "the glass observatory"
 
 
 def _render_spatial_episode(rng: random.Random) -> str:
-    mode = rng.choice(("where_followup", "compass_pair", "object_memory"))
+    mode = rng.choice(("where_followup", "compass_pair", "object_memory", "world_trip"))
+    if mode == "world_trip":
+        traveler = fake_person_name(rng, exclude_heldout=True)
+        c_from = fake_country(rng)
+        c_to = fake_country(rng, exclude=(c_from,))
+        city_stop = fake_city(rng)
+        dir1 = rng.choice(("north", "south", "east", "west"))
+        return (
+            f'"{traveler} traveled from {c_from} to {c_to}, stopping in {city_stop} just {dir1} of the river." said James.\n'
+            f'"I mapped the journey from {c_from} to {c_to}." said Lily.\n'
+            f'"Which country did {traveler} travel to, and which city did they stop in?" asked James.\n'
+            f'"{traveler} traveled to {c_to} and stopped in {city_stop}!" said Lily.\n\n'
+        )
     if mode == "where_followup":
-        p_home, p_near, p_far = rng.sample(LANDMARKS, 3)
+        lm_pool = (*LANDMARKS[:5], fake_named_landmark(rng), fake_named_landmark(rng))
+        p_home, p_near, p_far = rng.sample(lm_pool, 3)
         dir1 = rng.choice(("north", "south", "east", "west"))
         opp = {"north": "south", "south": "north", "east": "west", "west": "east"}[dir1]
         activity = rng.choice(("have some warm tea", "read a story", "draw a map", "eat fresh apples"))
@@ -291,7 +364,7 @@ def _render_spatial_episode(rng: random.Random) -> str:
     # Object placement & relocation tracking across rooms
     obj, surf1, room1 = rng.choice(PORTABLE_OBJECTS)
     _, surf2, room2 = rng.choice([x for x in PORTABLE_OBJECTS if x[2] != room1])
-    friend = rng.choice(FRIENDS).strip()
+    friend = fake_person_name(rng, exclude_heldout=True)
     moved = rng.random() < 0.65
     if moved:
         return (
@@ -484,7 +557,22 @@ WORD_DEFINITIONS: tuple[tuple[str, str, str], ...] = (
 
 
 def _render_english_episode(rng: random.Random) -> str:
-    mode = rng.choice(("definition_and_antonym", "verb_tense_state", "relative_clause"))
+    mode = rng.choice(("definition_and_antonym", "wordnet_dictionary", "verb_tense_state", "relative_clause"))
+
+    if mode == "wordnet_dictionary":
+        wn_entries = _get_wordnet_dictionary_entries()
+        if wn_entries:
+            word, pos_lbl, defn, ant = rng.choice(wn_entries)
+            if ant and rng.random() < 0.5:
+                return (
+                    f'"In the English dictionary, what part of speech is \'{word}\', what does it mean, and what is an opposite?" asked James.\n'
+                    f'"\'{word.capitalize()}\' is used as a {pos_lbl} meaning {defn}, and an opposite is \'{ant}\'." said Lily.\n\n'
+                )
+            return (
+                f'"In the English dictionary, what part of speech is \'{word}\' and what does it mean?" asked James.\n'
+                f'"\'{word.capitalize()}\' can be a {pos_lbl} that means {defn}." said Lily.\n\n'
+            )
+        mode = "definition_and_antonym"
 
     if mode == "definition_and_antonym":
         word, meaning, antonym = rng.choice(WORD_DEFINITIONS)
@@ -499,7 +587,7 @@ def _render_english_episode(rng: random.Random) -> str:
         )
 
     if mode == "verb_tense_state":
-        subj = rng.choice(("Sam", "Maya", "Leo", "Clara"))
+        subj = fake_person_name(rng, exclude_heldout=True)
         past_s, pres_s, fut_s, q, a_past, a_pres, a_fut = rng.choice(
             (
                 (
@@ -673,14 +761,12 @@ TOM_BEHAVIOR_CUES: tuple[tuple[str, str], ...] = (
 
 
 def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
-    males = TOM_TRAIN_MALES if exclude_heldout else (*TOM_TRAIN_MALES, "Caleb")
-    females = TOM_TRAIN_FEMALES if exclude_heldout else (*TOM_TRAIN_FEMALES, "Hazel")
     containers = TOM_TRAIN_CONTAINERS if exclude_heldout else (*TOM_TRAIN_CONTAINERS, "cabinet", "lockbox")
     objs = TOM_TRAIN_OBJECTS if exclude_heldout else (*TOM_TRAIN_OBJECTS, ("silver telescope", "aimed it at the moon"))
 
-    male = rng.choice(males)
-    female = rng.choice(females)
-    speaker = rng.choice((*males, *females))
+    male = fake_male_name(rng, exclude_heldout=exclude_heldout)
+    female = fake_female_name(rng, exclude_heldout=exclude_heldout, exclude=(male,))
+    speaker = fake_person_name(rng, exclude_heldout=exclude_heldout, exclude=(male, female))
     c1, c2 = rng.sample(containers, 2)
     (obj_a, act_a), (obj_b, _) = rng.sample(objs, 2)
 
@@ -839,10 +925,12 @@ def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
             f'"Can you be certain who hummed the tune yet, and why?" asked James.\n'
             f'"No, I cannot be certain yet—both {male} and {female} match the clue, so I need one more discriminating fact." said Lily.\n\n'
         )
+    lang = fake_language(rng)
+    country = fake_country(rng)
     return (
-        f'"Clue one: either {male} or {female} solved the riddle. Clue two: whoever solved it knows French, and {male} has never studied French while {female} speaks it well." said James.\n'
-        f'"Can you be certain who solved the riddle, and why?" asked James.\n'
-        f'"Yes, I can be certain {female} solved it, because the second clue rules out {male}." said Lily.\n\n'
+        f'"Clue one: either {male} or {female} translated the postcard from {country}. Clue two: whoever translated it speaks {lang}, and {male} has never studied {lang} while {female} speaks {lang} fluently." said James.\n'
+        f'"Can you be certain who translated the postcard from {country}, and why?" asked James.\n'
+        f'"Yes, I can be certain {female} translated it, because the second clue rules out {male}." said Lily.\n\n'
     )
 
 
@@ -986,8 +1074,8 @@ def _render_morphosyntax_episode(rng: random.Random, *, exclude_heldout: bool = 
             "pos_contrastive_role_pair",
         )
     )
-    fem = rng.choice(TOM_TRAIN_FEMALES)
-    mal = rng.choice(TOM_TRAIN_MALES)
+    fem = fake_female_name(rng, exclude_heldout=exclude_heldout)
+    mal = fake_male_name(rng, exclude_heldout=exclude_heldout, exclude=(fem,))
     grp = rng.choice(("the swallows", "the twins", "the musicians", "the bakers"))
 
     if rung == "gender_pronoun_anaphora":
@@ -1104,6 +1192,79 @@ def _render_morphosyntax_episode(rng: random.Random, *, exclude_heldout: bool = 
 
 
 # ---------------------------------------------------------------------------
+# 9. Pocket Clue (`clue`: Text-Based Hidden-Card Elimination & Pass Deduction)
+# ---------------------------------------------------------------------------
+
+CLUE_TRAIN_ITEMS: tuple[str, ...] = (
+    "the brass lantern",
+    "the velvet ribbon",
+    "the wooden whistle",
+    "the silver spoon",
+)
+CLUE_TRAIN_ROOMS: tuple[str, ...] = (
+    "the Library",
+    "the Kitchen",
+    "the Ballroom",
+    "the Greenhouse",
+)
+
+
+def _render_clue_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Synthesize a fresh text-based Clue card-elimination or public-pass deduction episode with Faker names."""
+    titles = ("Captain", "Doctor", "Lady", "Professor")
+    used_ln: set[str] = set()
+    suspects: list[str] = []
+    for t in titles:
+        ln = fake_last_name(rng, exclude_heldout=exclude_heldout, exclude=used_ln)
+        used_ln.add(ln)
+        suspects.append(f"{t} {ln}")
+    items = list(CLUE_TRAIN_ITEMS)
+    rooms = list(CLUE_TRAIN_ROOMS)
+    p_a = fake_person_name(rng, exclude_heldout=exclude_heldout)
+    p_b = fake_person_name(rng, exclude_heldout=exclude_heldout, exclude=(p_a,))
+    rng.shuffle(suspects)
+    rng.shuffle(items)
+    rng.shuffle(rooms)
+
+    rung = rng.choice(("direct_elim", "public_pass", "witnessed_private_show", "joint_envelope"))
+    if rung == "direct_elim":
+        c_own1, c_own2, c_shown, c_env = suspects[0], suspects[1], suspects[2], suspects[3]
+        listing = ", ".join(sorted(suspects))
+        return (
+            f'"In this Clue game, the four suspect cards are {listing}, and exactly one is sealed inside the Mystery Envelope." said James.\n'
+            f'"I am looking at my cards: I hold {c_own1} and {c_own2} in my own hand." said Lily.\n'
+            f'"On Turn one, {p_a} privately showed you {c_shown}. Which suspect must be sealed inside the Mystery Envelope?" asked James.\n'
+            f'"{c_env}." said Lily.\n\n'
+        )
+    if rung == "public_pass":
+        i_p1, i_p2, i_lily, i_tgt = items[0], items[1], items[2], items[3]
+        listing = ", ".join(sorted(items))
+        return (
+            f'"The four Clue item cards are {listing}, and in this round {p_b} holds exactly one item card." said James.\n'
+            f'"I hold {i_lily} in my own hand." said Lily.\n'
+            f'"First, {p_a} suggested ({suspects[0]}, {i_p1}, {rooms[0]}) and {p_b} passed. Next, {p_a} suggested ({suspects[0]}, {i_p2}, {rooms[0]}) and {p_b} passed again! Which item card must {p_b} be holding?" asked James.\n'
+            f'"{i_tgt}." said Lily.\n\n'
+        )
+    if rung == "witnessed_private_show":
+        s_sug, i_sug, r_sug = suspects[0], items[0], rooms[0]
+        return (
+            f'"In Clue, every card exists only once. {p_a} just suggested ({s_sug}, {i_sug}, {r_sug}), and {p_b} secretly showed {p_a} one card so nobody else saw its face." said James.\n'
+            f'"Aha! I hold both {s_sug} and {r_sug} right here in my own hand!" said Lily.\n'
+            f'"Then which exact card did {p_b} secretly show {p_a}?" asked James.\n'
+            f'"{i_sug}." said Lily.\n\n'
+        )
+    s_env, s_e1, s_e2, s_e3 = suspects
+    i_env, i_e1, i_e2, i_e3 = items
+    r_env, r_e1, r_e2, r_e3 = rooms
+    return (
+        f'"Time to solve the Clue Mystery Envelope! Suspects: {", ".join(sorted(suspects))}. Items: {", ".join(sorted(items))}. Rooms: {", ".join(sorted(rooms))}." said James.\n'
+        f'"In my hand I hold {s_e1}, {s_e2}, {i_e1}, {i_e2}, {r_e1}, and {r_e2}." said Lily.\n'
+        f'"And {p_a} just showed us {s_e3}, {i_e3}, and {r_e3}! What is the complete Mystery Envelope solution?" asked James.\n'
+        f'"{s_env} with {i_env} in {r_env}." said Lily.\n\n'
+    )
+
+
+# ---------------------------------------------------------------------------
 # Unified Stream & Mixed TinyStories + Multi-Subject Blender
 # ---------------------------------------------------------------------------
 
@@ -1136,6 +1297,8 @@ def render_schoolhouse_episode(
         ep = _render_tom_episode(rng, exclude_heldout=exclude_heldout)
     elif subj == "morphosyntax":
         ep = _render_morphosyntax_episode(rng, exclude_heldout=exclude_heldout)
+    elif subj == "clue":
+        ep = _render_clue_episode(rng, exclude_heldout=exclude_heldout)
     else:
         raise ValueError(f"Unhandled subject {subj!r}")
     return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
@@ -1608,6 +1771,21 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                 '"Choose the form with the right part of speech to complete this sentence: \'A spoonful of honey will ___ the herbal tea.\'" asked James.\nLily said, "',
                 "sweeten",
                 ("sweetness", "sweet", "sweetly"),
+            ),
+            # Pocket Clue (unseen Inspector Grey / Countess Rose / Mayor Birch / Scholar Thorne & copper compass / Observatory)
+            HeldoutSubjectProbe(
+                "clue",
+                "clue_direct_elim_ood",
+                '"In this Clue game, the four suspect cards are Countess Rose, Inspector Grey, Mayor Birch, Scholar Thorne, and exactly one is sealed inside the Mystery Envelope." said James.\nLily said, "I am looking at my cards: I hold Countess Rose and Mayor Birch in my own hand."\n"On Turn one, Hazel privately showed you Scholar Thorne. Which suspect must be sealed inside the Mystery Envelope?" asked James.\nLily said, "',
+                "Inspector Grey",
+                ("Scholar Thorne", "Countess Rose", "Mayor Birch"),
+            ),
+            HeldoutSubjectProbe(
+                "clue",
+                "clue_witnessed_private_show_ood",
+                '"In Clue, every card exists only once. Hazel just suggested (Countess Rose, the copper compass, the Observatory), and Caleb secretly showed Hazel one card so nobody else saw its face." said James.\nLily said, "Aha! I hold both Countess Rose and the Observatory right here in my own hand!"\n"Then which exact card did Caleb secretly show Hazel?" asked James.\nLily said, "',
+                "the copper compass",
+                ("the Observatory", "Countess Rose", "the ivory key"),
             ),
         )
     )

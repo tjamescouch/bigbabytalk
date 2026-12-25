@@ -15,6 +15,8 @@ from typing import Callable
 
 import numpy as np
 
+from bigbabytalk.faker_entities import fake_city, fake_country, fake_person_name
+
 WORD_NUMS: dict[int, str] = {
     0: "zero",
     1: "one",
@@ -106,13 +108,24 @@ def _render_one_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
     # answering casual greetings with math jargon!
     if rng.random() < 0.55:
         u_msg, l_msg = rng.choice(CASUAL_CHAT_ANCHORS)
+        if "Sam" in l_msg or "Maya" in l_msg:
+            f1 = fake_person_name(rng, exclude_heldout=exclude_heldout)
+            f2 = fake_person_name(rng, exclude_heldout=exclude_heldout, exclude=(f1,))
+            f3 = fake_person_name(rng, exclude_heldout=exclude_heldout, exclude=(f1, f2))
+            city = fake_city(rng)
+            l_msg = (
+                l_msg.replace("Sam", f1)
+                .replace("Maya", f2)
+                .replace("Leo", f3)
+                .replace("the village", city)
+            )
         verb = rng.choice(("said", "asked")) if u_msg.endswith("?") else "said"
         return f'"{u_msg}" {verb} James.\n"{l_msg}" said Lily.\n\n'
 
     kind = rng.choice(("add", "add", "sub", "sub", "mul", "div", "compare", "twostep"))
     use_words = rng.random() < 0.42
     item = rng.choice(ITEMS)
-    friend = rng.choice(FRIENDS).strip()
+    friend = fake_person_name(rng, exclude_heldout=exclude_heldout)
 
     if kind == "add":
         for _ in range(20):
