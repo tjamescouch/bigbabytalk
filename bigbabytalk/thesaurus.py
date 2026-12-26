@@ -328,6 +328,7 @@ _SYS_CONN_CACHE: FrozenSet[str] | None = None
 _WN_SYN_ANT_CACHE: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], str, str], ...] | None = None
 _WN_POS_POOLS_CACHE: Dict[str, Tuple[str, ...]] | None = None
 _WN_CONCRETE_NOUNS_CACHE: Tuple[str, ...] | None = None
+_WN_REV_DICT_CACHE: Tuple[Tuple[str, str, str, Tuple[str, ...], Tuple[str, ...]], ...] | None = None
 
 _FALLBACK_CONNECTIVES: Tuple[str, ...] = (
     "the", "a", "an", "and", "or", "but", "while", "until", "after", "before", "near", "beside",
@@ -577,3 +578,97 @@ def wordnet_concrete_seed_nouns(*, max_words: int = 320) -> Tuple[str, ...]:
                 break
     _WN_CONCRETE_NOUNS_CACHE = tuple(seeds)
     return _WN_CONCRETE_NOUNS_CACHE[:max_words]
+
+
+_CORE_REV_DICT_FALLBACK: Tuple[Tuple[str, str, str, Tuple[str, ...], Tuple[str, ...]], ...] = (
+    ("lantern", "noun", "a portable lamp with a protective case and a handle for carrying light outdoors", ("lamp", "beacon", "torch", "light"), ("darkness",)),
+    ("compass", "noun", "a navigation instrument with a magnetized needle that points toward magnetic north", ("navigator", "direction-finder"), ()),
+    ("harbor", "noun", "a sheltered port along a coast where ships and boats can dock safely out of storms", ("port", "haven", "anchorage", "marina"), ()),
+    ("telescope", "noun", "an optical instrument with lenses or mirrors that makes distant stars and planets appear closer", ("spyglass", "scope"), ()),
+    ("brave", "adjective", "ready to face danger, difficulty, or challenge with steady courage", ("bold", "courageous", "fearless", "daring", "valiant"), ("timid", "cowardly", "afraid", "fearful")),
+    ("ancient", "adjective", "belonging to a very distant historical past long ago", ("old", "olden", "antique", "archaic", "aged"), ("modern", "new", "recent")),
+    ("generous", "adjective", "willing to give, help, and share freely with others", ("giving", "charitable", "bountiful", "unselfish", "helpful"), ("selfish", "stingy", "greedy")),
+    ("gather", "verb", "bring scattered things or people together into one group or place", ("collect", "assemble", "accumulate", "rally"), ("scatter", "disperse", "spread")),
+    ("whisper", "verb", "speak very softly using breath without vibrating the vocal cords", ("murmur", "mutter", "breathe"), ("shout", "yell", "roar")),
+    ("meadow", "noun", "an open field of grass and wildflowers often beside hills or streams", ("pasture", "grassland", "field", "lea"), ()),
+    ("bridge", "noun", "a structure built across a river, valley, or road so people and vehicles can cross over", ("span", "overpass", "viaduct", "footbridge"), ()),
+    ("fragile", "adjective", "delicate and easily broken, cracked, or damaged if dropped", ("delicate", "brittle", "breakable", "frail"), ("sturdy", "durable", "tough", "strong")),
+)
+
+
+def wordnet_reverse_dictionary_entries(
+    *,
+    max_entries: int = 360,
+    exclude_words: Sequence[str] = ("fragile", "observatory"),
+) -> Tuple[Tuple[str, str, str, Tuple[str, ...], Tuple[str, ...]], ...]:
+    """Return `(headword, pos_label, clean_definition, thesaurus_synonyms, antonyms)` from WordNet 3.1 + Dictionary.
+
+    Strictly ensures `clean_definition` never contains `headword` (or its >=4-char morphological prefix)
+    so reverse-dictionary puzzles never leak the answer inside the clue!
+    """
+    global _WN_REV_DICT_CACHE
+    if _WN_REV_DICT_CACHE is None:
+        sys_dict = system_dictionary_words()
+        pos_map = {"n": "noun", "v": "verb", "a": "adjective", "s": "adjective"}
+        entries: List[Tuple[str, str, str, Tuple[str, ...], Tuple[str, ...]]] = list(_CORE_REV_DICT_FALLBACK)
+        seen_hw: set[str] = {e[0] for e in entries}
+        if _NLTK_WN is not None:
+            for syn in _NLTK_WN.all_synsets():
+                p_lbl = pos_map.get(syn.pos())
+                if not p_lbl:
+                    continue
+                if syn.pos() == "n" and syn.lexname() not in (
+                    "noun.artifact", "noun.animal", "noun.plant", "noun.object",
+                    "noun.food", "noun.phenomenon", "noun.location", "noun.communication",
+                ):
+                    continue
+                defn = " ".join(syn.definition().strip().split())
+                if not (18 <= len(defn) <= 115) or ";" in defn or "(" in defn:
+                    continue
+                defn_low = defn.lower()
+                lemmas = syn.lemmas()
+                for lem in lemmas[:2]:
+                    hw = lem.name().lower()
+                    if (
+                        hw in seen_hw
+                        or not hw.isalpha()
+                        or not (4 <= len(hw) <= 11)
+                        or (sys_dict and hw not in sys_dict)
+                    ):
+                        continue
+                    stem = hw[: max(4, len(hw) - 2)]
+                    if hw in defn_low or re.search(rf"\b{re.escape(stem)}", defn_low):
+                        continue
+                    syns: List[str] = []
+                    ants: List[str] = []
+                    for s_lem in lemmas:
+                        sw = s_lem.name().lower()
+                        if sw != hw and sw.isalpha() and 3 <= len(sw) <= 13 and (not sys_dict or sw in sys_dict):
+                            if sw not in syns and sw not in defn_low:
+                                syns.append(sw)
+                        for al in s_lem.antonyms():
+                            aw = al.name().lower()
+                            if aw.isalpha() and aw != hw and aw not in ants and (not sys_dict or aw in sys_dict):
+                                ants.append(aw)
+                    for sim_s in (syn.similar_tos()[:2] if syn.pos() in ("a", "s") else syn.hypernyms()[:1]):
+                        if syn.pos() in ("a", "s"):
+                            for s_lem in sim_s.lemmas():
+                                sw = s_lem.name().lower()
+                                if sw != hw and sw.isalpha() and 3 <= len(sw) <= 13 and sw not in syns and sw not in ants and sw not in defn_low and (not sys_dict or sw in sys_dict):
+                                    syns.append(sw)
+                    for cur_id, cur_tup in CURATED_SYNSETS.items():
+                        if hw in cur_tup:
+                            for cw in cur_tup:
+                                if cw != hw and cw.isalpha() and cw not in syns and cw not in defn_low:
+                                    syns.append(cw)
+                    seen_hw.add(hw)
+                    entries.append((hw, p_lbl, defn, tuple(syns[:8]), tuple(ants[:6])))
+                    if len(entries) >= 380:
+                        break
+                if len(entries) >= 380:
+                    break
+        _WN_REV_DICT_CACHE = tuple(entries)
+
+    excl = {w.lower() for w in exclude_words}
+    filtered = [e for e in _WN_REV_DICT_CACHE if e[0] not in excl and not (excl & set(e[3]))]
+    return tuple(filtered[:max_entries])

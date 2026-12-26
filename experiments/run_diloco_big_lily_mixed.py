@@ -553,8 +553,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cpu-math-mix", type=float, default=0.10, help="Convex mix share for the Mac CPU procedural schoolhouse worker")
     ap.add_argument(
         "--subjects",
-        default="all",
-        help="Comma-separated procedural subjects (`all` or subset of math,spatial,science,history,english,sel_code)",
+        default="default",
+        help="Comma-separated procedural subjects (`default`/`all` excludes `sel_code` unless `--include-code` is set)",
+    )
+    ap.add_argument(
+        "--include-code",
+        dest="include_code",
+        action="store_true",
+        default=os.environ.get("BBT_INCLUDE_CODE", "0") == "1",
+        help="Include `sel_code` Selection Calculus / code passages in procedural training corpora (excluded by default)",
+    )
+    ap.add_argument(
+        "--exclude-code",
+        dest="include_code",
+        action="store_false",
+        help="Exclude `sel_code` / code passages from training corpora (default)",
     )
     ap.add_argument(
         "--gpu-subject-blend",
@@ -726,7 +739,7 @@ def main(argv: list[str] | None = None) -> int:
         Yte_eval=Yte,
     )
 
-    active_subjects = parse_subjects_arg(args.subjects)
+    active_subjects = parse_subjects_arg(args.subjects, include_code=bool(args.include_code))
     cpu_math_worker: DiLoCoWorker | None = None
     if args.enable_cpu_math_worker:
         init_math_stream = synthesize_schoolhouse_token_stream(
