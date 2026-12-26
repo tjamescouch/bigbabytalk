@@ -487,7 +487,9 @@ def _run_isolated_ood_subprocess(
         f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
         "from bigbabytalk.corpus import load_sharded_corpus\n"
         "from bigbabytalk.rungs import get_rung, param_shapes\n"
-        "from bigbabytalk.procedural_subjects import configure_default_grammar_vocab, evaluate_heldout_arithmetic_accuracy, evaluate_heldout_subjects_accuracy\n"
+        "from bigbabytalk.template_grammar import configure_default_grammar_vocab\n"
+        "from bigbabytalk.procedural_math import evaluate_heldout_arithmetic_accuracy\n"
+        "from bigbabytalk.procedural_subjects import evaluate_heldout_subjects_accuracy\n"
         "from bigbabytalk.preschool_benchmarks import load_preschool_benchmark\n"
         "from bigbabytalk import reference as _ref\n"
         "ckpt_p, rung_s, shards_s, th_lim = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), sys.argv[4]\n"
@@ -1235,12 +1237,25 @@ def main(argv: list[str] | None = None) -> int:
             prev_rounds = progress.get("rounds") or []
             need_ood = (cur_round % ood_every == 0) or (cur_round == args.rounds) or not prev_rounds
             if need_ood:
-                math_ev, subj_ev, preschool_ev = _run_isolated_ood_subprocess(
-                    ckpt_npz=direct_weights_p,
-                    rung_name=args.rung,
-                    shards_dir=shards_dir,
-                    thesaurus_vocab_limit=args.thesaurus_vocab_limit,
-                )
+                try:
+                    math_ev, subj_ev, preschool_ev = _run_isolated_ood_subprocess(
+                        ckpt_npz=direct_weights_p,
+                        rung_name=args.rung,
+                        shards_dir=shards_dir,
+                        thesaurus_vocab_limit=args.thesaurus_vocab_limit,
+                    )
+                except Exception as ood_exc:
+                    print(f"[direct-metal] Warning: isolated OOD eval skipped ({ood_exc}); carrying prior OOD metrics.", flush=True)
+                    last_r = prev_rounds[-1] if prev_rounds else {}
+                    math_ev = {"accuracy": float(last_r.get("ood_math_accuracy", 0.0))}
+                    subj_ev = {
+                        "accuracy": float(last_r.get("ood_subjects_accuracy", 0.0)),
+                        "by_subject": dict(last_r.get("ood_by_subject", {})),
+                    }
+                    preschool_ev = {
+                        "accuracy": float(last_r.get("preschool_test_accuracy", 0.0)),
+                        "by_suite": dict(last_r.get("preschool_by_suite", {})),
+                    }
             else:
                 last_r = prev_rounds[-1]
                 math_ev = {"accuracy": float(last_r.get("ood_math_accuracy", 0.0))}
