@@ -849,7 +849,40 @@ class DiLoCoHub:
         }
         _atomic_write_json(rdir / "round_spec.json", spec_obj)
         _atomic_write_json(self.hub_dir / "current_round.json", {"round": self.round, "round_dir": str(rdir)})
+        self.prune_old_round_npz(keep_recent_rounds=2)
         return rdir
+
+    def prune_old_round_npz(self, *, keep_recent_rounds: int = 2) -> int:
+        """Delete obsolete per-round `.npz` snapshots older than `self.round - (keep_recent_rounds - 1)`.
+
+        Preserves `round_spec.json` and manifest `.json` audit trails while preventing multi-gigabyte
+        `shared_weights.npz` and `delta_worker_*.npz` archives from accumulating across hundreds of rounds.
+        """
+        keep_floor = max(0, self.round - max(1, int(keep_recent_rounds)) + 1)
+        freed_bytes = 0
+        rounds_root = self.hub_dir / "rounds"
+        if rounds_root.is_dir():
+            for old_dir in sorted(rounds_root.glob("round_*")):
+                parts = old_dir.name.split("_")
+                if len(parts) != 2 or not parts[1].isdigit():
+                    continue
+                if int(parts[1]) >= keep_floor:
+                    continue
+                for npz_path in old_dir.rglob("*.npz"):
+                    try:
+                        freed_bytes += npz_path.stat().st_size
+                        npz_path.unlink()
+                    except OSError:
+                        pass
+        merged_inbox = self.hub_dir / "online_inbox" / "merged"
+        if merged_inbox.is_dir():
+            for npz_path in merged_inbox.glob("*.npz"):
+                try:
+                    freed_bytes += npz_path.stat().st_size
+                    npz_path.unlink()
+                except OSError:
+                    pass
+        return freed_bytes
 
     def _close_round_disk_streamed(
         self,
