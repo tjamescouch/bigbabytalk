@@ -1756,6 +1756,190 @@ def _render_score_deduction_episode(rng: random.Random, *, exclude_heldout: bool
     return f'"{q}" asked {ref_speaker}.\nLily said, "{a}"\n\n'
 
 
+def _render_telephone_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Programmatic Repeat-After-Me Telephone & Multi-Hop Twin Relay episodes."""
+    caller = rng.choice(("Sam", "James", "Hannah", "Clara", "Iris"))
+    subjects_pool = (
+        "Blue lanterns",
+        "Seven sparrows",
+        "Three brass compasses",
+        "Four cedar rowboats",
+        "Nine red apples",
+        "Two quiet owls",
+        "Five copper bells",
+        "Six paper kites",
+    )
+    verbs_pool = (
+        "shine beside",
+        "rest inside",
+        "drifted across",
+        "waited near",
+        "echoed above",
+        "sparkled along",
+    )
+    places_pool = (
+        "the north harbor",
+        "the mossy stone bridge",
+        "the sunlit greenhouse",
+        "the wooden clocktower",
+        "the quiet village square",
+        "the walnut bookshelf",
+    )
+    clauses_pool = (
+        "before the morning bell rang",
+        "while gentle rain tapped the roof",
+        "until the evening stars appeared",
+        "after the baker opened the shutters",
+    )
+    while True:
+        s_np = rng.choice(subjects_pool)
+        v_p = rng.choice(verbs_pool)
+        pl_p = rng.choice(places_pool)
+        long_form = rng.random() < 0.48
+        sent = f"{s_np} {v_p} {pl_p} {rng.choice(clauses_pool)}." if long_form else f"{s_np} {v_p} {pl_p}."
+        # Exclude held-out OOD sentence
+        if not (exclude_heldout and "Eight silver telescopes" in sent):
+            break
+
+    prefix = rng.choice(("Repeat after me:", "Telephone round — repeat after me:", "Listen closely and repeat after me:"))
+    if rng.random() < 0.30:
+        # 2-hop Telephone chain: Caller -> Twin -> Lily
+        return (
+            f'"{prefix} {sent}" said {caller}.\n'
+            f'Sam said, "Repeat after me: {sent}"\n'
+            f'Lily said, "{sent}"\n\n'
+        )
+    return f'"{prefix} {sent}" said {caller}.\nLily said, "{sent}"\n\n'
+
+
+def _render_whisper_chess_episode(rng: random.Random) -> str:
+    """Programmatic Hand-and-Brain Whisper Chess episodes matching spoken piece & square to Brain's whisper."""
+    adviser = rng.choice(("Sam", "Twin"))
+    moves_by_piece = (
+        ("knight", "g1", "f3", "develop our knight toward the central outpost"),
+        ("knight", "c3", "d5", "leap our knight onto the undefended central square"),
+        ("bishop", "c4", "f7", "slice along the open diagonal with our bishop"),
+        ("bishop", "f1", "b5", "pin the defender along the diagonal with our bishop"),
+        ("rook", "e1", "e7", "invade the seventh rank on the open file with our rook"),
+        ("pawn", "e4", "d5", "strike diagonally in the center with our pawn"),
+        ("queen", "d1", "h5", "bring our queen onto an active kingside diagonal"),
+    )
+    piece, src, dst, motif = rng.choice(moves_by_piece)
+    cue = rng.choice(
+        (
+            f"We are playing Hand and Brain chess. My piece whisper is '{piece}' — {motif}!",
+            f"Whisper Chess clue: '{piece}'! Activate your {piece} ({src} to {dst} looks sharp to {motif}).",
+        )
+    )
+    reply = rng.choice(
+        (
+            f"I hear your '{piece}' whisper, so I am moving my {piece} from {src} to {dst} to {motif}.",
+            f"Following your '{piece}' clue, I will play my {piece} from {src} to {dst}!",
+        )
+    )
+    return f'"{cue}" said {adviser}.\nLily said, "{reply}"\n\n'
+
+
+def _render_family_social_episode(rng: random.Random) -> str:
+    """Programmatic episodes grounding Lily's family tree and evolving Friends vs Not Friends bond ledger."""
+    kin_facts = (
+        ("Clara", "mother", "tends rare orchids in the greenhouse"),
+        ("Arthur", "father", "repairs brass chimes as the village clockmaker"),
+        ("Sam", "twin brother", "plays strategy games beside me"),
+        ("Nana Rose", "grandmother", "bakes warm cardamom bread and tells sea stories"),
+        ("Aunt Evelyn", "aunt", "runs the Harbor Bookshop as my mother Clara's sister"),
+        ("Uncle Marcus", "uncle", "binds maritime maps at the Harbor Bookshop with Aunt Evelyn"),
+        ("Cousin Maya", "older cousin", "builds cedar treehouses"),
+        ("Cousin Leo", "younger cousin", "collects tidal seashells along the shore"),
+        ("Great-Uncle Tobias", "great-uncle", "keeps the offshore lighthouse beacon"),
+    )
+    peers = ("Iris", "Noah", "Hannah", "Chloe", "Devon")
+    kin_name, kin_rel, kin_bio = rng.choice(kin_facts)
+    peer = rng.choice(peers)
+    old_b = rng.choice((-2, -1, 0, 1, 2))
+    pos_ev = rng.random() < 0.55
+    if pos_ev:
+        ev_txt, d_b = rng.choice(
+            (
+                ("helped mend my kite in a sudden squall", 2),
+                ("shared warm berry tarts at lunch", 2),
+                ("returned my lost sketchbook safe and dry", 3),
+            )
+        )
+    else:
+        ev_txt, d_b = rng.choice(
+            (
+                ("knocked over my chess board and refused to pick it up", -3),
+                ("hid my pocket compass before class", -2),
+                ("blamed me for spilling ink on the harbor map", -3),
+            )
+        )
+    new_b = max(-5, min(5, old_b + d_b))
+    status = "friends" if new_b >= 1 else "not friends"
+    q = (
+        f"Social update: {peer} just {ev_txt}, shifting your bond from {old_b:+d} to {new_b:+d}! "
+        f"Remind me how {kin_name} is related to you, and are you friends or not friends with {peer} now?"
+    )
+    a = (
+        f"{kin_name} is my {kin_rel} who {kin_bio}, and because {peer} is now at bond {new_b:+d}, "
+        f"{peer} and I are {status} right now."
+    )
+    return f'"{q}" asked Sam.\nLily said, "{a}"\n\n'
+
+
+def _render_word_bag_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Programmatic Word Bag episodes: extract nouns, verbs, adjectives, or adverbs in exact sentence order."""
+    caller = rng.choice(("Sam", "James", "Hannah", "Clara", "Iris"))
+    adjs = ("bright", "quiet", "silver", "wooden", "warm", "gentle", "mossy", "golden", "snowy", "sunny", "polished", "sturdy")
+    nouns = ("lanterns", "sparrows", "sailors", "harbors", "bridges", "forests", "compasses", "rowboats", "bakers", "apples", "meadows", "gardens")
+    advs = ("softly", "quickly", "calmly", "carefully", "quietly", "gladly", "safely", "eagerly", "steadily", "neatly")
+    verbs = ("illuminated", "crossed", "carried", "explored", "guarded", "gathered", "admired", "followed", "repaired", "entered", "observed", "opened")
+    preps = ("near", "beside", "across", "inside", "around")
+
+    while True:
+        a1, a2, a3 = rng.sample(adjs, 3)
+        n1, n2, n3 = rng.sample(nouns, 3)
+        av1, av2 = rng.sample(advs, 2)
+        v1, v2 = rng.sample(verbs, 2)
+        prep = rng.choice(preps)
+        two_clause = rng.random() < 0.55
+        if two_clause:
+            sent = f"The {a1} {n1} {av1} {v1} the {a2} {n2} and {av2} {v2} {prep} {a3} {n3}."
+            pos_map = {
+                "nouns": (n1, n2, n3),
+                "adjectives": (a1, a2, a3),
+                "adverbs": (av1, av2),
+                "verbs": (v1, v2),
+            }
+        else:
+            sent = f"The {a1} {n1} {av1} {v1} the {a2} {n2}."
+            pos_map = {
+                "nouns": (n1, n2),
+                "adjectives": (a1, a2),
+                "adverbs": (av1,),
+                "verbs": (v1,),
+            }
+        if not (exclude_heldout and "ancient" in sent and "owls" in sent):
+            break
+
+    pos_plural = rng.choice(("nouns", "verbs", "adjectives", "adverbs"))
+    ordered = pos_map[pos_plural]
+    ans_list = ", ".join(ordered)
+    prompt_q = rng.choice(
+        (
+            f"Word Bag — pick up all the {pos_plural} in exact order from this sentence: '{sent}'",
+            f"Let's play Word Bag! Repeat only the {pos_plural} in order from: '{sent}'",
+        )
+    )
+    ans_a = rng.choice(
+        (
+            ans_list,
+            f"The {pos_plural} in order are: {ans_list}.",
+        )
+    )
+    return f'"{prompt_q}" said {caller}.\nLily said, "{ans_a}"\n\n'
+
+
 def render_schoolhouse_episode(
     rng: random.Random,
     *,
@@ -1767,9 +1951,21 @@ def render_schoolhouse_episode(
     if rng.random() < 0.04:
         ep = _render_grounded_intro_episode(rng)
         return format_episode_play_style(ep) if rng.random() < play_style_prob else ep
-    # 8% explicit score-deduction & speech-action consistency ('points lost' = point deduction)
-    if rng.random() < 0.08:
+    # 6% explicit score-deduction & speech-action consistency ('points lost' = point deduction)
+    if rng.random() < 0.06:
         return _render_score_deduction_episode(rng, exclude_heldout=exclude_heldout)
+    # 6% verbatim Repeat-After-Me Telephone & multi-hop relay fidelity
+    if rng.random() < 0.06:
+        return _render_telephone_episode(rng, exclude_heldout=exclude_heldout)
+    # 7% Word Bag ordered part-of-speech extraction (nouns, verbs, adjectives, adverbs)
+    if rng.random() < 0.07:
+        return _render_word_bag_episode(rng, exclude_heldout=exclude_heldout)
+    # 6% Hand-and-Brain Whisper Chess spoken-move alignment
+    if rng.random() < 0.06:
+        return _render_whisper_chess_episode(rng)
+    # 6% Lily's Family Tree & Evolving Friends/Not-Friends bond tracking
+    if rng.random() < 0.06:
+        return _render_family_social_episode(rng)
 
     subj = rng.choice(subjects)
     if subj == "math":
@@ -2350,6 +2546,28 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                     "It is a point bonus, so my score went up by 14 points from 46 to 60 points",
                     "My score stayed unchanged at 46 points with no deduction",
                     "It doubled my score to 92 points",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "english",
+                "telephone_repeat_after_me_ood",
+                '"Repeat after me: Eight silver telescopes gleam beside the snowy observatory." said James.\nLily said, "',
+                "Eight silver telescopes gleam beside the snowy observatory.",
+                (
+                    "Three golden lanterns rest under the wooden staircase.",
+                    "Eight copper telescopes gleam beside the rainy boathouse.",
+                    "I love looking through telescopes on clear winter nights!",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "morphosyntax",
+                "word_bag_ordered_pos_ood",
+                '"Word Bag — pick up all the adjectives in exact order from this sentence: \'The ancient owls quietly observed the fragile lanterns beside misty cliffs.\'" said James.\nLily said, "',
+                "ancient, fragile, misty",
+                (
+                    "misty, fragile, ancient",
+                    "owls, lanterns, cliffs",
+                    "quietly, observed, beside",
                 ),
             ),
         )
