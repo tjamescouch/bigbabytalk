@@ -618,11 +618,14 @@ class DiLoCoHub:
         self.rejected_manifests: list[dict[str, Any]] = []
         self.disk_stream_threshold: int = int(os.environ.get("DILOCO_DISK_STREAM_PARAMS", "150000000"))
 
+        requested_total_steps = int(self.total_steps_per_worker)
         if (self.hub_dir / "hub_checkpoint.npz").is_file():
             self._load_hub_checkpoint(
                 self.hub_dir / "hub_checkpoint.npz",
                 metadata_only=(self.param_count >= self.disk_stream_threshold),
             )
+            if requested_total_steps > self.total_steps_per_worker:
+                self.total_steps_per_worker = requested_total_steps
         else:
             if init_params is None:
                 raw_init = init_params_via_sel2metal(
@@ -667,7 +670,13 @@ class DiLoCoHub:
     def ensure_loaded_ram(self) -> None:
         """Reload canonical float64 `theta` & `vel` from `hub_checkpoint.npz` if previously offloaded."""
         if not self.theta or not self.vel:
+            live_steps = self.total_steps_per_worker
+            live_eta = self.eta
+            live_mu = self.mu
             self._load_hub_checkpoint(self.checkpoint_path)
+            self.total_steps_per_worker = max(self.total_steps_per_worker, live_steps)
+            self.eta = live_eta
+            self.mu = live_mu
 
     @property
     def _disk_stream_mode(self) -> bool:
