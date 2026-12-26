@@ -696,6 +696,12 @@ def main(argv: list[str] | None = None) -> int:
         default=1,
         help="Run pure-NumPy OOD/Preschool suite every N rounds while running fast Metal tail_loss eval every round",
     )
+    ap.add_argument(
+        "--sync-mode",
+        default="auto",
+        choices=["auto", "diloco", "direct"],
+        help="Synchronization mode: 'auto' uses distributed DiLoCo Hub when >=2 compute nodes are active and direct single-node Metal AdamW bursts when 1 node is active; 'diloco' or 'direct' forces either mode.",
+    )
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--try-upgrade-gpu", action="store_true")
     args = ap.parse_args(argv)
@@ -889,6 +895,54 @@ def main(argv: list[str] | None = None) -> int:
             f"(on-the-fly 6-subject schoolhouse: {','.join(active_subjects)}, H={args.cpu_math_H}, batch={args.cpu_math_batch}, mix={args.cpu_math_mix:.0%})",
             flush=True,
         )
+    active_compute_nodes = 1 + (1 if colab_ready else 0) + (1 if cpu_math_worker is not None else 0)
+    if args.sync_mode == "auto":
+        effective_sync_mode = "diloco" if active_compute_nodes >= 2 else "direct"
+    else:
+        effective_sync_mode = str(args.sync_mode)
+    direct_weights_p = work_dir / "direct_weights_f32.npz"
+    print(
+        f"[sync-mode] requested={args.sync_mode} | active_compute_nodes={active_compute_nodes} -> effective_sync_mode={effective_sync_mode}",
+        flush=True,
+    )
+    if effective_sync_mode == "direct":
+        hub.offload_ram()
+        if not direct_weights_p.is_file():
+            from bigbabytalk.diloco import _StreamingNpzWriter, _open_npz_nocache
+            src_seed_npz = hub.checkpoint_path if hub.checkpoint_path.is_file() else Path(args.init_npz)
+            print(
+                f"[direct-metal] Seeding float32 direct checkpoint {direct_weights_p} from {src_seed_npz} (eliminating 27.6 GB float64 DiLoCo Hub round-trips)...",
+                flush=True,
+            )
+            with _open_npz_nocache(src_seed_npz) as zs, _StreamingNpzWriter(direct_weights_p, compressed=False) as wd:
+                s_files = set(zs.files)
+                for k_s in sorted(shapes):
+                    sh_s = shapes[k_s]
+                    pk_s = f"p::{k_s}" if f"p::{k_s}" in s_files else k_s
+                    arr_s = np.ascontiguousarray(np.asarray(zs[pk_s], dtype=np.float32).reshape(sh_s))
+                    wd.write(f"p::{k_s}", arr_s)
+                    del arr_s
+                wd.commit()
+    elif direct_weights_p.is_file() and hub.checkpoint_path.is_file():
+        # Seamless handoff back to multi-node DiLoCo if single-node direct bursts ran more recently!
+        if direct_weights_p.stat().st_mtime > hub.checkpoint_path.stat().st_mtime + 1.0:
+            from bigbabytalk.diloco import _StreamingNpzWriter, _open_npz_nocache
+            print(
+                f"[sync-mode] Promoting newer direct single-node weights {direct_weights_p} into multi-node DiLoCo Hub checkpoint...",
+                flush=True,
+            )
+            with _open_npz_nocache(direct_weights_p) as zd, _open_npz_nocache(hub.checkpoint_path) as zh, _StreamingNpzWriter(
+                hub.checkpoint_path, compressed=False
+            ) as wh:
+                for hk in zh.files:
+                    if not hk.startswith("p::"):
+                        wh.write(hk, np.asarray(zh[hk]))
+                for k_s in sorted(shapes):
+                    sh_s = shapes[k_s]
+                    wh.write(f"p::{k_s}", np.ascontiguousarray(np.asarray(zd[f"p::{k_s}"], dtype=np.float64).reshape(sh_s)))
+                wh.commit()
+            hub.publish_round()
+            hub.offload_ram()
 
     def _build_preschool_train_tokens(enc_callable: Any, *, rng_seed: int, target_tokens: int) -> np.ndarray:
         """Encode train-only preschool Q&A (`babi/train` + `arc_easy/train` from `~/.cache/sel/benchmarks/`) into native-BPE dialogue tokens."""
@@ -1094,11 +1148,167 @@ def main(argv: list[str] | None = None) -> int:
                 "rounds": [],
             }
         )
+    progress["sync_mode"] = effective_sync_mode
+    progress["requested_sync_mode"] = args.sync_mode
+    progress["active_compute_nodes"] = active_compute_nodes
+    progress["inner_steps_H"] = args.H
     _atomic_write_json(progress_path, progress)
 
     t_run0 = time.perf_counter()
-    while hub.round < args.rounds:
-        r_num = hub.round
+    cur_round = max(int(hub.round), len(progress.get("rounds") or []))
+    cur_tokens_seen = max(
+        int(hub.total_tokens_seen),
+        int((progress.get("rounds") or [{}])[-1].get("tokens_seen", 0)) if (progress.get("rounds")) else 0,
+    )
+    while cur_round < args.rounds:
+        r_num = cur_round
+        if effective_sync_mode == "direct":
+            print(
+                f"\n=== [Direct Single-Node Metal L={spec.L} | Burst {r_num + 1}/{args.rounds}] "
+                f"Mac GPU ({args.mac_backend}, steps={args.H}, +{args.gpu_subject_blend:.0%} subj, +{args.plays_blend:.0%} plays, zero DiLoCo Hub overhead) ===",
+                flush=True,
+            )
+            t_round0 = time.perf_counter()
+            import random as _py_random
+            drop_rng = _py_random.Random(args.seed + 5_000_000 + r_num * 31_337)
+            bpe_drop_p = max(0.0, min(0.25, float(args.bpe_dropout)))
+            enc_fn = lambda s: corp.encode(s, fallback=" ", bpe_dropout=bpe_drop_p, rng=drop_rng)
+            total_gpu_toks = max(262_144, int(args.H) * int(spec.batch) * int(spec.L) + 16_384)
+            fresh_mac_gpu_stream = (
+                synthesize_blended_story_and_subjects_stream(
+                    train_mm[story_shards[0].start_token : story_shards[0].end_token],
+                    enc_fn,
+                    seed=args.seed + 2_000_000 + r_num * 17_389,
+                    total_tokens=total_gpu_toks,
+                    subject_fraction=float(args.gpu_subject_blend),
+                    plays_fraction=float(args.plays_blend),
+                    block_tokens=max(2048, int(spec.L) * 2),
+                    subjects=active_subjects,
+                )
+                if (float(args.gpu_subject_blend) > 0.0 or float(args.plays_blend) > 0.0 or float(args.preschool_blend) > 0.0)
+                else None
+            )
+            if fresh_mac_gpu_stream is not None and float(args.preschool_blend) > 0.0:
+                ps_frac = min(0.50, max(0.0, float(args.preschool_blend)))
+                ps_tok_budget = int(round(len(fresh_mac_gpu_stream) * ps_frac))
+                if ps_tok_budget >= max(512, int(spec.L)):
+                    ps_toks = _build_preschool_train_tokens(
+                        enc_fn,
+                        rng_seed=args.seed + 3_000_000 + r_num * 23_563,
+                        target_tokens=ps_tok_budget,
+                    )
+                    if len(ps_toks) > 0:
+                        blk = max(1024, int(spec.L))
+                        n_blks = max(1, len(ps_toks) // blk)
+                        stride_dst = max(blk, len(fresh_mac_gpu_stream) // n_blks)
+                        stream_mut = np.array(fresh_mac_gpu_stream, dtype=np.uint16, copy=True)
+                        for bi in range(n_blks):
+                            s_src = bi * blk
+                            e_src = min(len(ps_toks), s_src + blk)
+                            s_dst = min(max(0, len(stream_mut) - (e_src - s_src)), bi * stride_dst)
+                            stream_mut[s_dst : s_dst + (e_src - s_src)] = ps_toks[s_src:e_src]
+                        fresh_mac_gpu_stream = stream_mut
+
+            burst_res = mac_worker.execute_direct_burst(
+                direct_weights_p,
+                burst_index=r_num,
+                steps=int(args.H),
+                batch_size=int(spec.batch),
+                horizon_steps=max(total_steps_per_worker, mac_worker.local_step + int(args.H) * max(1, args.rounds - r_num)),
+                warmup_steps=int(spec.warmup_steps),
+                shard_stream_override=fresh_mac_gpu_stream,
+            )
+            ev = eval_on_sel2metal(
+                model="bpe",
+                spec=spec,
+                params=None,
+                params_npz=direct_weights_p,
+                Xte=Xte,
+                Yte=Yte,
+                vocab_size=corp.vocab_size,
+                clen=clen,
+                sel2metal_backend=args.mac_backend,
+            )
+            cur_round = r_num + 1
+            cur_tokens_seen += int(burst_res["tokens"])
+            ood_every = max(1, int(args.ood_eval_every))
+            prev_rounds = progress.get("rounds") or []
+            need_ood = (cur_round % ood_every == 0) or (cur_round == args.rounds) or not prev_rounds
+            if need_ood:
+                math_ev, subj_ev, preschool_ev = _run_isolated_ood_subprocess(
+                    ckpt_npz=direct_weights_p,
+                    rung_name=args.rung,
+                    shards_dir=shards_dir,
+                    thesaurus_vocab_limit=args.thesaurus_vocab_limit,
+                )
+            else:
+                last_r = prev_rounds[-1]
+                math_ev = {"accuracy": float(last_r.get("ood_math_accuracy", 0.0))}
+                subj_ev = {
+                    "accuracy": float(last_r.get("ood_subjects_accuracy", 0.0)),
+                    "by_subject": dict(last_r.get("ood_by_subject", {})),
+                }
+                preschool_ev = {
+                    "accuracy": float(last_r.get("preschool_test_accuracy", 0.0)),
+                    "by_suite": dict(last_r.get("preschool_by_suite", {})),
+                }
+            round_wall_s = time.perf_counter() - t_round0
+            chars_seen = int(round(cur_tokens_seen * corp.chars_per_token))
+            rec = {
+                "round": cur_round,
+                "sync_mode": "direct",
+                "steps": int(args.H),
+                "tokens_seen": cur_tokens_seen,
+                "chars_seen": chars_seen,
+                "full_nats_per_char": ev["loss"],
+                "strided_tail_nats_per_char": ev["tail_loss"],
+                "tok_tail_nats_per_tok": ev["tok_tail_loss"],
+                "ood_math_accuracy": math_ev["accuracy"],
+                "ood_subjects_accuracy": subj_ev["accuracy"],
+                "ood_by_subject": subj_ev["by_subject"],
+                "preschool_test_accuracy": preschool_ev["accuracy"],
+                "preschool_by_suite": preschool_ev["by_suite"],
+                "kindera_online_diloco": {"merged": False, "updates": 0, "edited_tensors": [], "norm": 0.0},
+                "cos_metal_vs_cuda": 0.0,
+                "cos_metal_vs_cpu_math": 0.0,
+                "pairwise_cosines": {},
+                "delta_norm_metal": round(float(burst_res["delta_norm"]), 6),
+                "delta_norm_cuda": 0.0,
+                "delta_norm_cpu_math": 0.0,
+                "averaged_delta_norm": round(float(burst_res["delta_norm"]), 6),
+                "outer_vel_norm": round(float(burst_res["delta_norm"]), 6),
+                "mac_train_s": round(float(burst_res["gpu_train_s"]), 2),
+                "cuda_train_s": 0.0,
+                "cpu_math_train_s": 0.0,
+                "mac_to_colab_upload_s": 0.0,
+                "colab_to_mac_download_s": 0.0,
+                "hub_outer_sel_s": 0.0,
+                "direct_save_s": round(float(burst_res["save_s"]), 2),
+                "round_wall_s": round(round_wall_s, 2),
+                "wire_bytes_round": 0,
+                "cumulative_wall_min": round((time.perf_counter() - t_run0) / 60.0, 2),
+                "theta_f64_sha256": burst_res["weights_f32_sha256"],
+            }
+            progress["rounds"].append(rec)
+            _atomic_write_json(progress_path, progress)
+            hub_status_p = hub_dir / "hub_status.json"
+            if hub_status_p.is_file():
+                try:
+                    hs = json.loads(hub_status_p.read_text(encoding="utf-8"))
+                    hs["round"] = cur_round
+                    hs["total_tokens_seen"] = cur_tokens_seen
+                    hs["sync_mode"] = "direct"
+                    _atomic_write_json(hub_status_p, hs)
+                except Exception:
+                    pass
+            print(
+                f"[Direct Metal L={spec.L} Burst {cur_round}/{args.rounds} DONE in {round_wall_s:.1f}s] "
+                f"+{chars_seen:,} chars | full={ev['loss']:.5f} | tail={ev['tail_loss']:.5f} nats/char | "
+                f"MacGPU={burst_res['gpu_train_s']:.1f}s, Save={burst_res['save_s']:.1f}s, HubTax=0.0s!",
+                flush=True,
+            )
+            continue
+
         rdir = hub.round_dir(r_num)
         if not (rdir / "round_spec.json").is_file():
             hub.publish_round()
@@ -1414,6 +1624,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         progress["rounds"].append(rec)
         _atomic_write_json(progress_path, progress)
+        cur_round = hub.round
+        cur_tokens_seen = hub.total_tokens_seen
 
         cpu_str = f", CPU-Math={wm_cpu.train_s:.1f}s" if wm_cpu is not None else ""
         cuda_str = (
