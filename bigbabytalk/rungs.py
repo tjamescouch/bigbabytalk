@@ -236,6 +236,14 @@ LADDER_A: dict[str, RungSpec] = {
         dtype="f32", predicted_nats=0.285,
         gate_rule="84.29M L=128 native A2_80M dual-backend DiLoCo rung (Mac Metal + Colab CUDA, equal batch=32 = 4,096 tok/step)",
     ),
+    "HYPERCLONE_382M_L512": RungSpec(
+        name="HYPERCLONE_382M_L512", stage="DILOCO",
+        L=512, DM=1536, DK=64, NH=24, DH=6144, NL=13,
+        lr=3.4e-5, weight_decay=0.04, grad_clip=1.0,
+        batch=8, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=200,
+        dtype="f32", predicted_nats=0.265,
+        gate_rule="381.52M L=512 4.53x antisymmetric Twin-Head/Twin-FFN + 2 interior depth layers HyperClone from Golden 84.29M (batch=8 = 4,096 tok/step)",
+    ),
     # Rung A3: size recommended by A2 fit (N* = 40M knee `A3_40M`), read 4 times at L=128
     "A3_40M": RungSpec(
         name="A3_40M", stage="A3",
