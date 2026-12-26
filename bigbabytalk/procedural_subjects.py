@@ -2066,20 +2066,20 @@ def _render_vocab_puzzle_episode(rng: random.Random, *, exclude_heldout: bool = 
 
 
 _DEFINE_RECALL_TERMS: tuple[tuple[str, str, str], ...] = (
-    ("glintbell", "a silver harbor bell that chimes at low tide", "silver harbor bell"),
-    ("sunscroll", "a warm cedar map tube sealed with golden wax", "cedar map tube"),
-    ("frostlantern", "a pale blue lantern carried by winter lighthouse keepers", "blue lantern"),
-    ("ferncompass", "a mossy pocket dial that points toward forest springs", "mossy pocket dial"),
-    ("starloom", "a brass tabletop frame used to weave constellation threads", "brass tabletop frame"),
-    ("tidekey", "a carved coral key that unlocks the south boathouse", "carved coral key"),
-    ("cloudkettle", "a copper teapot that whistles softly when mist rolls in", "copper teapot"),
-    ("emberflute", "a polished cherrywood flute played beside autumn campfires", "cherrywood flute"),
+    ("silver chime", "a polished harbor bell that rings softly at low tide", "polished harbor bell"),
+    ("cedar scroll", "a warm wooden map tube sealed with golden wax", "wooden map tube"),
+    ("frost lantern", "a pale blue lantern carried by winter lighthouse keepers", "blue lantern"),
+    ("fern compass", "a mossy pocket dial that points toward forest springs", "mossy pocket dial"),
+    ("star loom", "a brass tabletop frame used to weave constellation threads", "brass tabletop frame"),
+    ("coral key", "a carved pink key that unlocks the south boathouse", "carved pink key"),
+    ("cloud kettle", "a copper teapot that whistles softly when mist rolls in", "copper teapot"),
+    ("ember flute", "a polished cherry flute played beside autumn campfires", "cherry flute"),
 )
 
 
 def _render_define_and_recall_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
     """Programmatic Define & Recall episodes across a Sleep Consolidation Cycle."""
-    pool = [t for t in _DEFINE_RECALL_TERMS if not (exclude_heldout and t[0] == "amberprism")]
+    pool = [t for t in _DEFINE_RECALL_TERMS if not (exclude_heldout and t[0] == "amber prism")]
     term, full_def, short_anchor = rng.choice(pool)
     caller = rng.choice(("Sam", fake_person_name(rng, exclude_heldout=exclude_heldout)))
     return (
@@ -2770,12 +2770,12 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
             HeldoutSubjectProbe(
                 "tom",
                 "define_and_recall_post_sleep_ood",
-                '"Define & Recall (Before Sleep) — remember this new definition through your sleep cycle: An \'amberprism\' is a hexagonal honey-colored lens kept inside the clocktower." said Sam.\nLily said, "I will remember that through my sleep cycle!"\n"[Sleep Cycle Consolidated -> waking on a fresh morning] Good morning after your sleep cycle! From memory, what is an \'amberprism\'?" asked Sam.\nLily said, "',
-                "An amberprism is a hexagonal honey-colored lens kept inside the clocktower!",
+                '"Define & Recall (Before Sleep) — remember this new definition through your sleep cycle: An \'amber prism\' is a hexagonal honey-colored lens kept inside the clocktower." said Sam.\nLily said, "I will remember that through my sleep cycle!"\n"[Sleep Cycle Consolidated -> waking on a fresh morning] Good morning after your sleep cycle! From memory, what is an \'amber prism\'?" asked Sam.\nLily said, "',
+                "An amber prism is a hexagonal honey-colored lens kept inside the clocktower!",
                 (
-                    "An amberprism is a rusty iron anchor dropped beside the ferry dock!",
-                    "An amberprism is a wool winter mitten knitted by Nana Rose!",
-                    "I have never heard that word before!",
+                    "An amber prism is a rusty iron anchor dropped beside the ferry dock!",
+                    "An amber prism is a wool winter mitten knitted by Nana Rose!",
+                    "I have never heard that phrase before!",
                 ),
             ),
         )
