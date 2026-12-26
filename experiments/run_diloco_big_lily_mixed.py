@@ -720,20 +720,17 @@ def main(argv: list[str] | None = None) -> int:
     gc.collect()
     if hub.total_steps_per_worker < total_steps_per_worker:
         hub.total_steps_per_worker = total_steps_per_worker
-        hub.save_hub_checkpoint()
-        if hub.param_count > 250_000_000:
-            hub.offload_ram()
-        cur_spec_p = hub.round_dir(hub.round) / "round_spec.json"
-        if cur_spec_p.is_file():
-            try:
-                cs = json.loads(cur_spec_p.read_text(encoding="utf-8"))
-                w0_steps = int(((cs.get("assignments") or {}).get("worker_00") or {}).get("steps", 0))
-                if w0_steps <= 0:
-                    for stale_f in (hub.round_dir(hub.round) / "inbox").glob("*"):
-                        stale_f.unlink(missing_ok=True)
-                    hub.publish_round()
-            except Exception:
+    cur_spec_p = hub.round_dir(hub.round) / "round_spec.json"
+    if cur_spec_p.is_file():
+        try:
+            cs = json.loads(cur_spec_p.read_text(encoding="utf-8"))
+            w0_assign = (cs.get("assignments") or {}).get("worker_00") or {}
+            if int(w0_assign.get("steps", 0)) <= 0 or int(w0_assign.get("horizon_steps", 0)) < total_steps_per_worker:
+                for stale_f in (hub.round_dir(hub.round) / "inbox").glob("*"):
+                    stale_f.unlink(missing_ok=True)
                 hub.publish_round()
+        except Exception:
+            hub.publish_round()
     if abs(hub.eta - float(args.eta)) > 1e-9 or abs(hub.mu - float(args.mu)) > 1e-9:
         hub.eta = float(args.eta)
         hub.mu = float(args.mu)
