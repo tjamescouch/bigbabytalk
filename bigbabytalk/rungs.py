@@ -228,6 +228,14 @@ LADDER_A: dict[str, RungSpec] = {
         dtype="bf16", predicted_nats=0.51,
         gate_rule="Beats A2_20M; anchors 4-point fit L(N) = E_inf + A * N^(-alpha)",
     ),
+    "A2_80M_DILOCO": RungSpec(
+        name="A2_80M_DILOCO", stage="DILOCO",
+        L=128, DM=768, DK=64, NH=12, DH=3072, NL=11,
+        lr=4.5e-5, weight_decay=0.04, grad_clip=1.0,
+        batch=32, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=150,
+        dtype="f32", predicted_nats=0.285,
+        gate_rule="84.29M L=128 native A2_80M dual-backend DiLoCo rung (Mac Metal + Colab CUDA, equal batch=32 = 4,096 tok/step)",
+    ),
     # Rung A3: size recommended by A2 fit (N* = 40M knee `A3_40M`), read 4 times at L=128
     "A3_40M": RungSpec(
         name="A3_40M", stage="A3",

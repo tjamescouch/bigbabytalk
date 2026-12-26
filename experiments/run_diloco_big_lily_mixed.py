@@ -69,9 +69,7 @@ from bigbabytalk.rungs import get_rung, param_shapes
 from bigbabytalk.template_grammar import configure_default_grammar_vocab
 from experiments.run_diloco import verify_locked_holdout
 
-DEFAULT_COLAB_BIN = Path(
-    "/Users/jamescouch/.gemini/antigravity/brain/49b60c83-66b6-4d92-98cc-528df5fb5c08/scratch/colab-venv/bin/colab"
-)
+DEFAULT_COLAB_BIN = Path.home() / ".local" / "bin" / "colab"
 DEFAULT_INIT_NPZ = Path(
     "/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic/big_lily_lexicon_critic.npz"
 )
@@ -300,9 +298,9 @@ def ensure_and_stage_colab_worker(
         # Per Phase 0 A3 rule: try A100 -> L4 -> T4 (single clean attempt each, zero retry storms!)
         allocated = False
         candidates = (
-            (["A100"], ["L4"], ["H100"], ["T4", "--high-mem"])
+            (["A100", "--high-mem"], ["A100"], ["L4"], ["T4", "--high-mem"], ["T4"])
             if try_upgrade_gpu
-            else (["A100"], ["L4"], ["T4", "--high-mem"])
+            else (["A100"], ["L4"], ["T4", "--high-mem"], ["T4"])
         )
         for flags in candidates:
             cmd = [exe, "new", "-s", session, "--gpu", flags[0], *flags[1:]]
@@ -349,23 +347,9 @@ print("COLAB_INFO::" + json.dumps({"info": info, "has_shard1": has_shard1}))
     # Sync `bigbabytalk` pure-SEL models + Python package modules onto Colab
     for sel_f in sorted((REPO_ROOT / "src" / "models").glob("*.sel")):
         colab_upload_small(session, sel_f, f"/content/bbt_diloco/src/models/{sel_f.name}")
-    for py_f in (
-        "__init__.py",
-        "bpe.py",
-        "checkpoint.py",
-        "corpus.py",
-        "diloco.py",
-        "engine.py",
-        "memorization.py",
-        "metal.py",
-        "models.py",
-        "procedural_math.py",
-        "procedural_subjects.py",
-        "reference.py",
-        "rungs.py",
-        "scaling.py",
-    ):
-        colab_upload_small(session, REPO_ROOT / "bigbabytalk" / py_f, f"/content/bbt_diloco/bigbabytalk/{py_f}")
+    for mod_f in sorted((REPO_ROOT / "bigbabytalk").glob("*")):
+        if mod_f.is_file() and mod_f.suffix in (".py", ".txt", ".json"):
+            colab_upload_small(session, mod_f, f"/content/bbt_diloco/bigbabytalk/{mod_f.name}")
 
     # Stage disjoint Shard 1 (`second half` of TinyStories `train.u16.bin`, 32M tokens = 64 MB) if not yet present
     if not vm_info["has_shard1"]:
@@ -644,7 +628,8 @@ def main(argv: list[str] | None = None) -> int:
         f"(max_per_synset={vocab_budget.max_per_synset or 'full'})",
         flush=True,
     )
-    max_ev_win = 8 if spec.L >= 2048 else None
+    # Cap holdout windows on rapid DiLoCo sync rounds (64 strided windows on L<=512 saves ~240s/round of redundant eval!)
+    max_ev_win = 8 if spec.L >= 2048 else 64
     Xte, Yte = make_eval_windows(corp.open_hold(), spec.L, max_windows=max_ev_win, stride=spec.L2)
     clen = corp.clen_vector
     dims = spec.sel_data_dims(corp.vocab_size)
