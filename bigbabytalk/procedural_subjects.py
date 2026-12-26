@@ -60,6 +60,7 @@ from bigbabytalk.thesaurus import (
     system_connective_words,
     wordnet_concrete_seed_nouns,
     wordnet_monosemous_pos_pools,
+    wordnet_reverse_dictionary_entries,
     wordnet_synonym_antonym_entries,
 )
 from bigbabytalk import reference
@@ -149,14 +150,22 @@ ALL_SUBJECTS: tuple[str, ...] = (
     "charades_nav",
 )
 
+DEFAULT_NON_CODE_SUBJECTS: tuple[str, ...] = tuple(
+    s for s in ALL_SUBJECTS if s != "sel_code"
+)
 
-def parse_subjects_arg(raw: str) -> tuple[str, ...]:
+
+def parse_subjects_arg(raw: str, *, include_code: bool = False) -> tuple[str, ...]:
     items = tuple(s.strip().lower() for s in raw.split(",") if s.strip())
-    if not items or items == ("all",):
+    if not items or items in (("all",), ("default",), ("non_code",)):
+        if items == ("non_code",) or not include_code:
+            return DEFAULT_NON_CODE_SUBJECTS
         return ALL_SUBJECTS
     invalid = [s for s in items if s not in ALL_SUBJECTS]
     if invalid:
         raise ValueError(f"Unknown subject(s) {invalid}; valid choices are {ALL_SUBJECTS}")
+    if not include_code and "sel_code" not in raw.lower():
+        return tuple(s for s in items if s != "sel_code") or DEFAULT_NON_CODE_SUBJECTS
     return items
 
 
@@ -2018,6 +2027,71 @@ def _render_word_count_episode(rng: random.Random, *, exclude_heldout: bool = Tr
     return f'"{prompt_q}" asked {caller}.\nLily said, "{ans_a}"\n\n'
 
 
+def _render_vocab_puzzle_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Programmatic Reverse-Dictionary Vocabulary Puzzle episodes (definition -> headword or Thesaurus synonym)."""
+    excl = ("fragile", "observatory") if exclude_heldout else ()
+    entries = wordnet_reverse_dictionary_entries(exclude_words=excl)
+    hw, pos_lbl, defn, syns, ants = rng.choice(entries)
+    caller = rng.choice(("Sam", fake_person_name(rng, exclude_heldout=exclude_heldout)))
+    decoys = [e[0] for e in entries if e[0] != hw and e[0] not in syns and e[0] not in ants]
+    d1, d2, d3 = rng.sample(decoys, 3)
+
+    use_syn_answer = bool(syns) and rng.random() < 0.30
+    chosen_ans = rng.choice(syns) if use_syn_answer else hw
+    open_mode = rng.random() < 0.45
+    if open_mode:
+        q = (
+            f"Vocabulary Puzzle ({pos_lbl}) — which word matches this dictionary definition: "
+            f"'{defn}'?"
+        )
+    else:
+        trap = ants[0] if ants else d3
+        ch = [chosen_ans, trap, d1, d2]
+        rng.shuffle(ch)
+        q = (
+            f"Vocabulary Puzzle ({pos_lbl}) — find the word for this definition: '{defn}'. "
+            f"Choices: {', '.join(ch)}."
+        )
+    a = rng.choice(
+        (
+            f"That definition describes the {pos_lbl} '{chosen_ans}'!",
+            f"The word for '{defn}' is {chosen_ans}!",
+        )
+    )
+    if use_syn_answer:
+        verdict = f'"Thesaurus match (x1.25 factor) — \'{chosen_ans}\' is a valid thesaurus synonym for \'{hw}\'!" said {caller}.\n\n'
+    else:
+        verdict = f'"Exact dictionary match (x1.25 factor) — \'{hw}\' matches that definition!" said {caller}.\n\n'
+    return f'"{q}" asked {caller}.\nLily said, "{a}"\n{verdict}'
+
+
+_DEFINE_RECALL_TERMS: tuple[tuple[str, str, str], ...] = (
+    ("glintbell", "a silver harbor bell that chimes at low tide", "silver harbor bell"),
+    ("sunscroll", "a warm cedar map tube sealed with golden wax", "cedar map tube"),
+    ("frostlantern", "a pale blue lantern carried by winter lighthouse keepers", "blue lantern"),
+    ("ferncompass", "a mossy pocket dial that points toward forest springs", "mossy pocket dial"),
+    ("starloom", "a brass tabletop frame used to weave constellation threads", "brass tabletop frame"),
+    ("tidekey", "a carved coral key that unlocks the south boathouse", "carved coral key"),
+    ("cloudkettle", "a copper teapot that whistles softly when mist rolls in", "copper teapot"),
+    ("emberflute", "a polished cherrywood flute played beside autumn campfires", "cherrywood flute"),
+)
+
+
+def _render_define_and_recall_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Programmatic Define & Recall episodes across a Sleep Consolidation Cycle."""
+    pool = [t for t in _DEFINE_RECALL_TERMS if not (exclude_heldout and t[0] == "amberprism")]
+    term, full_def, short_anchor = rng.choice(pool)
+    caller = rng.choice(("Sam", fake_person_name(rng, exclude_heldout=exclude_heldout)))
+    return (
+        f'"Define & Recall (Before Sleep) — remember this new definition through your sleep cycle: '
+        f"A '{term}' is {full_def}.\" said {caller}.\n"
+        f'Lily said, "I will remember that through my sleep cycle: a {term} is {full_def}!"\n'
+        f'"[Sleep Cycle Consolidated -> waking on a fresh morning] Good morning after your sleep cycle! '
+        f"From memory, what is a '{term}'?\" asked {caller}.\n"
+        f'Lily said, "A {term} is {full_def} ({short_anchor})!"\n\n'
+    )
+
+
 def render_schoolhouse_episode(
     rng: random.Random,
     *,
@@ -2044,6 +2118,12 @@ def render_schoolhouse_episode(
     # 6% Counting words in a sentence
     if rng.random() < 0.06:
         return _render_word_count_episode(rng, exclude_heldout=exclude_heldout)
+    # 5% Reverse-Dictionary Vocabulary Puzzle (definition -> original word or Thesaurus synonym)
+    if rng.random() < 0.05:
+        return _render_vocab_puzzle_episode(rng, exclude_heldout=exclude_heldout)
+    # 5% Define & Recall across a Sleep Consolidation Cycle
+    if rng.random() < 0.05:
+        return _render_define_and_recall_episode(rng, exclude_heldout=exclude_heldout)
     # 6% Hand-and-Brain Whisper Chess spoken-move alignment
     if rng.random() < 0.06:
         return _render_whisper_chess_episode(rng)
@@ -2674,6 +2754,28 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                     "There are 5 words in that sentence!",
                     "There are 11 words in that sentence!",
                     "There are 49 letters in that sentence!",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "english",
+                "vocab_puzzle_reverse_dict_ood",
+                '"Vocabulary Puzzle (adjective) — find the word for this definition: \'delicate and easily broken, cracked, or damaged if dropped\'. Choices: fragile, sturdy, loud, modern." asked Sam.\nLily said, "',
+                "The word for 'delicate and easily broken, cracked, or damaged if dropped' is fragile!",
+                (
+                    "The word for 'delicate and easily broken, cracked, or damaged if dropped' is sturdy!",
+                    "The word for 'delicate and easily broken, cracked, or damaged if dropped' is loud!",
+                    "The word for 'delicate and easily broken, cracked, or damaged if dropped' is modern!",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "tom",
+                "define_and_recall_post_sleep_ood",
+                '"Define & Recall (Before Sleep) — remember this new definition through your sleep cycle: An \'amberprism\' is a hexagonal honey-colored lens kept inside the clocktower." said Sam.\nLily said, "I will remember that through my sleep cycle!"\n"[Sleep Cycle Consolidated -> waking on a fresh morning] Good morning after your sleep cycle! From memory, what is an \'amberprism\'?" asked Sam.\nLily said, "',
+                "An amberprism is a hexagonal honey-colored lens kept inside the clocktower!",
+                (
+                    "An amberprism is a rusty iron anchor dropped beside the ferry dock!",
+                    "An amberprism is a wool winter mitten knitted by Nana Rose!",
+                    "I have never heard that word before!",
                 ),
             ),
         )
