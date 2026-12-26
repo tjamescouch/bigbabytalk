@@ -244,6 +244,14 @@ LADDER_A: dict[str, RungSpec] = {
         dtype="f32", predicted_nats=0.265,
         gate_rule="381.52M L=512 4.53x antisymmetric Twin-Head/Twin-FFN + 2 interior depth layers HyperClone from Golden 84.29M (batch=8 = 4,096 tok/step)",
     ),
+    "HYPERCLONE_1730M_L1024": RungSpec(
+        name="HYPERCLONE_1730M_L1024", stage="DILOCO",
+        L=1024, DM=3072, DK=64, NH=48, DH=12288, NL=15,
+        lr=2.2e-5, weight_decay=0.04, grad_clip=1.0,
+        batch=1, passes=1.0, target_chars=TINYSTORIES_TRAIN_CHARS, warmup_steps=250,
+        dtype="f32", predicted_nats=0.245,
+        gate_rule="1.727B (1,727,235,072 params) L=1024 2x Twin-Head/Twin-FFN width (DM=3072, NH=48, DH=12288) + 2 interleaved depth blocks (NL=15) RMS-perturbed HyperClone from Round-108 381.52M",
+    ),
     # Rung A3: size recommended by A2 fit (N* = 40M knee `A3_40M`), read 4 times at L=128
     "A3_40M": RungSpec(
         name="A3_40M", stage="A3",
