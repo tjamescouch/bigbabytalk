@@ -1940,6 +1940,53 @@ def _render_word_bag_episode(rng: random.Random, *, exclude_heldout: bool = True
     return f'"{prompt_q}" said {caller}.\nLily said, "{ans_a}"\n\n'
 
 
+def _render_synonyms_antonyms_episode(rng: random.Random) -> str:
+    bank = (
+        ("happy", "joyful", "sad"),
+        ("brave", "bold", "timid"),
+        ("bright", "shining", "dark"),
+        ("quick", "swift", "slow"),
+        ("quiet", "silent", "loud"),
+        ("warm", "cozy", "cold"),
+        ("tiny", "small", "huge"),
+        ("ancient", "old", "modern"),
+        ("gentle", "soft", "harsh"),
+        ("begin", "start", "finish"),
+        ("gather", "collect", "scatter"),
+        ("build", "construct", "destroy"),
+        ("polite", "courteous", "rude"),
+        ("sturdy", "strong", "fragile"),
+        ("wise", "clever", "foolish"),
+        ("generous", "giving", "selfish"),
+        ("calm", "peaceful", "stormy"),
+        ("honest", "truthful", "dishonest"),
+    )
+    hw, syn_w, ant_w = rng.choice(bank)
+    decoys = [x[0] for x in bank if x[0] != hw and x[0] not in (syn_w, ant_w)]
+    d1, d2 = rng.sample(decoys, 2)
+    mode = rng.choice(("synonym", "antonym", "both"))
+    if mode == "synonym":
+        ch = [syn_w, ant_w, d1, d2]
+        rng.shuffle(ch)
+        return (
+            f'"Synonyms & Antonyms — what is a synonym (same meaning) for \'{hw}\'? Choices: {", ".join(ch)}." asked Sam.\n'
+            f'Lily said, "A synonym for {hw} is {syn_w}!"\n'
+            f'"Exact synonym match (x1.25 factor) — \'{syn_w}\' means the same as \'{hw}\'!" said Sam.\n\n'
+        )
+    if mode == "antonym":
+        ch = [ant_w, syn_w, d1, d2]
+        rng.shuffle(ch)
+        return (
+            f'"Synonyms & Antonyms — what is an antonym (opposite meaning) for \'{hw}\'? Choices: {", ".join(ch)}." asked Sam.\n'
+            f'Lily said, "An antonym for {hw} is {ant_w}!"\n'
+            f'"Exact antonym match (x1.25 factor) — \'{ant_w}\' is the opposite of \'{hw}\'!" said Sam.\n\n'
+        )
+    return (
+        f'"Synonyms & Antonyms dual challenge — name both a synonym and an antonym for \'{hw}\'!" said Sam.\n'
+        f'Lily said, "For {hw}, a synonym is {syn_w} and an antonym is {ant_w}!"\n\n'
+    )
+
+
 def render_schoolhouse_episode(
     rng: random.Random,
     *,
@@ -1960,6 +2007,9 @@ def render_schoolhouse_episode(
     # 7% Word Bag ordered part-of-speech extraction (nouns, verbs, adjectives, adverbs)
     if rng.random() < 0.07:
         return _render_word_bag_episode(rng, exclude_heldout=exclude_heldout)
+    # 6% Synonyms & Antonyms lexical-relation discrimination (avoiding opposite-relation traps)
+    if rng.random() < 0.06:
+        return _render_synonyms_antonyms_episode(rng)
     # 6% Hand-and-Brain Whisper Chess spoken-move alignment
     if rng.random() < 0.06:
         return _render_whisper_chess_episode(rng)
@@ -2568,6 +2618,17 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                     "misty, fragile, ancient",
                     "owls, lanterns, cliffs",
                     "quietly, observed, beside",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "english",
+                "synonyms_antonyms_lexical_ood",
+                '"Synonyms & Antonyms — what is an antonym (opposite meaning) for \'sturdy\'? Choices: fragile, strong, quiet, warm." asked Sam.\nLily said, "',
+                "An antonym for sturdy is fragile!",
+                (
+                    "An antonym for sturdy is strong!",
+                    "An antonym for sturdy is quiet!",
+                    "An antonym for sturdy is warm!",
                 ),
             ),
         )
