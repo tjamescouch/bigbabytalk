@@ -362,52 +362,33 @@ _CORE_SYN_ANT_FALLBACK: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], str, 
 )
 
 
+from .dictionary import get_english_dictionary
+
+
 def system_dictionary_words() -> FrozenSet[str]:
-    """Load lowercase alphabetic headwords from `/usr/share/dict/words` (or `/usr/share/dict/web2`)."""
+    """Load lowercase alphabetic headwords + supplemental words (`goodbye`, etc.) via encapsulated `EnglishDictionary`."""
     global _SYS_DICT_CACHE
     if _SYS_DICT_CACHE is not None:
         return _SYS_DICT_CACHE
-    words: set[str] = set()
-    for cand in (Path("/usr/share/dict/words"), Path("/usr/share/dict/web2"), Path("/usr/dict/words")):
-        if cand.is_file():
-            try:
-                with cand.open("r", encoding="utf-8", errors="ignore") as fh:
-                    for ln in fh:
-                        w = ln.strip()
-                        if 3 <= len(w) <= 14 and w.isalpha() and w.islower():
-                            words.add(w)
-                if words:
-                    break
-            except Exception:
-                pass
+    seed_words: set[str] = set()
     for tup in CURATED_SYNSETS.values():
         for w in tup:
             if w.isalpha() and w.islower():
-                words.add(w)
+                seed_words.add(w)
     for hw, s_t, a_t, _, _ in _CORE_SYN_ANT_FALLBACK:
-        words.add(hw)
-        words.update(s_t)
-        words.update(a_t)
-    _SYS_DICT_CACHE = frozenset(words)
+        seed_words.add(hw)
+        seed_words.update(s_t)
+        seed_words.update(a_t)
+    _SYS_DICT_CACHE = get_english_dictionary().headwords(extra_seed_words=seed_words)
     return _SYS_DICT_CACHE
 
 
 def system_connective_words() -> FrozenSet[str]:
-    """Load closed-class English function/connective words from `/usr/share/dict/connectives` + determiners."""
+    """Load closed-class English function/connective words via encapsulated `EnglishDictionary`."""
     global _SYS_CONN_CACHE
     if _SYS_CONN_CACHE is not None:
         return _SYS_CONN_CACHE
-    conn: set[str] = set(_FALLBACK_CONNECTIVES)
-    p = Path("/usr/share/dict/connectives")
-    if p.is_file():
-        try:
-            for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-                w = ln.strip().lower()
-                if w and w.isalpha():
-                    conn.add(w)
-        except Exception:
-            pass
-    _SYS_CONN_CACHE = frozenset(conn)
+    _SYS_CONN_CACHE = get_english_dictionary().connectives(fallback_connectives=_FALLBACK_CONNECTIVES)
     return _SYS_CONN_CACHE
 
 

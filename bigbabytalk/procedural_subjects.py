@@ -2092,6 +2092,36 @@ def _render_define_and_recall_episode(rng: random.Random, *, exclude_heldout: bo
     )
 
 
+def _render_repeat_word_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Programmatic Repeat First Word, Repeat Last Word, and Repeat Any Word episodes."""
+    pools = wordnet_monosemous_pos_pools()
+    concrete = wordnet_concrete_seed_nouns()
+    adjs, nouns, advs, verbs = pools["adjectives"], pools["nouns"], pools["adverbs"], pools["verbs"]
+    caller = rng.choice(("Sam", fake_person_name(rng, exclude_heldout=exclude_heldout)))
+    sent = rng.choice((
+        f"Goodbye {rng.choice(adjs)} {rng.choice(concrete)}.",
+        f"Hello {rng.choice(adjs)} {rng.choice(nouns)}.",
+        f"{rng.choice(adjs).capitalize()} {rng.choice(nouns)} {rng.choice(verbs)} {rng.choice(advs)}.",
+        f"{rng.choice(adjs).capitalize()} {rng.choice(nouns)} waved goodbye.",
+        f"{rng.choice(nouns).capitalize()} {rng.choice(verbs)} beside the {rng.choice(concrete)}.",
+    ))
+    words = [w.strip(".,!?'\"").lower() for w in sent.split() if w.strip(".,!?'\"")]
+    submode = rng.choice(("repeat_first_word", "repeat_last_word", "repeat_any_word"))
+    if submode == "repeat_first_word":
+        ans = words[0]
+        q = f"Repeat First Word — repeat ONLY the FIRST word in this sentence: '{sent}'"
+        v = f'"Exact first word (+12 pts / x1.25 factor): \'{ans}\'!" said {caller}.\n\n'
+    elif submode == "repeat_last_word":
+        ans = words[-1]
+        q = f"Repeat Last Word — repeat ONLY the LAST word in this sentence: '{sent}'"
+        v = f'"Exact last word (+12 pts / x1.25 factor): \'{ans}\'!" said {caller}.\n\n'
+    else:
+        ans = rng.choice(words)
+        q = f"Repeat Any Word — repeat ANY ONE word from this sentence: '{sent}'"
+        v = f'"Valid word from sentence (+12 pts / x1.25 factor): \'{ans}\'!" said {caller}.\n\n'
+    return f'"{q}" asked {caller}.\nLily said, "{ans}"\n{v}'
+
+
 def render_schoolhouse_episode(
     rng: random.Random,
     *,
@@ -2118,6 +2148,9 @@ def render_schoolhouse_episode(
     # 6% Counting words in a sentence
     if rng.random() < 0.06:
         return _render_word_count_episode(rng, exclude_heldout=exclude_heldout)
+    # 6% Repeat First Word / Repeat Last Word / Repeat Any Word single-word extraction
+    if rng.random() < 0.06:
+        return _render_repeat_word_episode(rng, exclude_heldout=exclude_heldout)
     # 5% Reverse-Dictionary Vocabulary Puzzle (definition -> original word or Thesaurus synonym)
     if rng.random() < 0.05:
         return _render_vocab_puzzle_episode(rng, exclude_heldout=exclude_heldout)
