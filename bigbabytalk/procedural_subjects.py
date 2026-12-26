@@ -782,15 +782,35 @@ HELDOUT_TOM_MARKER = "silver telescope"
 TOM_BEHAVIOR_CUES: tuple[tuple[str, str], ...] = (
     (
         "My coat is soaked and I keep shivering by the door.",
-        "I notice you are cold and wet, so you are thinking about getting warm with a dry blanket!",
+        "You sound cold and soaked—let's get you a warm blanket and a hot mug of tea right away.",
     ),
     (
         "I keep yawning and rubbing my eyes over this storybook.",
-        "I notice you are sleepy, so you are thinking about resting your eyes!",
+        "You seem really tired, so you are probably ready to rest your eyes and take it easy.",
     ),
     (
         "I keep peeking at the cookie jar on the top shelf.",
-        "I notice you are looking at the cookie jar because you are thinking about a sweet treat!",
+        "I can tell you are hoping for a cookie from that jar!",
+    ),
+    (
+        "I am not feeling very well today and I don't really want to think hard.",
+        "I am sorry you are not feeling well—please rest up and take it easy while I keep things simple and calm.",
+    ),
+    (
+        "I am pretty tired after working on this all afternoon.",
+        "That sounds exhausting—you deserve a quiet break so you can recharge.",
+    ),
+    (
+        "Brr, the cold wind is blowing straight through that open window.",
+        "You are hinting that you are chilly and would like the window closed!",
+    ),
+    (
+        "I keep checking my watch and looking down the road for my friend.",
+        "You are feeling eager and wondering when your friend is going to arrive.",
+    ),
+    (
+        "We finally solved the bug we were stuck on all morning!",
+        "That must feel like such a relief—congratulations on tracking it down!",
     ),
 )
 
@@ -829,8 +849,93 @@ def _render_tom_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
             "dyadic_name_under_correction",
             "de_se_addressed_as_lily",
             "belief_revision_retraction",
+            "freeform_false_belief_two_sentence",
+            "freeform_witnessed_two_sentence",
+            "affective_empathy_dialogue",
+            "indirect_pragmatic_request",
         )
     )
+
+    if rung == "freeform_false_belief_two_sentence":
+        q = rng.choice(
+            (
+                f"{speaker} put the {obj_a} inside the {c1} and stepped outside out of sight. While {s_ent.subj} was gone, {male} moved the {obj_a} into the {c2}. Where does {speaker} think the {obj_a} is, and why?",
+                f"{speaker} tucked {s_ent.poss} {obj_a} in the {c1} and left the room. Unseen by {speaker}, {female} shifted the {obj_a} over to the {c2}. Where will {speaker} look first for the {obj_a}, and why?",
+                f"First {speaker} placed the {obj_a} in the {c1}, then walked outside. Behind {s_ent.poss} back, {male} put the {obj_a} in the {c2}. Which place does {speaker} still believe holds the {obj_a}?",
+            )
+        )
+        a = rng.choice(
+            (
+                f"{speaker} still thinks the {obj_a} is in the {c1}, because {s_ent.subj} was outside and never saw it moved to the {c2}.",
+                f"{speaker} will look in the {c1} first, since {s_ent.subj} did not see {male} move the {obj_a} into the {c2}.",
+                f"In the {c1}—{speaker} has a false belief because the move to the {c2} happened out of sight.",
+            )
+        )
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
+
+    if rung == "freeform_witnessed_two_sentence":
+        q = rng.choice(
+            (
+                f"{speaker} put the {obj_a} inside the {c1} and stayed right there watching. In plain view of {speaker}, {male} moved the {obj_a} into the {c2}. Where does {speaker} think the {obj_a} is now, and why?",
+                f"{speaker} set the {obj_a} in the {c1}, and watched closely as {female} transferred it into the {c2}. Where will {speaker} look for the {obj_a}?",
+            )
+        )
+        a = rng.choice(
+            (
+                f"{speaker} knows the {obj_a} is in the {c2} now, because {s_ent.subj} stayed and watched it get moved from the {c1}.",
+                f"{speaker} will look in the {c2}, since {s_ent.subj} saw the move with {s_ent.poss} own eyes.",
+            )
+        )
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
+
+    if rung == "affective_empathy_dialogue":
+        real_user = "James" if rng.random() < 0.65 else speaker
+        exchanges = (
+            (
+                "I am not feeling very well today and I am pretty tired.",
+                f"I am sorry you are feeling under the weather, {real_user}. Take it slow and get some rest—we don't have to rush anything.",
+                "Thanks. Why did you suggest taking it slow?",
+                "Because when someone feels tired and unwell, resting helps much more than pushing through.",
+            ),
+            (
+                f"I worked so hard on my model for {female}, and I am nervous she won't like it.",
+                "It makes total sense to feel nervous when you care a lot about something you made. Want to tell me your favorite part of it?",
+                "How did you know I cared about it?",
+                f"You mentioned working hard on it for {female}, and we usually feel nervous about things that really matter to us.",
+            ),
+            (
+                f"{male} promised to meet me at noon, and it is already half past twelve.",
+                f"Waiting like that is frustrating—you are probably wondering whether {male} forgot or got delayed along the way.",
+                "Yeah, I hope nothing went wrong.",
+                f"That shows you care about {male} too, even while feeling disappointed about the wait.",
+            ),
+        )
+        u1, l1, u2, l2 = rng.choice(exchanges)
+        v2 = "asked" if u2.endswith("?") else "said"
+        return (
+            f'"{u1}" said {real_user}.\n'
+            f'"{l1}" said Lily.\n'
+            f'"{u2}" {v2} {real_user}.\n'
+            f'"{l2}" said Lily.\n\n'
+        )
+
+    if rung == "indirect_pragmatic_request":
+        pairs = (
+            (
+                f"At dinner {female} looked at the salt shaker right next to {male} and asked, 'Can you reach the salt?' Why did {f_ent.subj} ask that?",
+                f"{female} wasn't testing {male}'s arm reach—{f_ent.subj} was politely asking {m_ent.obj} to pass the salt.",
+            ),
+            (
+                f"{male} walked into the noisy room holding a difficult book and asked, 'Is there anywhere quiet around here?' What did {m_ent.subj} actually want?",
+                f"{male} wanted either a quiet place to read or for everyone in the room to lower their voices.",
+            ),
+            (
+                f"Before {female}'s surprise party, {male} whispered to {speaker}, 'Don't mention Friday night around {female}!' Why did {male} say that?",
+                f"{male} wanted to keep the surprise secret so {female} wouldn't guess {f_ent.poss} party ahead of time.",
+            ),
+        )
+        q, a = rng.choice(pairs)
+        return DEFAULT_GRAMMAR.format_qa_turn(rng, speaker="James", question=q, answer=a)
 
     if rung == "de_se_addressed_as_lily":
         real_user = "James" if rng.random() < 0.5 else speaker
@@ -2163,6 +2268,9 @@ def render_schoolhouse_episode(
     # 6% Lily's Family Tree & Evolving Friends/Not-Friends bond tracking
     if rng.random() < 0.06:
         return _render_family_social_episode(rng)
+    # 18% dedicated Theory-of-Mind, perspective-taking, false-belief & natural empathetic dialogue boost
+    if "tom" in subjects and rng.random() < 0.18:
+        return _render_tom_episode(rng, exclude_heldout=exclude_heldout)
 
     subj = rng.choice(subjects)
     if subj == "math":

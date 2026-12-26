@@ -14,7 +14,9 @@ Implements the locked Phase 0-2 DiLoCo architecture (`docs/DILOCO.md`, `configs/
 """
 from __future__ import annotations
 
+import ctypes
 from dataclasses import asdict, dataclass, replace
+import fcntl
 import gc
 import hashlib
 import json
@@ -22,12 +24,72 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 from typing import Any, Literal
 import zipfile
 
 import numpy as np
+
+
+_DARWIN_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+_DARWIN_LIBC: Any = None
+if sys.platform == "darwin":
+    try:
+        _DARWIN_LIBC = ctypes.CDLL(None)
+        _DARWIN_LIBC.malloc_zone_pressure_relief.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        _DARWIN_LIBC.malloc_zone_pressure_relief.restype = None
+    except Exception:
+        _DARWIN_LIBC = None
+
+
+def _enable_fd_nocache(fh_or_fd: Any) -> None:
+    """Bypass macOS unified-memory file buffer cache on multi-GB one-shot `.npz` streams to prevent swap spikes."""
+    if sys.platform != "darwin":
+        return
+    try:
+        fd = fh_or_fd if isinstance(fh_or_fd, int) else fh_or_fd.fileno()
+        fcntl.fcntl(fd, _DARWIN_F_NOCACHE, 1)
+    except Exception:
+        pass
+
+
+def _release_process_memory() -> None:
+    """Run Python GC and return freed macOS `libsystem_malloc` arena pages to XNU unified memory."""
+    gc.collect()
+    if _DARWIN_LIBC is not None:
+        try:
+            _DARWIN_LIBC.malloc_zone_pressure_relief(None, 0)
+        except Exception:
+            pass
+
+
+class _NocacheNpzReader:
+    """Context manager wrapping `np.load` over an `F_NOCACHE` file handle for large `.npz` archives."""
+
+    def __init__(self, path: Path, *, nocache_min_bytes: int = 32 << 20) -> None:
+        self.path = Path(path)
+        self._fh = open(self.path, "rb")
+        try:
+            if os.fstat(self._fh.fileno()).st_size >= nocache_min_bytes:
+                _enable_fd_nocache(self._fh)
+        except Exception:
+            pass
+        self._npz = np.load(self._fh, allow_pickle=False)
+
+    def __enter__(self) -> Any:
+        return self._npz
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self._npz.close()
+        finally:
+            self._fh.close()
+
+
+def _open_npz_nocache(path: Path) -> _NocacheNpzReader:
+    return _NocacheNpzReader(path)
 
 from .corpus import ShardedCorpus, make_eval_windows
 from .engine import cosine_lr
@@ -109,6 +171,7 @@ class _StreamingNpzWriter:
         self.tmp = self.path.parent / f".{self.path.name}.tmp.{os.getpid()}.{id(self)}.npz"
         comp = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
         self._fh = open(self.tmp, "wb")
+        _enable_fd_nocache(self._fh)
         self._zf = zipfile.ZipFile(self._fh, mode="w", compression=comp, allowZip64=True)
         self._closed = False
 
@@ -154,6 +217,7 @@ class _StreamingNpzWriter:
 def compute_file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
+        _enable_fd_nocache(fh)
         while True:
             chunk = fh.read(1 << 20)
             if not chunk:
@@ -185,8 +249,7 @@ def _atomic_save_npz(path: Path, arrays: dict[str, np.ndarray], *, compressed: b
             for key, arr in arrays.items():
                 arr_np = np.asarray(arr)
                 contig = arr_np if arr_np.ndim == 0 else np.ascontiguousarray(arr_np)
-                need_z64 = contig.nbytes >= (1 << 31)
-                with zf.open(f"{key}.npy", mode="w", force_zip64=need_z64) as entry:
+                with zf.open(f"{key}.npy", mode="w", force_zip64=True) as entry:
                     np.lib.format.write_array(entry, contig)
         fh.flush()
         os.fsync(fh.fileno())
@@ -665,7 +728,7 @@ class DiLoCoHub:
             self.save_hub_checkpoint()
         self.theta.clear()
         self.vel.clear()
-        gc.collect()
+        _release_process_memory()
 
     def ensure_loaded_ram(self) -> None:
         """Reload canonical float64 `theta` & `vel` from `hub_checkpoint.npz` if previously offloaded."""
@@ -793,7 +856,7 @@ class DiLoCoHub:
                     w.write(f"p::{k}", arr_w)
                 weights_bytes = w.commit()
         else:
-            with np.load(self.checkpoint_path, allow_pickle=False) as zc, _StreamingNpzWriter(
+            with _open_npz_nocache(self.checkpoint_path) as zc, _StreamingNpzWriter(
                 weights_npz, compressed=False
             ) as w:
                 for k in sorted(self.shapes):
@@ -805,6 +868,7 @@ class DiLoCoHub:
                     w.write(f"p::{k}", arr_w)
                     del t_f64, arr_w
                 weights_bytes = w.commit()
+            _release_process_memory()
         base_wire_sha = wire_hasher.hexdigest()
         hub_theta_sha = f64_hasher.hexdigest()
         weights_file_sha = compute_file_sha256(weights_npz)
@@ -941,7 +1005,7 @@ class DiLoCoHub:
             sq_sum = 0.0
             finite_ok = True
             seen_cnt = 0
-            with np.load(delta_path, allow_pickle=False) as zd:
+            with _open_npz_nocache(delta_path) as zd:
                 z_files = set(zd.files)
                 for k in ordered_keys:
                     key = f"d::{k}"
@@ -1020,7 +1084,7 @@ class DiLoCoHub:
         cur_elems = 0
         for k in ordered_keys:
             sz = int(math.prod(self.shapes[k]))
-            if cur_batch and (cur_elems + sz > 16_000_000):
+            if cur_batch and (cur_elems + sz > 64_000_000):
                 key_batches.append(cur_batch)
                 cur_batch = [k]
                 cur_elems = sz
@@ -1045,9 +1109,10 @@ class DiLoCoHub:
         s_sq_tot = 0.0
         t_sel0 = time.perf_counter()
 
-        z_workers = [np.load(dp, allow_pickle=False) for _, dp, _ in accepted_meta]
+        z_worker_readers = [_open_npz_nocache(dp) for _, dp, _ in accepted_meta]
+        z_workers = [zr.__enter__() for zr in z_worker_readers]
         try:
-            with np.load(self.checkpoint_path, allow_pickle=False) as z_ckpt, tempfile.TemporaryDirectory() as td, _StreamingNpzWriter(
+            with _open_npz_nocache(self.checkpoint_path) as z_ckpt, tempfile.TemporaryDirectory() as td, _StreamingNpzWriter(
                 self.checkpoint_path, compressed=False
             ) as ckpt_writer:
                 td_p = Path(td)
@@ -1199,13 +1264,13 @@ class DiLoCoHub:
                 _atomic_write_bytes(self.ledger_path, ledger_text.encode("utf-8"))
                 _atomic_write_json(self.hub_dir / "hub_status.json", meta)
         finally:
-            for zw in z_workers:
+            for zr in z_worker_readers:
                 try:
-                    zw.close()
+                    zr.__exit__(None, None, None)
                 except Exception:
                     pass
             del buf_t, buf_d, buf_v
-            gc.collect()
+            _release_process_memory()
 
         if not preserve_deltas_for_replay:
             for wm in accepted_wms:
@@ -1554,8 +1619,12 @@ class DiLoCoWorker:
             if (self.s2m_backend in ("metal-f32", "cuda-f32", "cuda-tc") or self.param_count > 80_000_000)
             else np.float64
         )
-        self.opt_m: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
-        self.opt_v: dict[str, np.ndarray] = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
+        if self.param_count > 250_000_000:
+            self.opt_m: dict[str, np.ndarray] = {}
+            self.opt_v: dict[str, np.ndarray] = {}
+        else:
+            self.opt_m = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
+            self.opt_v = {k: np.zeros(sh, dtype=self._staging_dtype) for k, sh in self.shapes.items()}
         self.local_step: int = 0
 
         small_cap = spec.batch if spec.L >= 1024 else max(spec.batch, 16)
@@ -1653,13 +1722,14 @@ class DiLoCoWorker:
         if use_disk_handoff:
             # Verify base_weights_sha256 one tensor at a time straight from disk (`<=51 MB` RAM instead of 3.8 GB dict)
             base_hasher = _IncrementalTensorsSha256(str(spec_obj["wire_dtype"]))
-            with np.load(weights_file, allow_pickle=False) as z:
+            with _open_npz_nocache(weights_file) as z:
                 for k in sorted(self.shapes):
                     arr_k = np.asarray(z[f"p::{k}"], dtype=hub_wire_dt).reshape(self.shapes[k])
                     base_hasher.update(k, arr_k)
                     del arr_k
             actual_base_sha = base_hasher.hexdigest()
             start_wire_params: dict[str, np.ndarray] = {}
+            _release_process_memory()
         else:
             start_wire_params = {}
             with np.load(weights_file, allow_pickle=False) as z:
@@ -1751,10 +1821,11 @@ class DiLoCoWorker:
                 in_npz = td_p / "worker_in.npz"
                 out_npz = td_p / "worker_out.npz"
                 has_local = self.local_state_path.is_file()
-                z_loc = np.load(self.local_state_path, allow_pickle=False) if has_local else None
+                z_loc_reader = _open_npz_nocache(self.local_state_path) if has_local else None
+                z_loc = z_loc_reader.__enter__() if z_loc_reader is not None else None
                 try:
                     loc_files = set(z_loc.files) if z_loc is not None else set()
-                    with np.load(weights_file, allow_pickle=False) as z_w, _StreamingNpzWriter(
+                    with _open_npz_nocache(weights_file) as z_w, _StreamingNpzWriter(
                         in_npz, compressed=False
                     ) as w_in:
                         for hk, hv in header_payload.items():
@@ -1783,9 +1854,9 @@ class DiLoCoWorker:
                             del m_arr, v_arr
                         w_in.commit()
                 finally:
-                    if z_loc is not None:
-                        z_loc.close()
-                gc.collect()
+                    if z_loc_reader is not None:
+                        z_loc_reader.__exit__(None, None, None)
+                _release_process_memory()
 
                 proc = _run_sel2metal(
                     [
@@ -1812,7 +1883,7 @@ class DiLoCoWorker:
 
                 # Stream AdamW moments & parameter deltas straight from `out_npz` on disk -> `local_state_path` & `delta_path` on disk!
                 delta_hasher = _IncrementalTensorsSha256(self.wire_dtype)
-                with np.load(out_npz, allow_pickle=False) as z_out:
+                with _open_npz_nocache(out_npz) as z_out:
                     out_files = set(z_out.files)
                     if f"fit.opt_m.{first_pname}" in out_files:
                         with _StreamingNpzWriter(self.local_state_path, compressed=False) as w_state:
@@ -1827,7 +1898,7 @@ class DiLoCoWorker:
                             w_state.commit()
                     train_s = time.perf_counter() - t_tr0
                     t_ul0 = time.perf_counter()
-                    with np.load(weights_file, allow_pickle=False) as z_start, _StreamingNpzWriter(
+                    with _open_npz_nocache(weights_file) as z_start, _StreamingNpzWriter(
                         delta_path, compressed=False
                     ) as w_delta:
                         for k in sorted(self.shapes):
@@ -1839,11 +1910,12 @@ class DiLoCoWorker:
                             w_delta.write(f"d::{k}", dw)
                             del s_f64, tr_f64, dw
                         bytes_ul = w_delta.commit()
+                out_npz.unlink(missing_ok=True)
                 delta_file_sha = compute_file_sha256(delta_path)
                 delta_tensors_sha = delta_hasher.hexdigest()
                 tokens_processed = steps * batch_size * self.spec.L
                 ul_s = time.perf_counter() - t_ul0
-                gc.collect()
+                _release_process_memory()
         else:
             start_staged = {k: np.asarray(v, dtype=self._staging_dtype) for k, v in start_wire_params.items()}
             if not self.opt_m or not self.opt_v:

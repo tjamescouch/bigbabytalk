@@ -679,8 +679,7 @@ def _save_npz(path: Path, payload: dict[str, np.ndarray], *, compressed: bool = 
         for key, arr in payload.items():
             arr_np = np.asarray(arr)
             contig = arr_np if arr_np.ndim == 0 else np.ascontiguousarray(arr_np)
-            need_z64 = contig.nbytes >= (1 << 31)
-            with zf.open(f"{key}.npy", mode="w", force_zip64=need_z64) as entry:
+            with zf.open(f"{key}.npy", mode="w", force_zip64=True) as entry:
                 np.lib.format.write_array(entry, contig)
     return path
 
@@ -1020,11 +1019,48 @@ def eval_on_sel2metal(
     grpo_alpha_sft: float = 0.5,
     sel2metal_backend: str = "auto",
     binary: str | Path | None = None,
+    params_npz: str | Path | None = None,
 ) -> dict[str, float]:
     """Evaluate `models/{char,bpe,taught,grpo}.sel` targets directly via `sel2metal run`."""
+    import gc
     variant = get_model(model)
     backend_flag = parse_sel2metal_backend_flag(sel2metal_backend)
     eval_tgts = list(EVAL_TARGETS[variant.name])
+
+    def _write_streaming_eval_npz(dst_npz: Path, header_dict: dict[str, np.ndarray]) -> Path:
+        import fcntl, sys
+        dst_npz.parent.mkdir(parents=True, exist_ok=True)
+        with open(dst_npz, "wb") as dst_fh:
+            if sys.platform == "darwin":
+                try:
+                    fcntl.fcntl(dst_fh.fileno(), getattr(fcntl, "F_NOCACHE", 48), 1)
+                except Exception:
+                    pass
+            with zipfile.ZipFile(dst_fh, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+                for hk, hv in header_dict.items():
+                    arr_np = np.asarray(hv)
+                    contig = arr_np if arr_np.ndim == 0 else np.ascontiguousarray(arr_np)
+                    with zf.open(f"{hk}.npy", mode="w", force_zip64=True) as entry:
+                        np.lib.format.write_array(entry, contig)
+                if params is None and params_npz is not None:
+                    assert spec is not None
+                    dims_ev = spec.sel_data_dims(vocab_size)
+                    sh_ev = param_shapes(**{k: dims_ev[k] for k in ("V", "L", "DM", "DK", "NH", "DH", "NL")})
+                    with open(Path(params_npz), "rb") as src_fh:
+                        if sys.platform == "darwin":
+                            try:
+                                fcntl.fcntl(src_fh.fileno(), getattr(fcntl, "F_NOCACHE", 48), 1)
+                            except Exception:
+                                pass
+                        with np.load(src_fh, allow_pickle=False) as zp:
+                            zp_files = set(zp.files)
+                            for pk in sorted(sh_ev):
+                                src_k = f"p::{pk}" if f"p::{pk}" in zp_files else pk
+                                parr = np.ascontiguousarray(np.asarray(zp[src_k], dtype=np.float32).reshape(sh_ev[pk]))
+                                with zf.open(f"p::{pk}.npy", mode="w", force_zip64=True) as entry:
+                                    np.lib.format.write_array(entry, parr)
+                                del parr
+        return dst_npz
 
     if variant.name != "taught" and spec is None:
         if "posenc0.P" in params:
@@ -1062,8 +1098,11 @@ def eval_on_sel2metal(
 
     # Chunk large long-context evaluation sets (e.g. L=2048, NL=20) so a single Metal dispatch never
     # allocates [N_eval, NH, L, L] across hundreds/thousands of windows at once.
+    # For forward-only eval (`Xtr is None`) at `L <= 1024`, 4 windows take <0.75 GB/layer so all 4 windows run in 1 pass instead of writing 4 x 6.9 GB `.npz` files!
     seq_L = int(spec.L) if spec is not None else int(Xte.shape[1])
-    chunk_cap = max(2, min(64, (1 << 23) // max(1, seq_L * seq_L)))
+    attn_floats_per_win = (int(spec.NL) * int(spec.NH) * seq_L * seq_L) if spec is not None else (16 * seq_L * seq_L)
+    min_chunk = 4 if (Xtr is None and seq_L <= 1024) else (1 if attn_floats_per_win >= (1 << 28) else 2)
+    chunk_cap = max(min_chunk, min(64, (1 << 23) // max(1, seq_L * seq_L), (1 << 29) // max(1, attn_floats_per_win)))
     if variant.name == "bpe" and len(Xte) > chunk_cap and Xtr is None:
         chunk_tgts = tuple(dict.fromkeys((*eval_tgts, "full_chars", "tail_chars")))
         tot_w = 0.0
@@ -1091,7 +1130,9 @@ def eval_on_sel2metal(
                     max_stream_tokens=(spec.L + 8) if spec is not None else None,
                     eval_windows=len(x_sub),
                 )
-                in_npz = _save_npz(td_p / "eval_in.npz", sub_payload)
+                in_npz = _write_streaming_eval_npz(td_p / "eval_in.npz", sub_payload)
+                del sub_payload
+                gc.collect()
                 out_npz = td_p / "eval_out.npz"
                 _run_sel2metal(
                     [
@@ -1107,6 +1148,7 @@ def eval_on_sel2metal(
                     ],
                     binary=binary,
                 )
+                in_npz.unlink(missing_ok=True)
                 with np.load(out_npz, allow_pickle=False) as z:
                     fc = float(np.asarray(z["full_chars"]).reshape(-1)[0])
                     tc = float(np.asarray(z["tail_chars"]).reshape(-1)[0])
@@ -1155,7 +1197,9 @@ def eval_on_sel2metal(
     )
 
     with tempfile.TemporaryDirectory() as td:
-        in_npz = _save_npz(Path(td) / "eval_in.npz", payload)
+        in_npz = _write_streaming_eval_npz(Path(td) / "eval_in.npz", payload)
+        del payload
+        gc.collect()
         out_npz = Path(td) / "eval_out.npz"
         t0 = time.time()
         _run_sel2metal(
