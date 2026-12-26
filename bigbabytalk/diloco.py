@@ -618,11 +618,14 @@ class DiLoCoHub:
         self.rejected_manifests: list[dict[str, Any]] = []
         self.disk_stream_threshold: int = int(os.environ.get("DILOCO_DISK_STREAM_PARAMS", "150000000"))
 
+        requested_total_steps = int(self.total_steps_per_worker)
         if (self.hub_dir / "hub_checkpoint.npz").is_file():
             self._load_hub_checkpoint(
                 self.hub_dir / "hub_checkpoint.npz",
                 metadata_only=(self.param_count >= self.disk_stream_threshold),
             )
+            if requested_total_steps > self.total_steps_per_worker:
+                self.total_steps_per_worker = requested_total_steps
         else:
             if init_params is None:
                 raw_init = init_params_via_sel2metal(
@@ -667,7 +670,13 @@ class DiLoCoHub:
     def ensure_loaded_ram(self) -> None:
         """Reload canonical float64 `theta` & `vel` from `hub_checkpoint.npz` if previously offloaded."""
         if not self.theta or not self.vel:
+            live_steps = self.total_steps_per_worker
+            live_eta = self.eta
+            live_mu = self.mu
             self._load_hub_checkpoint(self.checkpoint_path)
+            self.total_steps_per_worker = max(self.total_steps_per_worker, live_steps)
+            self.eta = live_eta
+            self.mu = live_mu
 
     @property
     def _disk_stream_mode(self) -> bool:
@@ -840,7 +849,40 @@ class DiLoCoHub:
         }
         _atomic_write_json(rdir / "round_spec.json", spec_obj)
         _atomic_write_json(self.hub_dir / "current_round.json", {"round": self.round, "round_dir": str(rdir)})
+        self.prune_old_round_npz(keep_recent_rounds=2)
         return rdir
+
+    def prune_old_round_npz(self, *, keep_recent_rounds: int = 2) -> int:
+        """Delete obsolete per-round `.npz` snapshots older than `self.round - (keep_recent_rounds - 1)`.
+
+        Preserves `round_spec.json` and manifest `.json` audit trails while preventing multi-gigabyte
+        `shared_weights.npz` and `delta_worker_*.npz` archives from accumulating across hundreds of rounds.
+        """
+        keep_floor = max(0, self.round - max(1, int(keep_recent_rounds)) + 1)
+        freed_bytes = 0
+        rounds_root = self.hub_dir / "rounds"
+        if rounds_root.is_dir():
+            for old_dir in sorted(rounds_root.glob("round_*")):
+                parts = old_dir.name.split("_")
+                if len(parts) != 2 or not parts[1].isdigit():
+                    continue
+                if int(parts[1]) >= keep_floor:
+                    continue
+                for npz_path in old_dir.rglob("*.npz"):
+                    try:
+                        freed_bytes += npz_path.stat().st_size
+                        npz_path.unlink()
+                    except OSError:
+                        pass
+        merged_inbox = self.hub_dir / "online_inbox" / "merged"
+        if merged_inbox.is_dir():
+            for npz_path in merged_inbox.glob("*.npz"):
+                try:
+                    freed_bytes += npz_path.stat().st_size
+                    npz_path.unlink()
+                except OSError:
+                    pass
+        return freed_bytes
 
     def _close_round_disk_streamed(
         self,
