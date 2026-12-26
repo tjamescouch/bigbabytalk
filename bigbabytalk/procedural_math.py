@@ -14,6 +14,7 @@ import numpy as np
 
 from bigbabytalk.faker_entities import fake_city, fake_person_name
 from bigbabytalk.template_grammar import DEFAULT_GRAMMAR
+from bigbabytalk.thesaurus import wordnet_monosemous_pos_pools
 
 WORD_NUMS: dict[int, str] = {
     0: "zero",
@@ -179,9 +180,16 @@ def _render_one_episode(rng: random.Random, *, exclude_heldout: bool = True) -> 
         a_txt = g.expand("math.compare_a", rng, slots)
         return g.format_qa_turn(rng, speaker=speaker, question=q, answer=a_txt)
 
-    # Two-step: (a + b) - c
-    a = rng.randint(3, 12)
-    b = rng.randint(2, 9)
+    # Two-step: (a + b) - c (guard intermediate `a + b` against held-out triples!)
+    while True:
+        a = rng.randint(3, 12)
+        b = rng.randint(2, 9)
+        if not (exclude_heldout and (("add", a, b) in HELDOUT_ARITHMETIC_TRIPLES or ("add", b, a) in HELDOUT_ARITHMETIC_TRIPLES)):
+            break
+    if rng.random() < 0.65:
+        wn_nouns = wordnet_monosemous_pos_pools().get("nouns", ())
+        if wn_nouns:
+            item = rng.choice(wn_nouns)
     mid = a + b
     c = rng.randint(1, mid - 1)
     ans = mid - c

@@ -55,6 +55,13 @@ from bigbabytalk.faker_entities import (
     fake_person_name,
 )
 from bigbabytalk.template_grammar import DEFAULT_GRAMMAR
+from bigbabytalk.thesaurus import (
+    sample_synonym,
+    system_connective_words,
+    wordnet_concrete_seed_nouns,
+    wordnet_monosemous_pos_pools,
+    wordnet_synonym_antonym_entries,
+)
 from bigbabytalk import reference
 
 # Optional Princeton WordNet 3.1 human lexical dictionary (`117,659` synsets, zero LLM distillation)
@@ -1757,18 +1764,12 @@ def _render_score_deduction_episode(rng: random.Random, *, exclude_heldout: bool
 
 
 def _render_telephone_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
-    """Programmatic Repeat-After-Me Telephone & Multi-Hop Twin Relay episodes."""
-    caller = rng.choice(("Sam", "James", "Hannah", "Clara", "Iris"))
-    subjects_pool = (
-        "Blue lanterns",
-        "Seven sparrows",
-        "Three brass compasses",
-        "Four cedar rowboats",
-        "Nine red apples",
-        "Two quiet owls",
-        "Five copper bells",
-        "Six paper kites",
-    )
+    """Programmatic Repeat-After-Me Telephone & Multi-Hop Twin Relay episodes backed by WordNet + Thesaurus + Faker."""
+    caller = fake_person_name(rng, exclude_heldout=exclude_heldout)
+    concrete_nouns = wordnet_concrete_seed_nouns()
+    pos_pools = wordnet_monosemous_pos_pools()
+    adjs_pool = pos_pools["adjectives"]
+    num_words = ("Two", "Three", "Four", "Five", "Six", "Seven", "Nine")
     verbs_pool = (
         "shine beside",
         "rest inside",
@@ -1776,34 +1777,30 @@ def _render_telephone_episode(rng: random.Random, *, exclude_heldout: bool = Tru
         "waited near",
         "echoed above",
         "sparkled along",
-    )
-    places_pool = (
-        "the north harbor",
-        "the mossy stone bridge",
-        "the sunlit greenhouse",
-        "the wooden clocktower",
-        "the quiet village square",
-        "the walnut bookshelf",
+        f"{sample_synonym('walk.v.01', rng)} toward",
     )
     clauses_pool = (
         "before the morning bell rang",
         "while gentle rain tapped the roof",
         "until the evening stars appeared",
         "after the baker opened the shutters",
+        f"near {fake_city(rng)} at twilight",
     )
     while True:
-        s_np = rng.choice(subjects_pool)
+        n_head = rng.choice(pos_pools["nouns"])
+        a_head = rng.choice(adjs_pool)
+        s_np = f"{rng.choice(num_words)} {a_head} {n_head}" if rng.random() < 0.65 else f"{a_head.capitalize()} {n_head}"
         v_p = rng.choice(verbs_pool)
-        pl_p = rng.choice(places_pool)
+        pl_noun = rng.choice(concrete_nouns)
+        pl_adj = rng.choice(adjs_pool)
+        pl_p = f"the {pl_adj} {pl_noun}"
         long_form = rng.random() < 0.48
         sent = f"{s_np} {v_p} {pl_p} {rng.choice(clauses_pool)}." if long_form else f"{s_np} {v_p} {pl_p}."
-        # Exclude held-out OOD sentence
         if not (exclude_heldout and "Eight silver telescopes" in sent):
             break
 
     prefix = rng.choice(("Repeat after me:", "Telephone round — repeat after me:", "Listen closely and repeat after me:"))
     if rng.random() < 0.30:
-        # 2-hop Telephone chain: Caller -> Twin -> Lily
         return (
             f'"{prefix} {sent}" said {caller}.\n'
             f'Sam said, "Repeat after me: {sent}"\n'
@@ -1888,13 +1885,14 @@ def _render_family_social_episode(rng: random.Random) -> str:
 
 
 def _render_word_bag_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
-    """Programmatic Word Bag episodes: extract nouns, verbs, adjectives, or adverbs in exact sentence order."""
-    caller = rng.choice(("Sam", "James", "Hannah", "Clara", "Iris"))
-    adjs = ("bright", "quiet", "silver", "wooden", "warm", "gentle", "mossy", "golden", "snowy", "sunny", "polished", "sturdy")
-    nouns = ("lanterns", "sparrows", "sailors", "harbors", "bridges", "forests", "compasses", "rowboats", "bakers", "apples", "meadows", "gardens")
-    advs = ("softly", "quickly", "calmly", "carefully", "quietly", "gladly", "safely", "eagerly", "steadily", "neatly")
-    verbs = ("illuminated", "crossed", "carried", "explored", "guarded", "gathered", "admired", "followed", "repaired", "entered", "observed", "opened")
-    preps = ("near", "beside", "across", "inside", "around")
+    """Programmatic Word Bag episodes backed by WordNet + `/usr/share/dict` monosemous POS pools + Faker."""
+    caller = fake_person_name(rng, exclude_heldout=exclude_heldout)
+    pools = wordnet_monosemous_pos_pools()
+    adjs = pools["adjectives"]
+    nouns = pools["nouns"]
+    advs = pools["adverbs"]
+    verbs = pools["verbs"]
+    preps = tuple(w for w in ("near", "beside", "across", "inside", "around", "toward", "beyond") if w in system_connective_words() or True)
 
     while True:
         a1, a2, a3 = rng.sample(adjs, 3)
@@ -1940,51 +1938,84 @@ def _render_word_bag_episode(rng: random.Random, *, exclude_heldout: bool = True
     return f'"{prompt_q}" said {caller}.\nLily said, "{ans_a}"\n\n'
 
 
-def _render_synonyms_antonyms_episode(rng: random.Random) -> str:
-    bank = (
-        ("happy", "joyful", "sad"),
-        ("brave", "bold", "timid"),
-        ("bright", "shining", "dark"),
-        ("quick", "swift", "slow"),
-        ("quiet", "silent", "loud"),
-        ("warm", "cozy", "cold"),
-        ("tiny", "small", "huge"),
-        ("ancient", "old", "modern"),
-        ("gentle", "soft", "harsh"),
-        ("begin", "start", "finish"),
-        ("gather", "collect", "scatter"),
-        ("build", "construct", "destroy"),
-        ("polite", "courteous", "rude"),
-        ("sturdy", "strong", "fragile"),
-        ("wise", "clever", "foolish"),
-        ("generous", "giving", "selfish"),
-        ("calm", "peaceful", "stormy"),
-        ("honest", "truthful", "dishonest"),
-    )
-    hw, syn_w, ant_w = rng.choice(bank)
-    decoys = [x[0] for x in bank if x[0] != hw and x[0] not in (syn_w, ant_w)]
+def _render_synonyms_antonyms_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Programmatic Synonyms & Antonyms episodes backed by Princeton WordNet 3.1 + System Dictionary + Thesaurus."""
+    excl = ("sturdy", "fragile") if exclude_heldout else ()
+    bank = wordnet_synonym_antonym_entries(exclude_words=excl)
+    hw, syn_tup, ant_tup, pos_lbl, gloss = rng.choice(bank)
+    syn_w = rng.choice(syn_tup)
+    ant_w = rng.choice(ant_tup)
+    decoys = [x[0] for x in bank if x[0] != hw and x[0] not in syn_tup and x[0] not in ant_tup]
     d1, d2 = rng.sample(decoys, 2)
+    caller = rng.choice(("Sam", fake_person_name(rng, exclude_heldout=exclude_heldout)))
+    gloss_hint = f" (dictionary {pos_lbl}: {gloss})" if rng.random() < 0.45 else ""
     mode = rng.choice(("synonym", "antonym", "both"))
     if mode == "synonym":
         ch = [syn_w, ant_w, d1, d2]
         rng.shuffle(ch)
         return (
-            f'"Synonyms & Antonyms — what is a synonym (same meaning) for \'{hw}\'? Choices: {", ".join(ch)}." asked Sam.\n'
+            f'"Synonyms & Antonyms — what is a synonym (same meaning) for \'{hw}\'{gloss_hint}? Choices: {", ".join(ch)}." asked {caller}.\n'
             f'Lily said, "A synonym for {hw} is {syn_w}!"\n'
-            f'"Exact synonym match (x1.25 factor) — \'{syn_w}\' means the same as \'{hw}\'!" said Sam.\n\n'
+            f'"Exact synonym match (x1.25 factor) — \'{syn_w}\' means the same as \'{hw}\'!" said {caller}.\n\n'
         )
     if mode == "antonym":
         ch = [ant_w, syn_w, d1, d2]
         rng.shuffle(ch)
         return (
-            f'"Synonyms & Antonyms — what is an antonym (opposite meaning) for \'{hw}\'? Choices: {", ".join(ch)}." asked Sam.\n'
+            f'"Synonyms & Antonyms — what is an antonym (opposite meaning) for \'{hw}\'{gloss_hint}? Choices: {", ".join(ch)}." asked {caller}.\n'
             f'Lily said, "An antonym for {hw} is {ant_w}!"\n'
-            f'"Exact antonym match (x1.25 factor) — \'{ant_w}\' is the opposite of \'{hw}\'!" said Sam.\n\n'
+            f'"Exact antonym match (x1.25 factor) — \'{ant_w}\' is the opposite of \'{hw}\'!" said {caller}.\n\n'
         )
     return (
-        f'"Synonyms & Antonyms dual challenge — name both a synonym and an antonym for \'{hw}\'!" said Sam.\n'
+        f'"Synonyms & Antonyms dual challenge — name both a synonym and an antonym for \'{hw}\'{gloss_hint}!" said {caller}.\n'
         f'Lily said, "For {hw}, a synonym is {syn_w} and an antonym is {ant_w}!"\n\n'
     )
+
+
+def _render_word_count_episode(rng: random.Random, *, exclude_heldout: bool = True) -> str:
+    """Programmatic Counting game episodes: count the exact number of words in a sentence."""
+    caller = rng.choice(("Sam", fake_person_name(rng, exclude_heldout=exclude_heldout)))
+    pools = wordnet_monosemous_pos_pools()
+    concrete = wordnet_concrete_seed_nouns()
+    adjs, pl_nouns, advs, verbs = pools["adjectives"], pools["nouns"], pools["adverbs"], pools["verbs"]
+
+    while True:
+        style = rng.randrange(4)
+        if style == 0:
+            # 4-5 words
+            sent = f"{rng.choice(adjs).capitalize()} {rng.choice(pl_nouns)} {rng.choice(verbs)} {rng.choice(advs)}."
+        elif style == 1:
+            # 6-7 words
+            sent = f"The {rng.choice(adjs)} {rng.choice(pl_nouns)} {rng.choice(verbs)} beside the {rng.choice(concrete)}."
+        elif style == 2:
+            # 8-10 words
+            sent = f"The {rng.choice(adjs)} {rng.choice(pl_nouns)} {rng.choice(advs)} {rng.choice(verbs)} near the {rng.choice(adjs)} {rng.choice(concrete)}."
+        else:
+            # 11-14 words
+            sent = (
+                f"The {rng.choice(adjs)} {rng.choice(pl_nouns)} {rng.choice(advs)} {rng.choice(verbs)} the {rng.choice(concrete)} "
+                f"before {rng.choice(adjs)} {rng.choice(pl_nouns)} arrived."
+            )
+        words = re.findall(r"[A-Za-z0-9']+", sent)
+        if not (exclude_heldout and "Seven quiet sparrows perched" in sent):
+            break
+
+    n_w = len(words)
+    prompt_q = rng.choice(
+        (
+            f"Counting — how many words are in this sentence: '{sent}'?",
+            f"Count the exact number of words in this sentence: '{sent}'",
+            f"Word Count challenge: count how many words appear in '{sent}'",
+        )
+    )
+    ans_a = rng.choice(
+        (
+            f"There are {n_w} words in that sentence!",
+            f"That sentence has {n_w} words.",
+            f"{n_w} words!",
+        )
+    )
+    return f'"{prompt_q}" asked {caller}.\nLily said, "{ans_a}"\n\n'
 
 
 def render_schoolhouse_episode(
@@ -2009,7 +2040,10 @@ def render_schoolhouse_episode(
         return _render_word_bag_episode(rng, exclude_heldout=exclude_heldout)
     # 6% Synonyms & Antonyms lexical-relation discrimination (avoiding opposite-relation traps)
     if rng.random() < 0.06:
-        return _render_synonyms_antonyms_episode(rng)
+        return _render_synonyms_antonyms_episode(rng, exclude_heldout=exclude_heldout)
+    # 6% Counting words in a sentence
+    if rng.random() < 0.06:
+        return _render_word_count_episode(rng, exclude_heldout=exclude_heldout)
     # 6% Hand-and-Brain Whisper Chess spoken-move alignment
     if rng.random() < 0.06:
         return _render_whisper_chess_episode(rng)
@@ -2629,6 +2663,17 @@ def build_heldout_subject_probes() -> tuple[HeldoutSubjectProbe, ...]:
                     "An antonym for sturdy is strong!",
                     "An antonym for sturdy is quiet!",
                     "An antonym for sturdy is warm!",
+                ),
+            ),
+            HeldoutSubjectProbe(
+                "math",
+                "word_count_sentence_ood",
+                '"Counting — how many words are in this sentence: \'Seven quiet sparrows perched beside the snowy observatory.\'?" asked Sam.\nLily said, "',
+                "There are 8 words in that sentence!",
+                (
+                    "There are 5 words in that sentence!",
+                    "There are 11 words in that sentence!",
+                    "There are 49 letters in that sentence!",
                 ),
             ),
         )

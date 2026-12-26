@@ -892,6 +892,16 @@ def main(argv: list[str] | None = None) -> int:
         }
         return m_res, s_res, ps_res
 
+    def _load_eval_theta_f32_from_hub() -> dict[str, np.ndarray]:
+        """Load compact `float32` (`3.77 GB` instead of `7.55 GB` `float64`) view from disk when `hub.theta` is offloaded."""
+        if hub.theta:
+            return {k: np.asarray(v, dtype=np.float32) for k, v in hub.theta.items()}
+        with np.load(hub.checkpoint_path, allow_pickle=False) as zc:
+            return {
+                k: np.asarray(zc[f"p::{k}"], dtype=np.float32).reshape(sh)
+                for k, sh in shapes.items()
+            }
+
     progress_path = work_dir / "diloco_big_lily_progress.json"
     if progress_path.is_file() and hub.round > 0:
         progress = json.loads(progress_path.read_text(encoding="utf-8"))
@@ -903,17 +913,20 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
     else:
+        theta0_f32 = _load_eval_theta_f32_from_hub()
         ev0 = eval_on_sel2metal(
             model="bpe",
             spec=spec,
-            params=hub.theta,
+            params=theta0_f32,
             Xte=Xte,
             Yte=Yte,
             vocab_size=corp.vocab_size,
             clen=clen,
             sel2metal_backend=args.mac_backend,
         )
-        math0, subj0, preschool0 = _eval_fast_ood_and_preschool(hub.theta)
+        math0, subj0, preschool0 = _eval_fast_ood_and_preschool(theta0_f32)
+        del theta0_f32
+        gc.collect()
         print(
             f"[diloco-L{spec.L} | start round={hub.round}] L={spec.L} holdout full={ev0['loss']:.5f} | "
             f"strided_tail={ev0['tail_loss']:.5f} nats/char | OOD_subjects={float(subj0['accuracy'])*100:.1f}% "
@@ -1100,39 +1113,48 @@ def main(argv: list[str] | None = None) -> int:
                 wm0_raw = json.loads(w0_manifest_p.read_text(encoding="utf-8"))
                 w0_delta_p = rdir / "inbox" / str(wm0_raw["delta_file"])
                 if w0_delta_p.is_file():
-                    from bigbabytalk.diloco import resolve_wire_dtype as _res_wdt
+                    from bigbabytalk.diloco import (
+                        _IncrementalTensorsSha256,
+                        _StreamingNpzWriter,
+                        resolve_wire_dtype as _res_wdt,
+                    )
                     _, w0_dt = _res_wdt(str(wm0_raw["wire_dtype"]))
                     with np.load(online_delta_p, allow_pickle=False) as zo:
                         sparse_k = {k[3:]: np.asarray(zo[k], dtype=np.float32) for k in zo.files if k.startswith("d::")}
                     if sparse_k:
-                        w0_tensors: dict[str, np.ndarray] = {}
+                        # Pass 1: compute ||delta_worker_00||_2 streaming one tensor at a time from disk (`<=51 MB` RAM)
                         w0_sq = 0.0
                         with np.load(w0_delta_p, allow_pickle=False) as zw0:
-                            for k_s, sh_s in shapes.items():
-                                arr0 = np.asarray(zw0[f"d::{k_s}"], dtype=w0_dt).reshape(sh_s)
-                                w0_tensors[k_s] = arr0
-                                af = arr0.astype(np.float32, copy=False).ravel()
+                            for k_s in sorted(shapes):
+                                af = np.asarray(zw0[f"d::{k_s}"], dtype=w0_dt).astype(np.float32, copy=False).ravel()
                                 w0_sq += float(np.dot(af, af))
+                                del af
                         k_sq = sum(float(np.dot(v.ravel(), v.ravel())) for v in sparse_k.values())
                         w0_norm = max(1e-6, math.sqrt(max(0.0, w0_sq)))
                         k_norm = math.sqrt(max(0.0, k_sq))
                         if k_norm > 1e-8:
-                            # Norm-cap online displacement to <= 0.65 * ||delta_worker_00||_2, mixed at alpha=0.15
                             cap_scale = min(1.0, (0.65 * w0_norm) / k_norm)
                             alpha_online = 0.15
-                            for k_s in w0_tensors:
-                                if k_s in sparse_k:
-                                    blended = (1.0 - alpha_online) * w0_tensors[k_s].astype(np.float32) + (
-                                        alpha_online * cap_scale
-                                    ) * sparse_k[k_s].reshape(shapes[k_s])
-                                    w0_tensors[k_s] = np.ascontiguousarray(blended.astype(w0_dt))
-                            new_bytes = _atomic_save_npz(
-                                w0_delta_p,
-                                {f"d::{k_s}": arr for k_s, arr in sorted(w0_tensors.items())},
-                                compressed=False,
-                            )
+                            d_hasher = _IncrementalTensorsSha256(str(wm0_raw["wire_dtype"]))
+                            with np.load(w0_delta_p, allow_pickle=False) as zw0, _StreamingNpzWriter(
+                                w0_delta_p, compressed=False
+                            ) as w_out:
+                                for k_s in sorted(shapes):
+                                    sh_s = shapes[k_s]
+                                    arr0 = np.asarray(zw0[f"d::{k_s}"], dtype=w0_dt).reshape(sh_s)
+                                    if k_s in sparse_k:
+                                        blended = (1.0 - alpha_online) * arr0.astype(np.float32) + (
+                                            alpha_online * cap_scale
+                                        ) * sparse_k[k_s].reshape(sh_s)
+                                        arr0 = np.ascontiguousarray(blended.astype(w0_dt))
+                                    else:
+                                        arr0 = np.ascontiguousarray(arr0)
+                                    d_hasher.update(k_s, arr0)
+                                    w_out.write(f"d::{k_s}", arr0)
+                                    del arr0
+                                new_bytes = w_out.commit()
                             wm0_raw["delta_file_sha256"] = compute_file_sha256(w0_delta_p)
-                            wm0_raw["delta_tensors_sha256"] = compute_tensors_sha256(w0_tensors, str(wm0_raw["wire_dtype"]))
+                            wm0_raw["delta_tensors_sha256"] = d_hasher.hexdigest()
                             wm0_raw["bytes_uploaded"] = int(new_bytes)
                             _atomic_write_json(w0_manifest_p, wm0_raw)
                             online_merged_info = {
@@ -1142,10 +1164,11 @@ def main(argv: list[str] | None = None) -> int:
                                 "norm": round(k_norm, 6),
                             }
                             print(
-                                f"[diloco-online] Merged Kindera online deltas ({online_merged_info['updates']} updates across {online_merged_info['edited_tensors']}, norm={k_norm:.5f}) at 15% norm-bounded DiLoCo share!",
+                                f"[diloco-online] Merged Kindera online deltas ({online_merged_info['updates']} updates across {online_merged_info['edited_tensors']}, norm={k_norm:.5f}) on disk at 15% norm-bounded DiLoCo share!",
                                 flush=True,
                             )
-                        del w0_tensors, sparse_k
+                        del sparse_k
+                        gc.collect()
                 online_manifest_p.unlink(missing_ok=True)
                 online_delta_p.unlink(missing_ok=True)
             except Exception as onl_exc:
@@ -1155,20 +1178,24 @@ def main(argv: list[str] | None = None) -> int:
         min_quorum = 2 if cpu_math_worker is not None else 1
         keep_deltas = hub.param_count < 150_000_000
         entry = hub.close_round(quorum=min_quorum, preserve_deltas_for_replay=keep_deltas)
+        hub.offload_ram()
+        eval_theta_f32 = _load_eval_theta_f32_from_hub()
         if not args.no_hot_mirror:
-            hot_mirror_big_lily_checkpoint(hub.theta)
+            hot_mirror_big_lily_checkpoint(eval_theta_f32)
 
         ev = eval_on_sel2metal(
             model="bpe",
             spec=spec,
-            params=hub.theta,
+            params=eval_theta_f32,
             Xte=Xte,
             Yte=Yte,
             vocab_size=corp.vocab_size,
             clen=clen,
             sel2metal_backend=args.mac_backend,
         )
-        math_ev, subj_ev, preschool_ev = _eval_fast_ood_and_preschool(hub.theta)
+        math_ev, subj_ev, preschool_ev = _eval_fast_ood_and_preschool(eval_theta_f32)
+        del eval_theta_f32
+        gc.collect()
         round_wall_s = time.perf_counter() - t_round0
         cos_mc = 0.0 if args.mac_studio_only else entry["pairwise_delta_cosines"].get("worker_00_vs_worker_01", 0.0)
         cos_mm = entry["pairwise_delta_cosines"].get(f"worker_00_vs_{cpu_worker_id}", 0.0)

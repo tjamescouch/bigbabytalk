@@ -320,7 +320,7 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             for w in workers:
                 w.execute_round(hub2.round_dir(1))
             hub2.close_round()
-            self.assertEqual(compute_tensors_sha256(hub2.theta, "float64"), d2_sim.theta_f64_sha256)
+            self.assertEqual(hub2.latest_theta_f64_sha256(), d2_sim.theta_f64_sha256)
 
     def test_hub_rejects_stale_and_corrupted_worker_deltas(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -443,7 +443,7 @@ class TestDiLoCoPhase0AndPhase1(unittest.TestCase):
             # FedNova tau_eff = 0.4*4 + 0.4*4 + 0.2*2 = 3.6 -> w_2 = 3.6 * 0.2 / 2 = 0.36
             self.assertAlmostEqual(entry["token_weights"]["worker_02"], 0.36, places=6)
 
-            ev_m = evaluate_heldout_arithmetic_accuracy(hub.theta, enc, L=spec.L)
+            ev_m = evaluate_heldout_arithmetic_accuracy(hub.load_theta_snapshot(), enc, L=spec.L)
             self.assertGreaterEqual(ev_m["accuracy"], 0.0)
             self.assertLessEqual(ev_m["accuracy"], 1.0)
 
