@@ -14,9 +14,10 @@ Supported lexical backends (probed in priority order, 100% permissive / zero-dis
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 import random
 import re
-from typing import Dict, List, Sequence, Tuple, Union
+from typing import Dict, FrozenSet, List, Sequence, Tuple, Union
 
 # Curated sense-locked single-word & idiomatic synonyms grounded in Princeton WordNet 3.1 synsets
 # (guaranteed grammatical drop-in substitutability within each syntactic frame & POS).
@@ -316,3 +317,263 @@ def diversify_surface_synonyms(
             rep = sample_synonym(syn_id, rng, max_synonyms=max_synonyms)
             out = pat.sub(rep, out, count=1)
     return out
+
+
+# ---------------------------------------------------------------------------
+# System Dictionary (`/usr/share/dict`) + Princeton WordNet 3.1 Lexical Pools
+# ---------------------------------------------------------------------------
+
+_SYS_DICT_CACHE: FrozenSet[str] | None = None
+_SYS_CONN_CACHE: FrozenSet[str] | None = None
+_WN_SYN_ANT_CACHE: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], str, str], ...] | None = None
+_WN_POS_POOLS_CACHE: Dict[str, Tuple[str, ...]] | None = None
+_WN_CONCRETE_NOUNS_CACHE: Tuple[str, ...] | None = None
+
+_FALLBACK_CONNECTIVES: Tuple[str, ...] = (
+    "the", "a", "an", "and", "or", "but", "while", "until", "after", "before", "near", "beside",
+    "across", "inside", "around", "from", "into", "over", "under", "with", "without", "to", "of",
+    "in", "on", "at", "by", "for", "through", "between", "among", "during", "toward", "against",
+)
+
+_CORE_SYN_ANT_FALLBACK: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], str, str], ...] = (
+    ("happy", ("joyful", "glad", "cheerful", "merry"), ("sad", "gloomy", "unhappy", "sorrowful"), "adjective", "feeling pleasure and enjoyment"),
+    ("brave", ("bold", "courageous", "fearless", "daring"), ("timid", "afraid", "cowardly", "fearful"), "adjective", "ready to face danger or difficulty with courage"),
+    ("bright", ("shining", "glowing", "radiant", "luminous"), ("dark", "dim", "dull", "shadowy"), "adjective", "emitting or reflecting strong light"),
+    ("quick", ("fast", "swift", "rapid", "brisk"), ("slow", "sluggish", "gradual", "unhurried"), "adjective", "moving or acting with high speed"),
+    ("quiet", ("silent", "calm", "hushed", "peaceful"), ("loud", "noisy", "booming", "rowdy"), "adjective", "free of loud noise or commotion"),
+    ("warm", ("cozy", "toasty", "mild", "pleasant"), ("cold", "chilly", "freezing", "icy"), "adjective", "having a comfortable moderate heat"),
+    ("tiny", ("small", "little", "miniature", "petite"), ("huge", "giant", "enormous", "vast"), "adjective", "very small in size"),
+    ("clean", ("spotless", "tidy", "pure", "neat"), ("dirty", "messy", "muddy", "filthy"), "adjective", "free from dirt or marks"),
+    ("gentle", ("soft", "kind", "tender", "mild"), ("harsh", "rough", "fierce", "stern"), "adjective", "mild and kind in manner"),
+    ("safe", ("secure", "protected", "guarded", "harmless"), ("dangerous", "unsafe", "risky", "perilous"), "adjective", "protected from harm or danger"),
+    ("ancient", ("old", "aged", "historic", "antique"), ("modern", "new", "recent", "fresh"), "adjective", "belonging to the very distant past"),
+    ("begin", ("start", "commence", "launch", "initiate"), ("finish", "end", "stop", "conclude"), "verb", "take the first step in an action"),
+    ("gather", ("collect", "assemble", "accumulate", "group"), ("scatter", "spread", "disperse", "separate"), "verb", "bring things together into one place"),
+    ("build", ("construct", "create", "assemble", "craft"), ("destroy", "wreck", "demolish", "ruin"), "verb", "make by putting parts or materials together"),
+    ("polite", ("courteous", "respectful", "gracious", "civil"), ("rude", "impolite", "disrespectful", "blunt"), "adjective", "showing good manners toward others"),
+    ("wise", ("clever", "astute", "sensible", "thoughtful"), ("foolish", "unwise", "reckless", "silly"), "adjective", "having good judgment and knowledge"),
+    ("generous", ("giving", "helpful", "charitable", "kind"), ("selfish", "greedy", "stingy", "miserly"), "adjective", "willing to give and share freely"),
+    ("calm", ("peaceful", "serene", "tranquil", "steady"), ("stormy", "turbulent", "anxious", "restless"), "adjective", "not agitated or disturbed"),
+    ("honest", ("truthful", "sincere", "fair", "genuine"), ("dishonest", "false", "deceitful", "untruthful"), "adjective", "free of deceit and untruthfulness"),
+    ("victory", ("triumph", "win", "success", "conquest"), ("defeat", "loss", "failure", "setback"), "noun", "an act of defeating an opponent in a game"),
+    ("friend", ("ally", "companion", "partner", "pal"), ("enemy", "rival", "foe", "opponent"), "noun", "a person bound to another by affection or trust"),
+    ("climb", ("ascend", "rise", "scale", "mount"), ("descend", "drop", "fall", "sink"), "verb", "go upward along stairs, a slope, or a peak"),
+)
+
+
+def system_dictionary_words() -> FrozenSet[str]:
+    """Load lowercase alphabetic headwords from `/usr/share/dict/words` (or `/usr/share/dict/web2`)."""
+    global _SYS_DICT_CACHE
+    if _SYS_DICT_CACHE is not None:
+        return _SYS_DICT_CACHE
+    words: set[str] = set()
+    for cand in (Path("/usr/share/dict/words"), Path("/usr/share/dict/web2"), Path("/usr/dict/words")):
+        if cand.is_file():
+            try:
+                with cand.open("r", encoding="utf-8", errors="ignore") as fh:
+                    for ln in fh:
+                        w = ln.strip()
+                        if 3 <= len(w) <= 14 and w.isalpha() and w.islower():
+                            words.add(w)
+                if words:
+                    break
+            except Exception:
+                pass
+    for tup in CURATED_SYNSETS.values():
+        for w in tup:
+            if w.isalpha() and w.islower():
+                words.add(w)
+    for hw, s_t, a_t, _, _ in _CORE_SYN_ANT_FALLBACK:
+        words.add(hw)
+        words.update(s_t)
+        words.update(a_t)
+    _SYS_DICT_CACHE = frozenset(words)
+    return _SYS_DICT_CACHE
+
+
+def system_connective_words() -> FrozenSet[str]:
+    """Load closed-class English function/connective words from `/usr/share/dict/connectives` + determiners."""
+    global _SYS_CONN_CACHE
+    if _SYS_CONN_CACHE is not None:
+        return _SYS_CONN_CACHE
+    conn: set[str] = set(_FALLBACK_CONNECTIVES)
+    p = Path("/usr/share/dict/connectives")
+    if p.is_file():
+        try:
+            for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                w = ln.strip().lower()
+                if w and w.isalpha():
+                    conn.add(w)
+        except Exception:
+            pass
+    _SYS_CONN_CACHE = frozenset(conn)
+    return _SYS_CONN_CACHE
+
+
+def wordnet_synonym_antonym_entries(
+    *,
+    max_entries: int = 900,
+    exclude_words: Sequence[str] = ("sturdy", "fragile"),
+) -> Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], str, str], ...]:
+    """Harvest `(headword, synonyms, antonyms, pos_label, gloss)` from Princeton WordNet 3.1 + Dictionary."""
+    global _WN_SYN_ANT_CACHE
+    if _WN_SYN_ANT_CACHE is None:
+        sys_dict = system_dictionary_words()
+        pos_map = {"a": "adjective", "s": "adjective", "v": "verb", "n": "noun", "r": "adverb"}
+        entries: List[Tuple[str, Tuple[str, ...], Tuple[str, ...], str, str]] = list(_CORE_SYN_ANT_FALLBACK)
+        seen_hw: set[str] = {e[0] for e in entries}
+        if _NLTK_WN is not None:
+            for syn in _NLTK_WN.all_synsets():
+                p_lbl = pos_map.get(syn.pos())
+                if not p_lbl:
+                    continue
+                defn = syn.definition().strip()
+                if len(defn) < 10 or len(defn) > 110 or ";" in defn:
+                    continue
+                lemmas = syn.lemmas()
+                for lem in lemmas:
+                    hw = lem.name().lower()
+                    if (
+                        hw in seen_hw
+                        or not hw.isalpha()
+                        or not (3 <= len(hw) <= 11)
+                        or (sys_dict and hw not in sys_dict)
+                    ):
+                        continue
+                    ants: List[str] = []
+                    for ant_lem in lem.antonyms():
+                        aw = ant_lem.name().lower()
+                        if aw.isalpha() and 3 <= len(aw) <= 12 and aw != hw and (not sys_dict or aw in sys_dict):
+                            if aw not in ants:
+                                ants.append(aw)
+                        for co_ant in ant_lem.synset().lemmas():
+                            caw = co_ant.name().lower()
+                            if caw.isalpha() and 3 <= len(caw) <= 12 and caw != hw and caw not in ants and (not sys_dict or caw in sys_dict):
+                                ants.append(caw)
+                    if not ants:
+                        continue
+                    syns: List[str] = []
+                    for s_lem in lemmas:
+                        sw = s_lem.name().lower()
+                        if sw != hw and sw.isalpha() and 3 <= len(sw) <= 12 and sw not in ants and (not sys_dict or sw in sys_dict):
+                            if sw not in syns:
+                                syns.append(sw)
+                    if not syns:
+                        for sim_syn in syn.similar_tos()[:3]:
+                            for s_lem in sim_syn.lemmas():
+                                sw = s_lem.name().lower()
+                                if sw != hw and sw.isalpha() and 3 <= len(sw) <= 12 and sw not in ants and (not sys_dict or sw in sys_dict):
+                                    if sw not in syns:
+                                        syns.append(sw)
+                    if syns and ants:
+                        seen_hw.add(hw)
+                        entries.append((hw, tuple(syns[:6]), tuple(ants[:6]), p_lbl, defn))
+                        if len(entries) >= 260:
+                            break
+                if len(entries) >= 260:
+                    break
+        _WN_SYN_ANT_CACHE = tuple(entries)
+
+    excl = {w.lower() for w in exclude_words}
+    filtered = [
+        e for e in _WN_SYN_ANT_CACHE
+        if e[0] not in excl and not (excl & set(e[1])) and not (excl & set(e[2]))
+    ]
+    return tuple(filtered[:max_entries])
+
+
+def wordnet_monosemous_pos_pools() -> Dict[str, Tuple[str, ...]]:
+    """Build strictly single-POS plural nouns, adjectives, `-ly` adverbs, and `-ed` verbs from WordNet + Dictionary."""
+    global _WN_POS_POOLS_CACHE
+    if _WN_POS_POOLS_CACHE is not None:
+        return _WN_POS_POOLS_CACHE
+
+    sys_dict = system_dictionary_words()
+    conns = system_connective_words()
+    adjs: List[str] = ["bright", "quiet", "wooden", "gentle", "mossy", "golden", "snowy", "sunny", "polished", "ancient"]
+    nouns: List[str] = ["lanterns", "sparrows", "sailors", "harbors", "forests", "compasses", "rowboats", "bakers", "apples", "meadows", "gardens", "telescopes"]
+    advs: List[str] = ["softly", "quickly", "calmly", "carefully", "quietly", "gladly", "safely", "eagerly", "steadily", "neatly", "briskly", "smoothly"]
+    verbs: List[str] = ["illuminated", "crossed", "carried", "explored", "guarded", "gathered", "admired", "followed", "repaired", "entered", "observed", "opened"]
+
+    if _NLTK_WN is not None:
+        adj_set, noun_set, adv_set, verb_set = set(adjs), set(nouns), set(advs), set(verbs)
+        for syn in _NLTK_WN.all_synsets():
+            for lem in syn.lemmas():
+                w = lem.name().lower()
+                if not w.isalpha() or w in conns or not (4 <= len(w) <= 10) or (sys_dict and w not in sys_dict):
+                    continue
+                if len(adjs) < 180 and syn.pos() in ("a", "s") and not w.endswith(("ly", "ed", "ing", "s")):
+                    all_pos = {s.pos() for s in _NLTK_WN.synsets(w)}
+                    if all_pos <= {"a", "s"} and w not in adj_set and w not in ("sturdy", "fragile", "misty"):
+                        adj_set.add(w)
+                        adjs.append(w)
+                elif len(advs) < 160 and syn.pos() == "r" and w.endswith("ly") and len(w) >= 5:
+                    all_pos = {s.pos() for s in _NLTK_WN.synsets(w)}
+                    if all_pos == {"r"} and w not in adv_set:
+                        adv_set.add(w)
+                        advs.append(w)
+                elif len(nouns) < 200 and syn.pos() == "n" and not w.endswith(("s", "x", "z", "ch", "sh", "y", "ly", "ed", "ing")):
+                    lex = syn.lexname()
+                    if lex in ("noun.artifact", "noun.animal", "noun.plant", "noun.object", "noun.food"):
+                        pl = w + "s"
+                        if (not sys_dict or pl in sys_dict) and pl not in noun_set and not _NLTK_WN.synsets(pl, pos="v"):
+                            all_pos = {s.pos() for s in _NLTK_WN.synsets(w)}
+                            if all_pos == {"n"} and pl not in ("owls", "cliffs"):
+                                noun_set.add(pl)
+                                nouns.append(pl)
+                elif len(verbs) < 160 and syn.pos() == "v" and not w.endswith(("e", "y", "s", "ed", "ing")):
+                    past = w + "ed"
+                    if (not sys_dict or past in sys_dict) and past not in verb_set:
+                        past_adj = _NLTK_WN.synsets(past, pos="a") + _NLTK_WN.synsets(past, pos="s")
+                        if not past_adj:
+                            verb_set.add(past)
+                            verbs.append(past)
+            if len(adjs) >= 180 and len(advs) >= 160 and len(nouns) >= 200 and len(verbs) >= 160:
+                break
+
+    _WN_POS_POOLS_CACHE = {
+        "adjectives": tuple(adjs),
+        "nouns": tuple(nouns),
+        "adverbs": tuple(advs),
+        "verbs": tuple(verbs),
+    }
+    return _WN_POS_POOLS_CACHE
+
+
+def wordnet_concrete_seed_nouns(*, max_words: int = 320) -> Tuple[str, ...]:
+    """Return concrete physical/nature singular English nouns verified in WordNet + `/usr/share/dict/words`."""
+    global _WN_CONCRETE_NOUNS_CACHE
+    if _WN_CONCRETE_NOUNS_CACHE is not None:
+        return _WN_CONCRETE_NOUNS_CACHE[:max_words]
+    sys_dict = system_dictionary_words()
+    seeds: List[str] = [
+        "lantern", "harbor", "sparrow", "compass", "clock", "garden", "rowboat", "bridge",
+        "telescope", "orchard", "meadow", "violin", "lighthouse", "notebook", "waterfall",
+        "kettle", "ribbon", "crystal", "bicycle", "fireplace", "sailboat", "apple", "candle",
+        "forest", "rabbit", "basket", "blanket", "window", "kitchen", "butterfly", "mountain",
+        "river", "feather", "acorn", "teacup", "pillow", "wagon", "pumpkin", "marble",
+        "squirrel", "turtle", "robin", "daisy", "pebble", "seashell", "cookie", "mitten",
+        "umbrella", "fountain", "pathway", "cottage", "windmill", "pond",
+    ]
+    seen = set(seeds)
+    if _NLTK_WN is not None:
+        for syn in _NLTK_WN.all_synsets("n"):
+            if syn.lexname() not in ("noun.artifact", "noun.animal", "noun.plant", "noun.object", "noun.food"):
+                continue
+            for lem in syn.lemmas()[:2]:
+                w = lem.name().lower()
+                if (
+                    w not in seen
+                    and w.isalpha()
+                    and 4 <= len(w) <= 10
+                    and (not sys_dict or w in sys_dict)
+                    and {s.pos() for s in _NLTK_WN.synsets(w)} == {"n"}
+                ):
+                    seen.add(w)
+                    seeds.append(w)
+                    if len(seeds) >= 360:
+                        break
+            if len(seeds) >= 360:
+                break
+    _WN_CONCRETE_NOUNS_CACHE = tuple(seeds)
+    return _WN_CONCRETE_NOUNS_CACHE[:max_words]
