@@ -2039,6 +2039,212 @@ class DiLoCoWorker:
         _atomic_write_json(inbox / f"manifest_{self.worker_id}.json", manifest.to_dict())
         return manifest
 
+    def execute_direct_burst(
+        self,
+        weights_f32_path: Path,
+        *,
+        burst_index: int,
+        steps: int,
+        batch_size: int,
+        horizon_steps: int,
+        warmup_steps: int,
+        min_lr_ratio: float = 0.1,
+        shard_stream_override: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Run a direct single-node `sel2metal` AdamW burst without DiLoCo Hub float64/delta round-trips.
+
+        Streams `p::*` from `weights_f32_path` (`float32`) + `m::*`/`v::*` from `self.local_state_path`,
+        executes `steps` continuous Metal/CUDA steps, and atomically persists updated `p::*` (`float32`)
+        and `m::*`/`v::*` (`float32`) directly on disk.
+        """
+        weights_f32_path = Path(weights_f32_path)
+        t_b0 = time.perf_counter()
+        step_start = self.local_step
+        active_stream = self.shard_stream if shard_stream_override is None else shard_stream_override
+        window_cap = 2_000_000 if self.spec.L >= 512 else 16_000_000
+        n_shard = int(active_stream.shape[0])
+        if n_shard > window_cap:
+            stride = max(500_000, (window_cap * 3) // 4)
+            max_start = n_shard - window_cap
+            n_windows = max(1, (max_start // stride) + 1)
+            win_start = min(max_start, ((burst_index % n_windows) * stride))
+            stream_slice = np.asarray(active_stream[win_start : win_start + window_cap])
+            chunk_seed = self.seed if burst_index == 0 else ((self.seed * 100_003) + burst_index)
+        elif shard_stream_override is not None:
+            stream_slice = np.asarray(active_stream)
+            chunk_seed = (self.seed * 100_003) + burst_index
+        else:
+            stream_slice = np.asarray(active_stream)
+            chunk_seed = self.seed
+
+        worker_spec = replace(self.spec, batch=batch_size, warmup_steps=warmup_steps)
+        meas_cap = batch_size if self.spec.L >= 1024 else max(batch_size, 16)
+        via_clause = build_via_clause(
+            worker_spec,
+            steps=steps,
+            batch=batch_size,
+            warmup_steps=warmup_steps,
+            lr=self.spec.lr,
+            cosine_decay=True,
+            measure_rows=min(meas_cap, len(self.Xte_small)),
+        )
+        first_pname = next(iter(self.shapes))
+        import shutil
+        tmp_parent = self.worker_dir / "staging"
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+        for stale_tmp in tmp_parent.glob("tmp*"):
+            shutil.rmtree(stale_tmp, ignore_errors=True)
+
+        self.opt_m.clear()
+        self.opt_v.clear()
+        header_payload = build_sel2metal_data(
+            model=self.variant.name,
+            spec=worker_spec,
+            vocab_size=self.corpus.vocab_size,
+            stream=stream_slice,
+            Xte=self.Xte_small,
+            Yte=self.Yte_small,
+            clen=self.corpus.clen_vector,
+            params=None,
+            opt_m=None,
+            opt_v=None,
+            opt_step=step_start,
+            opt_horizon_steps=horizon_steps,
+            opt_min_lr_ratio=min_lr_ratio,
+            opt_weight_decay=self.spec.weight_decay,
+            opt_grad_clip=self.spec.grad_clip,
+            max_stream_tokens=window_cap,
+            eval_windows=len(self.Xte_small),
+        )
+
+        with tempfile.TemporaryDirectory(dir=str(tmp_parent)) as td:
+            td_p = Path(td)
+            in_npz = td_p / "direct_in.npz"
+            out_npz = td_p / "direct_out.npz"
+            has_local = self.local_state_path.is_file()
+            z_loc_reader = _open_npz_nocache(self.local_state_path) if has_local else None
+            z_loc = z_loc_reader.__enter__() if z_loc_reader is not None else None
+            try:
+                loc_files = set(z_loc.files) if z_loc is not None else set()
+                with _open_npz_nocache(weights_f32_path) as z_w, _StreamingNpzWriter(
+                    in_npz, compressed=False
+                ) as w_in:
+                    w_files = set(z_w.files)
+                    for hk, hv in header_payload.items():
+                        w_in.write(hk, hv)
+                    del header_payload
+                    for k in sorted(self.shapes):
+                        sh = self.shapes[k]
+                        pk = f"p::{k}" if f"p::{k}" in w_files else k
+                        p_arr = np.asarray(z_w[pk], dtype=self._staging_dtype).reshape(sh)
+                        w_in.write(f"p::{k}", p_arr)
+                        del p_arr
+                        mk, vk = f"m::{k}", f"v::{k}"
+                        if z_loc is not None and mk in loc_files and vk in loc_files:
+                            m_raw = np.asarray(z_loc[mk], dtype=self._staging_dtype)
+                            v_raw = np.asarray(z_loc[vk], dtype=self._staging_dtype)
+                            if m_raw.size == int(np.prod(sh)) and v_raw.size == int(np.prod(sh)):
+                                m_arr = m_raw.reshape(sh)
+                                v_arr = v_raw.reshape(sh)
+                            else:
+                                m_arr = np.zeros(sh, dtype=self._staging_dtype)
+                                v_arr = np.zeros(sh, dtype=self._staging_dtype)
+                        else:
+                            m_arr = np.zeros(sh, dtype=self._staging_dtype)
+                            v_arr = np.zeros(sh, dtype=self._staging_dtype)
+                        w_in.write(f"opt_m::{k}", m_arr)
+                        w_in.write(f"opt_v::{k}", v_arr)
+                        del m_arr, v_arr
+                    w_in.commit()
+            finally:
+                if z_loc_reader is not None:
+                    z_loc_reader.__exit__(None, None, None)
+            _release_process_memory()
+
+            t_gpu0 = time.perf_counter()
+            proc = _run_sel2metal(
+                [
+                    "run",
+                    str(self.variant.sel_path),
+                    "fit",
+                    "--data",
+                    str(in_npz),
+                    "--via",
+                    f"fit via {via_clause}",
+                    "--seed",
+                    str(chunk_seed),
+                    "--backend",
+                    self.s2m_backend,
+                    "--out",
+                    str(out_npz),
+                ],
+                binary=self.binary,
+            )
+            gpu_train_s = time.perf_counter() - t_gpu0
+            in_npz.unlink(missing_ok=True)
+            m_obj = _S2M_OBJ_RE.search(proc.stdout)
+            mean_tr_loss = float(m_obj.group(1)) if m_obj else float("nan")
+
+            t_sv0 = time.perf_counter()
+            delta_sq = 0.0
+            w_hasher = _IncrementalTensorsSha256("float32")
+            with _open_npz_nocache(weights_f32_path) as z_prev, _open_npz_nocache(out_npz) as z_out:
+                prev_files = set(z_prev.files)
+                out_files = set(z_out.files)
+                has_opt = f"fit.opt_m.{first_pname}" in out_files
+                w_state_ctx = (
+                    _StreamingNpzWriter(self.local_state_path, compressed=False)
+                    if has_opt
+                    else None
+                )
+                w_state = w_state_ctx.__enter__() if w_state_ctx is not None else None
+                try:
+                    if w_state is not None:
+                        w_state.write("local_step", np.asarray([step_start + steps], dtype=np.int64))
+                    with _StreamingNpzWriter(weights_f32_path, compressed=False) as w_weights:
+                        for k in sorted(self.shapes):
+                            sh = self.shapes[k]
+                            pk_prev = f"p::{k}" if f"p::{k}" in prev_files else k
+                            prev_f32 = np.asarray(z_prev[pk_prev], dtype=np.float32).ravel()
+                            new_f32 = np.ascontiguousarray(
+                                np.asarray(z_out[f"fit.{k}"], dtype=np.float32).reshape(sh)
+                            )
+                            diff = new_f32.ravel() - prev_f32
+                            delta_sq += float(np.dot(diff, diff))
+                            del prev_f32, diff
+                            w_hasher.update(k, new_f32)
+                            w_weights.write(f"p::{k}", new_f32)
+                            del new_f32
+                            if w_state is not None:
+                                m_k = np.asarray(z_out[f"fit.opt_m.{k}"], dtype=self._staging_dtype).reshape(sh)
+                                v_k = np.asarray(z_out[f"fit.opt_v.{k}"], dtype=self._staging_dtype).reshape(sh)
+                                w_state.write(f"m::{k}", m_k)
+                                w_state.write(f"v::{k}", v_k)
+                                del m_k, v_k
+                        w_weights.commit()
+                    if w_state is not None:
+                        w_state.commit()
+                finally:
+                    if w_state_ctx is not None:
+                        w_state_ctx.__exit__(None, None, None)
+            out_npz.unlink(missing_ok=True)
+            self.local_step = step_start + steps
+            save_s = time.perf_counter() - t_sv0
+            _release_process_memory()
+
+        return {
+            "steps": steps,
+            "tokens": steps * batch_size * self.spec.L,
+            "local_step_start": step_start,
+            "local_step_end": self.local_step,
+            "mean_train_loss": mean_tr_loss,
+            "delta_norm": math.sqrt(max(0.0, delta_sq)),
+            "weights_f32_sha256": w_hasher.hexdigest(),
+            "gpu_train_s": gpu_train_s,
+            "save_s": save_s,
+            "burst_wall_s": time.perf_counter() - t_b0,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Phase 1 Multi-Worker Local Simulator (`B1`, `D2-sim`, `D2-avg`, `D1-outer`, `D4-sim`, `D8-sim`)
