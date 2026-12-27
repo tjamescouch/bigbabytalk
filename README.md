@@ -117,7 +117,7 @@ and [`docs/`](docs/) for [`PLAN.md`](docs/PLAN.md),
 - **Held-out isolation:** all `297` stories from `babytalk/corpus.txt` are hashed and dropped before sharding TinyStories; plays and conversation trees split at whole-play and whole-tree boundaries.
 - **Independent `float64` forward pass:** pure NumPy (`bigbabytalk/reference.py`) re-evaluates saved checkpoints within `< 3e-7 nats/char` of Metal and CUDA `f32` (`< 2e-14` against `metal-df64` and `cuda-df64`; `5.55e-17` against `cuda-f64` on `84.29M` `A2_80M`).
 - **Verbatim overlap checks:** Ladder A verify reports longest shared character runs across all `2.19B` training characters (`bigbabytalk/memorization.py`), and dialogue studies report greedy LZ77 splice factorizations (`bigbabytalk/provenance.py`).
-- **Zero redistributed data:** third-party text, BPE vocabularies, binary shards, and `.npz` checkpoints are gitignored and built locally in `~/.cache/sel/` and `artifacts/`.
+- **Zero redistributed data in git:** third-party text, BPE vocabularies, binary shards, and `.npz` checkpoints are gitignored and built locally in `~/.cache/sel/` and `artifacts/`; pretrained `.npz` tensors are published separately on Hugging Face at [`tjamescouch/kindera-lily-84m`](https://huggingface.co/tjamescouch/kindera-lily-84m) ([`huggingface.co/tjamescouch`](https://huggingface.co/tjamescouch)).
 
 ## Run it
 
