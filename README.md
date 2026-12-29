@@ -1,5 +1,9 @@
 # bigbabytalk
 
+[![The bigbabytalk page: scaling curves across model sizes, beside a story prompt](viewer/hero.jpg)](https://tjamescouch.github.io/bigbabytalk/)
+
+**[Open it in your browser](https://tjamescouch.github.io/bigbabytalk/)**
+
 [babytalk](https://github.com/tjamescouch/babytalk)'s `talk` has one layer,
 sixteen characters of context, and `255 KB` of stories; it scores `1.497` nats
 per character (single run). `bigbabytalk` asks how far that same idea goes: a
