@@ -1,0 +1,68 @@
+-- viewer/sel/finetune_vjp.sel: Browser WebGPU inference step & symbolic VJP fine-tuning
+-- specifications lowered directly to WGSL by `sel2metal emit --target wgsl --plan`.
+--
+-- Mirrors `src/models/bpe.sel`, `src/models/char.sel`, and `src/models/grpo.sel` (`r2_08`):
+--   1. KV-cached single-step forward kernels (`step_qkv`, `step_attn`, `step_ffn`, `step_out`
+--      and `r2_qkv`, `r2_attn`, `r2_ffn`, `r2_out`).
+--   2. Exact `Clen[y]`-normalized `nats/char` symbolic VJP fine-tuning kernels (`'[Theta]`)
+--      for rank-R LoRA adapters (`W_frozen x + B (A x)`) and Last-Block + Output-Head weights,
+--      plus pure-SEL AdamW moment updates (`adamw_m`, `adamw_v`, `adamw_p`).
+
+rms(x)  = x / sqrt(mean(x * x) + 1e-5)
+silu(u) = u * sigmoid(u)
+
+-- 1. Single-token KV-cached step targets (`bpe.sel` / `char.sel`):
+step_qkv  = Wqkv norm(h_in)
+step_attn = h_in + Wo_flat attn_ctx
+step_ffn  = h_in + W2 relu(W1 norm(h_in) + b1) + b2
+step_out  = Wo_out norm(h_in)
+
+-- 2. Single-token KV-cached step targets (`r2_08`: ALiBi + RMSNorm + SwiGLU):
+r2_qkv  = Wqkv rms(h_in)
+r2_attn = h_in + Wo_flat attn_ctx
+r2_ffn  = h_in + W2_r2 (silu(Wg rms(h_in) + bg) * (Wu rms(h_in) + bu)) + b2
+r2_out  = Wo_out rms(h_in)
+
+-- 3. LoRA adapter unpack & Clen-normalized nats/char loss + symbolic VJP (`'[Theta_lora]`):
+ua_out(th)[r: 0..R-1, d: 0..DM-1] = th[r * DM + d]
+ub_out(th)[v: 0..V-1, r: 0..R-1]  = th[R * DM + v * R + r]
+ua_ffn(th)[r: 0..R-1, d: 0..DM-1] = th[R * DM + V * R + r * DM + d]
+ub_ffn(th)[d: 0..DM-1, r: 0..R-1] = th[2 * R * DM + V * R + d * R + r]
+
+lora_bpe_fn(th) =
+  (+[i] xent(logits[i], Y_seq[i])) / (+[i] Clen[Y_seq[i]])
+  where a_o = ua_out(th), b_o = ub_out(th), a_f = ua_ffn(th), b_f = ub_ffn(th),
+        h_top = map(\x. x + W2_top relu(W1_top norm(x) + b1_top) + b2_top + b_f (a_f norm(x))) (H_mid),
+        logits = map(\h. Wo_out norm(h) + b_o (a_o norm(h))) (h_top)
+
+lora_r2_fn(th) =
+  (+[i] xent(logits[i], Y_seq[i])) / (+[i] Clen[Y_seq[i]])
+  where a_o = ua_out(th), b_o = ub_out(th), a_f = ua_ffn(th), b_f = ub_ffn(th),
+        h_top = map(\x. (\nx. x + W2_r2 (silu(Wg_top nx + bg_top) * (Wu_top nx + bu_top)) + b2_top + b_f (a_f nx)) (rms(x))) (H_mid),
+        logits = map(\h. Wo_out rms(h) + b_o (a_o rms(h))) (h_top)
+
+-- 4. Last-Block (`W2_top`, `b2_top`, `Wo_out`) unpack & symbolic VJP (`'[Theta_blk]`):
+uw2_b(th)[d: 0..DM-1, u: 0..DH-1]  = th[d * DH + u]
+ub2_b(th)[d: 0..DM-1]              = th[DM * DH + d]
+uwo_b(th)[v: 0..V-1, d: 0..DM-1]   = th[DM * DH + DM + v * DM + d]
+
+blk_bpe_fn(th) =
+  (+[i] xent(logits[i], Y_seq[i])) / (+[i] Clen[Y_seq[i]])
+  where w2 = uw2_b(th), b2 = ub2_b(th), wo = uwo_b(th),
+        h_top = map(\x. x + w2 relu(W1_top norm(x) + b1_top) + b2) (H_mid),
+        logits = map(\h. wo norm(h)) (h_top)
+
+uw2_r(th)[d: 0..DM-1, u: 0..DHG-1] = th[d * DHG + u]
+ub2_r(th)[d: 0..DM-1]              = th[DM * DHG + d]
+uwo_r(th)[v: 0..V-1, d: 0..DM-1]   = th[DM * DHG + DM + v * DM + d]
+
+blk_r2_fn(th) =
+  (+[i] xent(logits[i], Y_seq[i])) / (+[i] Clen[Y_seq[i]])
+  where w2 = uw2_r(th), b2 = ub2_r(th), wo = uwo_r(th),
+        h_top = map(\x. (\nx. x + w2 (silu(Wg_top nx + bg_top) * (Wu_top nx + bu_top)) + b2) (rms(x))) (H_mid),
+        logits = map(\h. wo rms(h)) (h_top)
+
+-- 5. Pure-SEL AdamW moment step:
+adamw_m(m, g)    = BETA1 * m + (1 - BETA1) * g
+adamw_v(v, g)    = BETA2 * v + (1 - BETA2) * (g * g)
+adamw_p(p, m, v) = p - LR_EFF * (m / (sqrt(v) + 1e-8) + WD * p)

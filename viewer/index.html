@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0a0a0a">
+  <title>bigbabytalk — WebGPU Selection Calculus Scaling, Generation &amp; Fine-Tuning Workbench</title>
+  <meta name="description" content="Zero-backend WebGPU causal transformer workbench for bigbabytalk: empirical Ladder A scaling-curve phosphor scope, 60+ tok/s KV-cached story & dialogue generator, layer/head causal selection inspector, and live symbolic .sel VJP micro-corpus fine-tuner.">
+  <link rel="canonical" href="https://tjamescouch.github.io/bigbabytalk/">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #0a0a0a;
+      color: #e5e5e7;
+      font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      overflow: hidden;
+    }
+    #app {
+      display: grid;
+      grid-template-rows: 42px 3px minmax(0, 1fr) 24px;
+      height: 100vh;
+      height: 100dvh;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 12px;
+      border-bottom: 1px solid #1f1f24;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    h1 {
+      margin: 0;
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      color: #fff;
+      white-space: nowrap;
+    }
+    h1 span { color: #6ee7b7; font-weight: 400; }
+    select, button, input {
+      background: #111114;
+      color: #d8d8de;
+      border: 1px solid #2d2d34;
+      padding: 3px 8px;
+      font: inherit;
+      border-radius: 2px;
+    }
+    select, button { cursor: pointer; white-space: nowrap; }
+    select:hover, button:hover { border-color: #8e8e98; color: #fff; }
+    button.primary {
+      background: #6ee7b7;
+      color: #051b11;
+      border-color: #6ee7b7;
+      font-weight: 700;
+    }
+    button.primary:hover { background: #a7f3d0; color: #051b11; }
+    button.accent {
+      background: #fff;
+      color: #000;
+      border-color: #fff;
+      font-weight: 700;
+    }
+    button.accent:hover { background: #d4d4d8; }
+    button[aria-selected="true"], button[aria-pressed="true"], button.active {
+      border-color: #6ee7b7;
+      color: #6ee7b7;
+      background: #101f19;
+    }
+    button:disabled, select:disabled { opacity: 0.42; cursor: not-allowed; }
+    :focus-visible { outline: 2px solid #6ee7b7; outline-offset: 1px; }
+
+    #progress-wrap { background: #121215; width: 100%; overflow: hidden; }
+    #progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #34d399, #a7f3d0);
+      transition: width 0.14s ease-out;
+    }
+
+    #hud-meters {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 11px;
+      color: #9a9aa4;
+      white-space: nowrap;
+    }
+    #hud-meters b { color: #fff; font-weight: 600; }
+    .pill {
+      padding: 1px 6px;
+      border-radius: 2px;
+      border: 1px solid #2b2b32;
+      background: #121216;
+      font-size: 10.5px;
+    }
+    .pill.gpu { border-color: #1f513d; color: #6ee7b7; background: #0c1a14; }
+    .pill.warn { border-color: #6b4c1b; color: #fcd34d; background: #1c1508; }
+
+    main {
+      display: grid;
+      grid-template-columns: minmax(340px, 40vw) minmax(0, 1fr);
+      min-height: 0;
+    }
+    #left-col {
+      display: grid;
+      grid-template-rows: 32px minmax(0, 1fr);
+      border-right: 1px solid #1f1f24;
+      min-height: 0;
+    }
+    #right-col {
+      display: grid;
+      grid-template-rows: 32px minmax(0, 1fr);
+      min-height: 0;
+      min-width: 0;
+    }
+    .tabbar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 10px;
+      border-bottom: 1px solid #1f1f24;
+      background: #0d0d10;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .tabbar button {
+      border-color: transparent;
+      background: none;
+      color: #9696a0;
+      font-size: 11px;
+      letter-spacing: 0.4px;
+      padding: 3px 8px;
+    }
+    .tabbar button[aria-selected="true"] {
+      border-color: #6ee7b7;
+      color: #fff;
+      background: #14221c;
+    }
+
+    .panel {
+      display: none;
+      flex-direction: column;
+      min-height: 0;
+      height: 100%;
+      overflow: auto;
+      padding: 10px 12px;
+      gap: 8px;
+    }
+    .panel.active { display: flex; }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .row label { color: #9a9aa4; font-size: 11px; }
+    textarea {
+      width: 100%;
+      background: #0d0d10;
+      color: #e5e5e7;
+      border: 1px solid #28282f;
+      border-radius: 3px;
+      padding: 8px 10px;
+      font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      resize: vertical;
+    }
+    textarea:focus { outline: 1px solid #6ee7b7; border-color: #6ee7b7; }
+
+    #story-out {
+      flex: 1;
+      min-height: 130px;
+      background: #0c0c0f;
+      border: 1px solid #24242b;
+      border-radius: 3px;
+      padding: 10px 12px;
+      overflow: auto;
+      white-space: pre-wrap;
+      font-size: 12px;
+      line-height: 1.55;
+    }
+    #story-out .prompt-span { color: #9ca3af; }
+    #story-out .gen-span { color: #ecfdf5; }
+
+    #prov-box {
+      border: 1px solid #222228;
+      background: #0e0e12;
+      border-radius: 3px;
+      padding: 7px 9px;
+      font-size: 11px;
+      color: #b4b4be;
+      max-height: 135px;
+      overflow: auto;
+      line-height: 1.5;
+    }
+    .lz-seg { padding: 0 2px; border-radius: 2px; }
+    .lz-mid { text-decoration: underline; color: #fde68a; }
+    .lz-hi { background: #3f1d1d; color: #fca5a5; font-weight: 700; }
+    .lz-cut { color: #6ee7b7; font-weight: 700; padding: 0 2px; }
+
+    /* Right column stage */
+    .scope-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 220px;
+      border: 1px solid #26262d;
+      border-radius: 4px;
+      background: #08080a;
+      overflow: hidden;
+    }
+    .scope-wrap canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: crosshair;
+    }
+    #scope-tooltip {
+      position: absolute;
+      z-index: 5;
+      display: none;
+      pointer-events: none;
+      background: rgba(10, 10, 13, 0.95);
+      border: 1px solid #3f3f48;
+      border-radius: 3px;
+      padding: 6px 9px;
+      font-size: 11px;
+      color: #d4d4dc;
+      white-space: pre-line;
+      max-width: 310px;
+    }
+    #rung-receipt {
+      border: 1px solid #202026;
+      background: #0d0d11;
+      border-radius: 3px;
+      padding: 7px 10px;
+      font-size: 11px;
+      color: #b8b8c2;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    #rung-receipt b { color: #fff; }
+
+    /* Attention inspector grid */
+    #attn-layout {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) 195px;
+      gap: 10px;
+      flex: 1;
+      min-height: 0;
+    }
+    #head-grid {
+      display: grid;
+      gap: 3px;
+      align-content: start;
+      overflow: auto;
+      padding-right: 4px;
+    }
+    .head-cell {
+      width: 38px;
+      height: 24px;
+      padding: 0;
+      font-size: 10px;
+      display: grid;
+      place-items: center;
+      border: 1px solid #2a2a32;
+      background: #111116;
+      color: #a1a1aa;
+    }
+    .head-cell[aria-selected="true"] {
+      border-color: #6ee7b7;
+      background: #132a21;
+      color: #fff;
+      font-weight: 700;
+    }
+    #topk-list {
+      border: 1px solid #222229;
+      background: #0d0d11;
+      border-radius: 3px;
+      padding: 8px;
+      overflow: auto;
+      font-size: 11px;
+    }
+    .prob-row { margin-bottom: 5px; }
+    .prob-bar-bg { height: 5px; background: #1a1a20; border-radius: 2px; overflow: hidden; margin-top: 2px; }
+    .prob-bar-fg { height: 100%; background: #6ee7b7; }
+
+    /* Fine-tune diff */
+    #ft-diff {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      font-size: 11px;
+    }
+    .diff-card {
+      border: 1px solid #24242c;
+      background: #0c0c10;
+      border-radius: 3px;
+      padding: 7px 9px;
+      min-height: 76px;
+      white-space: pre-wrap;
+    }
+    .diff-card h4 { margin: 0 0 4px; font-size: 10.5px; color: #9ca3af; letter-spacing: 0.5px; }
+
+    #sel-code {
+      flex: 1;
+      margin: 0;
+      padding: 10px 12px;
+      background: #0b0b0e;
+      border: 1px solid #24242b;
+      border-radius: 3px;
+      overflow: auto;
+      color: #d4f7e6;
+      font-size: 11.5px;
+      line-height: 1.5;
+    }
+
+    /* Settings modal */
+    #settings-modal {
+      position: fixed;
+      inset: 0;
+      z-index: 30;
+      display: none;
+      place-items: center;
+      background: rgba(0, 0, 0, 0.72);
+    }
+    #settings-modal.open { display: grid; }
+    .modal-card {
+      width: min(440px, 92vw);
+      background: #101014;
+      border: 1px solid #34343d;
+      border-radius: 4px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .modal-card h3 { margin: 0; font-size: 13px; color: #fff; }
+
+    footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 0 12px;
+      border-top: 1px solid #1f1f24;
+      color: #8e8e98;
+      font-size: 10.5px;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    @media (max-width: 920px) {
+      main { grid-template-columns: 1fr; grid-template-rows: 48vh minmax(0, 1fr); }
+      #left-col { border-right: 0; border-bottom: 1px solid #1f1f24; }
+      #attn-layout { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>BIG<span>/</span>BABYTALK</h1>
+    <select id="rung-select" aria-label="Active checkpoint rung"></select>
+    <button id="btn-generate" class="primary" title="Generate story or dialogue continuation (Cmd/Ctrl + Enter)">GENERATE</button>
+    <button id="btn-stop" disabled title="Abort active generation">STOP</button>
+    <button id="btn-share" title="Copy reproducible URL hash (#rung=...&prompt=...)">SHARE</button>
+    <button id="btn-settings" title="Compute backend & cache settings">SETTINGS</button>
+    <div id="hud-meters">
+      <span id="backend-pill" class="pill gpu">PROBES GPU...</span>
+      <span>SPEED <b id="meter-toks">— tok/s</b> <small id="meter-chars"></small></span>
+      <span>NOVEL 16G <b id="meter-novel">—</b></span>
+    </div>
+  </header>
+
+  <div id="progress-wrap" aria-hidden="true"><div id="progress-bar"></div></div>
+
+  <main>
+    <!-- LEFT WORKSPACE: Story/Dialogue Generator & Live WebGPU Micro-Corpus Fine-Tuning Studio -->
+    <section id="left-col" aria-label="Generator and Fine-Tuning Studio">
+      <div class="tabbar" role="tablist">
+        <button id="ltab-gen" role="tab" aria-selected="true" data-ltab="gen">1 · GENERATE &amp; CHAT</button>
+        <button id="ltab-ft" role="tab" aria-selected="false" data-ltab="ft">2 · WEBGPU FINE-TUNE STUDIO</button>
+      </div>
+
+      <!-- Left Tab 1: Story & Dialogue Generator -->
+      <div id="lpanel-gen" class="panel active" role="tabpanel">
+        <div class="row">
+          <label for="blind-select">PROMPT</label>
+          <select id="blind-select" aria-label="50 blind evaluation prompts" style="flex:1;min-width:140px"></select>
+          <button id="btn-dialogue-turn" title="Format as User:/Baby: dialogue turn">CHAT TURN</button>
+        </div>
+        <textarea id="prompt-input" rows="3" spellcheck="false" aria-label="Prompt input"></textarea>
+        <div class="row">
+          <label>TEMP <input id="inp-temp" type="number" min="0" max="1.5" step="0.05" value="0.75" style="width:56px"></label>
+          <label>TOP-P <input id="inp-topp" type="number" min="0.1" max="1.0" step="0.02" value="0.92" style="width:56px"></label>
+          <label>TOKENS <input id="inp-maxtok" type="number" min="8" max="220" step="8" value="80" style="width:58px"></label>
+          <label>SEED <input id="inp-seed" type="number" min="0" max="99999" step="1" value="0" style="width:62px"></label>
+          <button id="btn-inspect-prompt" title="Inspect layer & head causal selection on current text">INSPECT HEADS</button>
+        </div>
+        <div id="story-out" aria-live="polite"><span class="prompt-span" id="out-prompt"></span><span class="gen-span" id="out-gen"></span></div>
+        <div id="prov-box" title="Live greedy LZ77 splice provenance against micro-corpus (`|` marks zero-continuation splice boundaries)">
+          <b>LZ77 PROVENANCE ·</b> Generate or fine-tune to audit verbatim overlap &amp; splice boundaries (`≥48c` parrot threshold).
+        </div>
+      </div>
+
+      <!-- Left Tab 2: Live WebGPU Symbolic VJP Micro-Corpus Fine-Tuning -->
+      <div id="lpanel-ft" class="panel" role="tabpanel">
+        <div class="row" style="justify-content:space-between">
+          <label for="micro-corpus-input"><b>CLIENT-SIDE MICRO-CORPUS</b> (`90/10` `Dtr_micro` / `Dte_micro`, 0 network uploads)</label>
+          <span id="ft-split-badge" class="pill">unprepared</span>
+        </div>
+        <textarea id="micro-corpus-input" rows="7" spellcheck="false" aria-label="Custom micro-corpus text"></textarea>
+        <div class="row">
+          <label>ADAPTER
+            <select id="ft-mode">
+              <option value="lora">LoRA (r=8 · out0 + top FFN)</option>
+              <option value="last_block">Last Block + Output Head</option>
+            </select>
+          </label>
+          <label>LR <input id="ft-lr" type="number" min="0.0001" max="0.05" step="0.0005" value="0.008" style="width:68px"></label>
+          <label>STEPS <input id="ft-steps" type="number" min="2" max="60" step="2" value="16" style="width:54px"></label>
+        </div>
+        <div class="row">
+          <button id="btn-finetune" class="primary">FINE-TUNE ON WEBGPU</button>
+          <button id="btn-ft-best" title="Roll back to lowest Dte_micro validation snapshot">ROLLBACK BEST</button>
+          <button id="btn-ft-reset" title="Restore frozen base checkpoint in one click">RESET BASE</button>
+          <button id="btn-ft-export" title="Download trained adapter weights (.npz + .json)">EXPORT .NPZ</button>
+        </div>
+        <div id="ft-status-line" style="font-size:11px;color:#6ee7b7">
+          Symbolic `.sel` VJP (`'[Theta_lora]` / `'[Theta_blk]`) compiled via `sel2metal emit --target wgsl`.
+        </div>
+        <div id="ft-diff">
+          <div class="diff-card"><h4>FROZEN BASE CONTINUATION</h4><div id="ft-base-sample">—</div></div>
+          <div class="diff-card"><h4>ADAPTED CONTINUATION</h4><div id="ft-adapted-sample">—</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT WORKSPACE: Phosphor Scaling Scope, Layer/Head Causal Selection Inspector & 1-Page .sel Source -->
+    <section id="right-col" aria-label="Phosphor Scope and Causal Inspector">
+      <div class="tabbar" role="tablist">
+        <button id="rtab-scope" role="tab" aria-selected="true" data-rtab="scope">SCALING PHOSPHOR SCOPE</button>
+        <button id="rtab-attn" role="tab" aria-selected="false" data-rtab="attn">CAUSAL HEAD INSPECTOR</button>
+        <button id="rtab-ftscope" role="tab" aria-selected="false" data-rtab="ftscope">LIVE FINE-TUNE TRACE</button>
+        <button id="rtab-sel" role="tab" aria-selected="false" data-rtab="sel">1-PAGE .SEL SOURCE</button>
+      </div>
+
+      <!-- Right Tab 1: Ladder A Empirical Scaling-Law Phosphor Scope -->
+      <div id="rpanel-scope" class="panel active" role="tabpanel">
+        <div class="row" style="justify-content:space-between">
+          <div class="row">
+            <label>PARAM AXIS
+              <select id="axis-mode" aria-label="Parameter counting convention">
+                <option value="total">Total N (untied)</option>
+                <option value="tied">Tied (N − V·DM)</option>
+                <option value="core">Non-Embed (N − 2V·DM)</option>
+              </select>
+            </label>
+            <label>UNIT
+              <select id="unit-mode" aria-label="Loss unit">
+                <option value="nats">nats / char</option>
+                <option value="bpc">bits / char (bpc)</option>
+              </select>
+            </label>
+          </div>
+          <span id="fit-formula" style="font-size:11px;color:#6ee7b7"></span>
+        </div>
+        <div class="scope-wrap">
+          <canvas id="scaling-canvas" tabindex="0" aria-label="Empirical Ladder A scaling law phosphor scope"></canvas>
+          <div id="scope-tooltip"></div>
+        </div>
+        <div id="rung-receipt">
+          <span id="receipt-left">Click any rung point on the phosphor scope to inspect its `.sel` spec &amp; stream its WebGPU checkpoint.</span>
+          <span id="receipt-right"></span>
+        </div>
+      </div>
+
+      <!-- Right Tab 2: Multi-Layer Head-by-Head Causal Soft-Selection Inspector -->
+      <div id="rpanel-attn" class="panel" role="tabpanel">
+        <div class="row" style="justify-content:space-between">
+          <span id="attn-meta">Layer <b id="lbl-layer">0</b> · Head <b id="lbl-head">0</b> (<span id="lbl-role">causal</span>)</span>
+          <span id="attn-ruler" style="color:#9a9aa4;font-size:11px">Subword `Clen` ruler ready</span>
+        </div>
+        <div id="attn-layout">
+          <div id="head-grid" role="grid" aria-label="Layer and Head selector"></div>
+          <div class="scope-wrap" style="min-height:240px">
+            <canvas id="attn-canvas" aria-label="Token-by-token causal soft-selection heatmap"></canvas>
+          </div>
+          <div id="topk-list" aria-label="Top-K next-token probability bars">
+            <div style="color:#9ca3af;margin-bottom:6px;font-weight:600">NEXT-TOKEN TOP-8</div>
+            <div id="topk-bars">Run GENERATE or INSPECT HEADS.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Tab 3: Dual Dtr_micro / Dte_micro Fine-Tuning Phosphor Scope -->
+      <div id="rpanel-ftscope" class="panel" role="tabpanel">
+        <div class="row" style="justify-content:space-between">
+          <span id="ft-trace-summary">Live `Clen`-normalized `nats/char` descent (`Dtr_micro` solid · `Dte_micro` dashed)</span>
+          <span id="ft-overfit-pill" class="pill" style="display:none"></span>
+        </div>
+        <div class="scope-wrap">
+          <canvas id="ft-canvas" aria-label="Micro-corpus fine-tuning phosphor loss trace"></canvas>
+        </div>
+      </div>
+
+      <!-- Right Tab 4: Exact 1-Page .sel Source Viewer -->
+      <div id="rpanel-sel" class="panel" role="tabpanel">
+        <div class="row">
+          <label for="sel-file-select">MODEL PROGRAM</label>
+          <select id="sel-file-select" aria-label="Select 1-page .sel program"></select>
+          <span style="color:#9a9aa4;font-size:11px">Zero device, kernel, or autograd boilerplate inside `net`.</span>
+        </div>
+        <pre id="sel-code"></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span id="status-line">Frame 1 ready · launching background WebGPU checkpoint worker...</span>
+    <span>Universal yardstick: `Clen[y]`-normalized `nats/char` (`bpc = nats / ln 2`) · MIT License</span>
+  </footer>
+</div>
+
+<!-- Manual Backend Override & Cache Settings Modal -->
+<div id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+  <div class="modal-card">
+    <h3 id="settings-title">WORKBENCH SETTINGS</h3>
+    <div class="row" style="justify-content:space-between">
+      <label for="backend-select">Compute Backend</label>
+      <select id="backend-select">
+        <option value="webgpu">WebGPU WGSL Compute (Default)</option>
+        <option value="cpu">CPU Float32Array Fallback</option>
+      </select>
+    </div>
+    <div id="gpu-hw-note" style="font-size:11px;color:#9ca3af;line-height:1.45"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:4px">
+      <button id="btn-close-settings" class="accent">DONE</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="app.mjs"></script>
+</body>
+</html>
